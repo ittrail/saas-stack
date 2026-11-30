@@ -88,7 +88,8 @@ npm run build --workspace=packages/widgets
 
 `test:unit` builds the shared packages first and runs the suites that need no running
 stack, including the admin portal tests. The Compose CI job parses all deployment files
-with their example environment and builds each service image.
+with their example environment; the release dry run builds the four images, starts each
+one and pushes them to a registry on the CI runner, as a release would.
 
 ## End-to-end suites
 
@@ -101,6 +102,7 @@ change and review each script's fixture cleanup before running it against a shar
 | `npm run test:app-lifecycle` | Registration, convergence, deletion and revival |
 | `npm run test:consent` / `test:terms` | Versioned consent and real browser acceptance |
 | `npm run test:account` / `test:plan-page` | Account console, hub and hosted plan page |
+| `npm run test:branding` | Which logo the login page shows: the neutral mark, `BRAND_LOGO_URL` or an app's own |
 | `npm run test:checkout` / `test:plan-change` | Stripe test checkout and subscription changes |
 | `npm run test:mail` | Transactional templates against MailHog and Postgres |
 | `npm run test:admin-users` / `test:settings` | Directory, suspension and realm sign-in policy |
