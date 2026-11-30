@@ -1,3 +1,4 @@
+<#-- Changed from Keycloak's theme/base/login/terms.ftl (Apache License 2.0: ../APACHE-LICENSE-2.0.txt). -->
 <#import "template.ftl" as layout>
 <#include "terms-url.ftl">
 <#--

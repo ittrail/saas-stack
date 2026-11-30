@@ -176,4 +176,5 @@ Built by [IT-Trail GmbH](https://www.ittrail.at), Austria.
 
 ## Licence
 
-[MIT](LICENSE)
+[MIT](LICENSE). Keycloak's templates in the theme and the Source Sans 3 font keep
+their own licences: [third-party notices](THIRD-PARTY-NOTICES.md).

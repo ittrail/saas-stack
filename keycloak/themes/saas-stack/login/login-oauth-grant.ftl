@@ -1,3 +1,4 @@
+<#-- Changed from Keycloak's theme/base/login/login-oauth-grant.ftl (Apache License 2.0: ../APACHE-LICENSE-2.0.txt). -->
 <#import "template.ftl" as layout>
 <#--
   Keycloak's consent screen ("Do you grant these access privileges?"), shown

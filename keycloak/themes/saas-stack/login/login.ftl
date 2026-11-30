@@ -1,3 +1,4 @@
+<#-- Changed from Keycloak's theme/base/login/login.ftl (Apache License 2.0: ../APACHE-LICENSE-2.0.txt). -->
 <#import "template.ftl" as layout>
 <#include "legal-urls.ftl">
 <@layout.registrationLayout displayMessage=!messagesPerField.existsError('username','password') displayInfo=realm.password && realm.registrationAllowed && !registrationDisabled??; section>

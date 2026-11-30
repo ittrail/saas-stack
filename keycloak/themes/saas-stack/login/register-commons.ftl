@@ -1,3 +1,4 @@
+<#-- Changed from Keycloak's theme/base/login/register-commons.ftl (Apache License 2.0: ../APACHE-LICENSE-2.0.txt). -->
 <#include "terms-url.ftl">
 <#--
   Overrides the base theme's macro for the same reason terms.ftl does: the

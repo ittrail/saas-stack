@@ -1,3 +1,4 @@
+<#-- Changed from Keycloak's theme/base/login/login-verify-email.ftl (Apache License 2.0: ../APACHE-LICENSE-2.0.txt). -->
 <#import "template.ftl" as layout>
 <@layout.registrationLayout displayInfo=true; section>
     <#if section = "header">

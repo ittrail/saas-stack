@@ -1,3 +1,4 @@
+<#-- Changed from Keycloak's theme/base/login/login-update-profile.ftl (Apache License 2.0: ../APACHE-LICENSE-2.0.txt). -->
 <#import "template.ftl" as layout>
 <#import "user-profile-commons.ftl" as userProfileCommons>
 <@layout.registrationLayout displayMessage=messagesPerField.exists('global') displayRequiredFields=true; section>

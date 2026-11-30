@@ -1,3 +1,4 @@
+<#-- Changed from Keycloak's theme/base/login/logout-confirm.ftl (Apache License 2.0: ../APACHE-LICENSE-2.0.txt). -->
 <#import "template.ftl" as layout>
 <@layout.registrationLayout; section>
     <#if section = "header">

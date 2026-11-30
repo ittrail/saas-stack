@@ -1,3 +1,4 @@
+<#-- Changed from Keycloak's theme/base/login/delete-account-confirm.ftl (Apache License 2.0: ../APACHE-LICENSE-2.0.txt). -->
 <#--
   The page behind the account console's "Delete account" button.
 

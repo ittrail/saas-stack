@@ -1,4 +1,4 @@
-${kcSanitize(msg(subjectKey, daysRemaining, reason))?no_esc}
+${kcSanitize(msg(subjectKey, daysRemaining, reason))?no_esc}<#-- Changed from Keycloak's theme/base/email/text/workflow-notification.ftl (Apache License 2.0: ../../APACHE-LICENSE-2.0.txt). -->
 
 <#if messageKey == "customMessage">
 ${kcSanitize(customMessage)?no_esc}
