@@ -1,0 +1,14 @@
+Hello {{holderName}},
+
+Your plan at {{appName}} has been changed{{#previousPlanName}} from {{previousPlanName}}{{/previousPlanName}} to {{planName}}.
+
+  Plan:           {{planName}}
+  Price:          {{amountDisplay}} {{#yearly}}per year{{/yearly}}{{^yearly}}per month{{/yearly}}
+{{#chargedDisplay}}  Charged today:  {{chargedDisplay}} (the difference for the rest of the current period)
+{{/chargedDisplay}}{{#creditDisplay}}  Credit:         {{creditDisplay}} (set against your next invoices)
+{{/creditDisplay}}{{#nextBilling}}  Next billing:   {{nextBilling}}
+{{/nextBilling}}
+The subscription renews automatically {{#yearly}}every year{{/yearly}}{{^yearly}}every month{{/yearly}} until you cancel it.
+{{#portalUrl}}
+View your plan: {{portalUrl}}
+{{/portalUrl}}

@@ -1,0 +1,14 @@
+Bonjour {{holderName}},
+
+Votre formule {{planName}} sur {{appName}} a été renouvelée. Vous n'avez rien
+à faire.
+
+  Formule :                  {{planName}}
+  Montant :                  {{amountDisplay}}
+  Prochain renouvellement :  {{periodEnd}}
+{{^storeName}}{{#portalUrl}}
+Voir vos factures : {{portalUrl}}
+{{/portalUrl}}{{/storeName}}{{#storeName}}
+Cet abonnement est géré via {{storeName}}. C'est là que se trouvent vos
+factures et que vous pouvez le résilier.
+{{/storeName}}

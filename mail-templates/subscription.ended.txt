@@ -1,0 +1,15 @@
+Hello {{holderName}},
+
+Your {{planName}} plan on {{appName}} has ended and your account is back on
+the free tier.
+
+Your data is still there. Starting a paid plan again restores the limits it
+came with.
+{{^storeName}}{{#portalUrl}}
+Choose a plan: {{portalUrl}}
+{{/portalUrl}}{{/storeName}}{{#storeName}}
+This subscription was managed through {{storeName}}; its invoices are there.
+{{/storeName}}
+{{#refundDisplay}}
+The unused rest of your paid term, {{refundDisplay}}, has been refunded to your original payment method.
+{{/refundDisplay}}

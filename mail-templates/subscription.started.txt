@@ -1,0 +1,18 @@
+Hello {{holderName}},
+
+Your {{planName}} plan on {{appName}} is now active.
+{{#isPaid}}
+  Plan:       {{planName}}
+  Billing:    {{#yearly}}yearly{{/yearly}}{{^yearly}}{{billingCycle}}{{/yearly}}
+  Renews on:  {{periodEnd}}
+{{/isPaid}}{{^isPaid}}
+  Plan:       {{planName}}
+  Cost:       free
+{{/isPaid}}
+{{^storeName}}{{#portalUrl}}
+Open your account: {{portalUrl}}
+{{/portalUrl}}
+You can change{{#isPaid}} or cancel{{/isPaid}} your plan at any time from your
+account.{{/storeName}}{{#storeName}}
+This subscription is managed through {{storeName}}; invoices and cancellation
+are there.{{/storeName}}

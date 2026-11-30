@@ -1,0 +1,92 @@
+# The development stack: the stack exactly as an installation runs it
+# (deploy/compose.yaml), plus a mail sink and a demo app. compose.build.yaml builds
+# the images from this checkout; docker-compose.local-http.yml makes it reachable on
+# a laptop without TLS. docs/development.md has the commands. compose.gate.yaml is
+# merged onto deploy/compose.yaml: behind the gate, the demo app gets a site too.
+include:
+  - path:
+      - ../deploy/compose.yaml
+      - compose.gate.yaml
+    env_file:
+      - .env
+
+services:
+  # ─── MailHog (dev-only mail sink) ──────────────
+  # Catches every message the stack sends — paygate's nineteen transactional
+  # templates and Keycloak's own verification and password-reset mail — so
+  # both can be looked at without a real relay and without mailing a customer.
+  # SMTP on 1025, a web UI and a JSON API on 8025.
+  mailhog:
+    image: mailhog/mailhog:v1.0.1@sha256:8d76a3d4ffa32a3661311944007a415332c4bb855657f4f6c57996405c009bea
+    # Its own log line per message is noise once it works.
+    command: ["-invite-jim=false"]
+    ports:
+      # The UI, for looking at what the stack sent. The SMTP port stays
+      # unpublished: nothing outside the compose network should be able to
+      # inject mail into the sink.
+      - "8025:8025"
+    networks:
+      # `data` reaches paygate and Keycloak; `default` carries nothing here but
+      # keeps the container inspectable alongside the rest of the stack.
+      - default
+      - data
+    restart: unless-stopped
+
+  # ─── Test SaaS App (demo, dev-only) ────────────
+  test-app:
+    build:
+      # The repo root: the demo app's image builds `@saas-stack/oidc` from
+      # packages/ and drops it in.
+      context: ..
+      dockerfile: test-app/Dockerfile
+    environment:
+      PLATFORM_API_URL: http://platform-api:3002
+      PLATFORM_ADMIN_KEY: ${PLATFORM_ADMIN_KEY}
+      KEYCLOAK_URL: http://keycloak:8080
+      KEYCLOAK_PUBLIC_URL: https://auth.${BASE_DOMAIN}
+      KEYCLOAK_REALM: saas-stack
+      # Runtime Keycloak admin access via the dedicated service account only.
+      KEYCLOAK_SVC_CLIENT_ID: ${KEYCLOAK_SVC_CLIENT_ID:-saas-stack-svc}
+      KEYCLOAK_SVC_CLIENT_SECRET: ${KEYCLOAK_SVC_CLIENT_SECRET}
+      PAYGATE_URL: http://paygate:3001
+      PAYGATE_PUBLIC_URL: https://paygate.saas-stack.${BASE_DOMAIN}
+      AUTH_GATEWAY_URL: http://auth-gateway:3000
+      AUTH_GATEWAY_PUBLIC_URL: https://auth-gw.saas-stack.${BASE_DOMAIN}
+      APP_URL: https://test-app.saas-stack.${BASE_DOMAIN}
+      BILLING_PROVIDER: ${BILLING_PROVIDER:-paddle}
+      PADDLE_CLIENT_TOKEN: ${PADDLE_CLIENT_TOKEN:-}
+      PADDLE_ENVIRONMENT: ${PADDLE_ENVIRONMENT:-sandbox}
+      STRIPE_PUBLISHABLE_KEY: ${STRIPE_PUBLISHABLE_KEY:-}
+      BRAND_NAME: ${BRAND_NAME:-SaaS Stack}
+      BRAND_URL: ${BRAND_URL:-}
+      # The footer links every app on the stack should carry. Empty = the
+      # admin portal's own /legal pages on KEYCLOAK_PUBLIC_URL.
+      BRAND_LEGAL_NAME: ${BRAND_LEGAL_NAME:-}
+      BRAND_IMPRINT_URL: ${BRAND_IMPRINT_URL:-}
+      BRAND_PRIVACY_URL: ${BRAND_PRIVACY_URL:-}
+      BRAND_TERMS_URL: ${BRAND_TERMS_URL:-}
+      PORT: "3010"
+    depends_on:
+      keycloak:
+        condition: service_started
+      platform-api:
+        condition: service_started
+      paygate:
+        condition: service_started
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3010/health >/dev/null 2>&1 || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.test-app.rule=Host(`test-app.saas-stack.${BASE_DOMAIN}`)"
+      - "traefik.http.routers.test-app.entrypoints=web"
+      - "traefik.http.routers.test-app.middlewares=rate-limit-general"
+      - "traefik.http.services.test-app.loadbalancer.server.port=3010"
+    networks:
+      # Edge network only — the demo app can reach the HTTP services but NOT
+      # Postgres/Valkey (which live on the internal `data` network).
+      - default
+    restart: unless-stopped

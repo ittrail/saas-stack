@@ -1,0 +1,189 @@
+# On every push to main and on every pull request: lint, type-check and unit-test the
+# services and packages, audit their production dependencies, test the three SDKs, parse
+# every compose file, search every commit for secrets, run the release workflow's steps
+# against a local registry, and start deploy/compose.yaml from a freshly built gateway image.
+# The end-to-end suites need a running stack and provider sandboxes; they run on a
+# development machine (docs/development.md).
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  node:
+    name: lint, typecheck, unit tests, widget bundle
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run typecheck
+      # packages/oidc, services/paygate, services/platform-api — the suites
+      # that need no running stack. The script builds shared, db and oidc first.
+      - run: npm run test:unit
+      - run: npm run build --workspace=packages/widgets
+      - run: npm run docs:check
+
+  audit:
+    name: npm audit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+      - run: npm ci --ignore-scripts
+      - run: npm audit --omit=dev --audit-level=high
+      - run: npm audit --omit=dev --audit-level=high
+        working-directory: admin-portal
+      - run: npm audit --omit=dev --audit-level=high
+        working-directory: test-app
+
+  go:
+    name: sdk/go
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: sdk/go
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: sdk/go/go.mod
+          cache-dependency-path: sdk/go/go.sum
+      - run: go vet ./...
+      - run: go test ./...
+
+  python:
+    name: sdk/python
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: sdk/python
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - run: pip install -e '.[dev]'
+      - run: ruff check src tests
+      - run: python -m pytest
+
+  dotnet:
+    name: sdk/dotnet
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: sdk/dotnet
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: 9.0.x
+      - run: dotnet restore SaasStack.sln
+      - run: dotnet build SaasStack.sln --no-restore --configuration Release
+      - run: dotnet test SaasStack.sln --no-build --configuration Release
+
+  compose:
+    name: compose files parse
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # What a release ships, with nothing but its env.example.
+      - run: docker compose --env-file env.example config --quiet
+        working-directory: deploy
+      # The development stack includes deploy/compose.yaml through an env_file, so it needs
+      # a .env to parse; the example is enough. Nothing is started.
+      - run: cp .env.example .env
+        working-directory: docker_compose_pkg_dev
+      - run: docker compose config --quiet
+        working-directory: docker_compose_pkg_dev
+      - run: docker compose -f docker-compose.yml -f compose.build.yaml -f docker-compose.local-http.yml config --quiet
+        working-directory: docker_compose_pkg_dev
+      # The oldest Compose versions the docs name, as downloaded from the Compose releases.
+      - run: bash scripts/check-compose-floor.sh
+      # On a server with TLS, the development stack's gate also serves the demo app.
+      - run: bash scripts/check-dev-gate.sh
+      - run: docker compose config --quiet
+        working-directory: docker_compose_mail_test
+
+  secrets:
+    name: No secret in any commit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # every commit of every branch and tag
+          persist-credentials: false
+      # The rules and the exceptions are in .gitleaks.toml. A finding is printed with its
+      # commit, file and line, never with the secret.
+      - name: gitleaks over the full history
+        env:
+          # gitleaks 8.30.0
+          GITLEAKS_IMAGE: ghcr.io/gitleaks/gitleaks:v8.30.0@sha256:691af3c7c5a48b16f187ce3446d5f194838f91238f27270ed36eef6359a574d9
+        run: |
+          docker run --rm --volume "$PWD:/repo:ro" "$GITLEAKS_IMAGE" \
+            git /repo --config /repo/.gitleaks.toml \
+            --no-banner --no-color --redact --verbose --exit-code 1
+
+  release-dry-run:
+    name: release dry run
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The steps of release.yml for linux/amd64, pushed to a registry on the runner.
+      - run: bash scripts/release-dry-run.sh
+
+  deploy:
+    name: stack files and deploy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the gateway image, which carries the theme, migrations and init-db.sql
+        run: docker build --file services/auth-gateway/Dockerfile --tag saas-stack-dev/auth-gateway:local .
+      - name: stack-files hands out exactly the tree's files
+        run: bash scripts/check-stack-files.sh saas-stack-dev/auth-gateway:local
+      - name: deploy/compose.yaml starts with only an .env beside it
+        run: bash scripts/deploy-smoke.sh saas-stack-dev/auth-gateway:local

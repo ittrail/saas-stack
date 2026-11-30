@@ -1,0 +1,14 @@
+Guten Tag {{holderName}},
+
+Ihr Tarif bei {{appName}} wurde{{#previousPlanName}} von {{previousPlanName}}{{/previousPlanName}} auf {{planName}} geändert.
+
+  Tarif:               {{planName}}
+  Preis:               {{amountDisplay}} {{#yearly}}pro Jahr{{/yearly}}{{^yearly}}pro Monat{{/yearly}}
+{{#chargedDisplay}}  Heute berechnet:     {{chargedDisplay}} (Differenz für den Rest des laufenden Zeitraums)
+{{/chargedDisplay}}{{#creditDisplay}}  Gutschrift:          {{creditDisplay}} (wird mit Ihren nächsten Rechnungen verrechnet)
+{{/creditDisplay}}{{#nextBilling}}  Nächste Abrechnung:  {{nextBilling}}
+{{/nextBilling}}
+Das Abonnement verlängert sich automatisch {{#yearly}}jedes Jahr{{/yearly}}{{^yearly}}jeden Monat{{/yearly}}, bis Sie es kündigen.
+{{#portalUrl}}
+Tarif ansehen: {{portalUrl}}
+{{/portalUrl}}

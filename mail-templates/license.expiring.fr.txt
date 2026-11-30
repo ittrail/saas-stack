@@ -1,0 +1,14 @@
+Bonjour {{holderName}},
+
+Votre licence {{planName}} pour {{appName}} expire le {{expiresAt}}{{#daysRemaining}}, soit dans
+{{daysRemaining}} jours{{/daysRemaining}}.
+
+Si votre abonnement est toujours actif, une nouvelle licence est émise
+automatiquement lors du renouvellement et vous n'avez rien à faire. Sinon, un
+renouvellement dès maintenant évite toute interruption.
+
+  Expire le :                   {{expiresAt}}
+  Fonctionne encore jusqu'au :  {{graceUntil}}
+{{#portalUrl}}
+Vérifier votre abonnement : {{portalUrl}}
+{{/portalUrl}}

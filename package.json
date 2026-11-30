@@ -1,0 +1,50 @@
+{
+  "name": "saas-stack",
+  "version": "1.2.0",
+  "private": true,
+  "license": "MIT",
+  "description": "IT-Trail SaaS Stack — Auth, billing, and credit management for your SaaS apps",
+  "author": "IT-Trail GmbH <info@ittrail.at>",
+  "workspaces": [
+    "packages/*",
+    "services/*"
+  ],
+  "scripts": {
+    "build": "npm run build --workspaces",
+    "dev:auth-gateway": "npm run dev --workspace=services/auth-gateway",
+    "dev:paygate": "npm run dev --workspace=services/paygate",
+    "dev:platform-api": "npm run dev --workspace=services/platform-api",
+    "dev": "concurrently \"npm:dev:*\"",
+    "docs:check": "node scripts/check-docs.mjs",
+    "docs:screenshots": "tsx scripts/docs-screenshots.ts",
+    "lint": "eslint .",
+    "test:account": "tsx scripts/account-e2e-test.ts",
+    "test:admin-users": "tsx scripts/admin-users-e2e-test.ts",
+    "test:app-lifecycle": "tsx scripts/app-lifecycle-e2e-test.ts",
+    "test:compliance": "tsx scripts/compliance-e2e-test.ts",
+    "test:consent": "npm run build --workspace=packages/shared && tsx scripts/consent-e2e-test.ts",
+    "test:branding": "tsx scripts/branding-e2e-test.ts",
+    "test:checkout": "npm run build --workspace=packages/shared && tsx scripts/checkout-e2e-test.ts",
+    "test:mail": "npm run build --workspace=packages/shared && npm run build --workspace=packages/db && tsx scripts/mail-e2e-test.ts",
+    "test:mcp-oauth": "tsx scripts/mcp-oauth-e2e-test.ts",
+    "test:plan-change": "tsx scripts/plan-change-e2e-test.ts",
+    "test:plan-page": "tsx scripts/plan-page-e2e-test.ts",
+    "test:settings": "tsx scripts/settings-e2e-test.ts",
+    "test:terms": "tsx scripts/terms-e2e-test.ts",
+    "typecheck": "tsc --noEmit -p tsconfig.typecheck.json && tsc --noEmit -p packages/widgets/tsconfig.json && tsc --noEmit -p scripts/tsconfig.json",
+    "test:unit": "npm run build --workspace=packages/shared && npm run build --workspace=packages/db && npm run build --workspace=packages/oidc && npm run test --workspaces --if-present && node --test \"admin-portal/test/*.test.js\""
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "@types/node": "^24.0.0",
+    "concurrently": "^9.0.0",
+    "eslint": "^10.9.1",
+    "playwright": "^1.62.1",
+    "tsx": "^4.7.0",
+    "typescript": "^5.9.0",
+    "typescript-eslint": "^8.68.0"
+  },
+  "engines": {
+    "node": ">=24.0.0"
+  }
+}

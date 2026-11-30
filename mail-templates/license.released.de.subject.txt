@@ -1,0 +1,1 @@
+{{#targetPrefix}}Ihre Lizenz ist umgezogen{{/targetPrefix}}{{^targetPrefix}}Ihre Lizenz wurde freigegeben{{/targetPrefix}}

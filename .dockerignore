@@ -1,0 +1,41 @@
+# Every Dockerfile in this repository builds with the REPO ROOT as its
+# context (`context: ..` in the Compose files), so this one file governs what
+# reaches the Docker daemon for all of them. Without it the whole tree went
+# over on every build — including the gitignored .env with the real keys in
+# it, node_modules, and the git history.
+
+# Secrets and local state. The images take configuration from the
+# environment at run time, never from a file baked in.
+**/.env
+**/.env.*
+!**/.env.example
+
+# Version control, CI and local agent state.
+.git
+.github
+.claude
+
+# Dependencies and build output: every image installs and builds its own.
+**/node_modules
+**/dist
+**/coverage
+**/.turbo
+**/bin
+**/obj
+**/__pycache__
+
+# Not part of any image. (admin-portal/legal/*.md IS copied into the portal
+# image; a root-level *.md pattern does not reach it.)
+*.md
+docs
+scripts
+sdk
+docker_compose_*
+eslint.config.js
+tsconfig.typecheck.json
+
+# Editor and OS noise.
+.DS_Store
+*.log
+.vscode
+.idea

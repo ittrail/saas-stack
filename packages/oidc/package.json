@@ -1,0 +1,28 @@
+{
+  "name": "@saas-stack/oidc",
+  "version": "1.2.0",
+  "license": "MIT",
+  "private": true,
+  "description": "The stack's OIDC sign-in for Node apps — discovery, PKCE, nonce, real ID-token validation, refresh and RP-initiated logout, with no runtime dependencies.",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc",
+    "dev": "tsc --watch",
+    "test": "tsx --test test/*.test.ts",
+    "typecheck": "tsc --noEmit -p tsconfig.check.json"
+  },
+  "devDependencies": {
+    "typescript": "^5.9.0",
+    "@types/node": "^24.0.0"
+  }
+}

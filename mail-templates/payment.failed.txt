@@ -1,0 +1,16 @@
+Hello {{holderName}},
+
+We could not take the payment for your {{planName}} plan on {{appName}}.
+This is usually an expired card or a bank declining the charge.
+
+  Amount:     {{amountDisplay}}
+  Attempted:  {{attemptedAt}}
+
+Please update your payment details. We will try again, but if the charge
+keeps failing the subscription will end.
+{{^storeName}}{{#portalUrl}}
+Update payment details: {{portalUrl}}
+{{/portalUrl}}{{/storeName}}{{#storeName}}
+This subscription is managed through {{storeName}}; please update your
+payment details there.
+{{/storeName}}

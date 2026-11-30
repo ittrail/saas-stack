@@ -1,0 +1,16 @@
+Bonjour {{holderName}},
+
+Votre formule {{planName}} sur {{appName}} a été résiliée. Rien ne change
+pour l'instant. Elle reste active jusqu'à la fin de la période déjà payée.
+
+  Formule :          {{planName}}
+  Active jusqu'au :  {{periodEnd}}
+
+S'il s'agit d'une erreur, vous pouvez réactiver l'abonnement avant le
+{{periodEnd}}, sans aucune interruption.
+{{^storeName}}{{#portalUrl}}
+Réactiver l'abonnement : {{portalUrl}}
+{{/portalUrl}}{{/storeName}}{{#storeName}}
+Cet abonnement est géré via {{storeName}}. C'est là que se trouvent vos
+factures et que vous pouvez le résilier.
+{{/storeName}}

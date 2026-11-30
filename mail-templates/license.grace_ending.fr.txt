@@ -1,0 +1,11 @@
+Bonjour {{holderName}},
+
+Ceci est le dernier rappel. Votre licence {{planName}} pour {{appName}} a
+expiré le {{expiresAt}} et fonctionne depuis en période de grâce. Celle-ci
+prend fin le {{graceUntil}}{{#daysRemaining}}, soit dans {{daysRemaining}} jours{{/daysRemaining}}.
+
+Passé ce délai, le logiciel n'acceptera plus la licence. Le renouvellement de
+l'abonnement en émet immédiatement une nouvelle.
+{{#portalUrl}}
+Renouveler maintenant : {{portalUrl}}
+{{/portalUrl}}

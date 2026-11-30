@@ -1,0 +1,16 @@
+Hello {{holderName}},
+
+Your {{appName}} plan has moved from {{previousPlanName}} to {{planName}}.
+
+  Previous plan:  {{previousPlanName}}
+  New plan:       {{planName}}
+  Next renewal:   {{periodEnd}}
+
+The lower limits apply from now on. Anything you are already over stays
+readable, but new usage is capped.
+{{^storeName}}{{#portalUrl}}
+Review your plan: {{portalUrl}}
+{{/portalUrl}}{{/storeName}}{{#storeName}}
+This subscription is managed through {{storeName}}; invoices and cancellation
+are there.
+{{/storeName}}

@@ -1,0 +1,18 @@
+Bonjour {{holderName}},
+
+Votre achat unique sur {{appName}} est finalisé. La formule {{planName}} est
+désormais débloquée définitivement sur votre compte.
+
+  Formule :   {{planName}}
+  Payé :      {{amountDisplay}}
+  Validité :  illimitée
+
+{{#refundDisplay}}Votre abonnement prend fin avec cet achat. La partie non utilisée de sa période payée, {{refundDisplay}}, a été remboursée sur votre moyen de paiement d'origine.
+
+{{/refundDisplay}}{{#storeName}}Votre abonnement via {{storeName}} n'est pas résilié par cet achat : résiliez-le dans {{storeName}} ; il court alors jusqu'à la fin de sa période{{#storeUntil}}, le {{storeUntil}}{{/storeUntil}}.
+
+{{/storeName}}Il ne s'agit pas d'un abonnement. Rien n'est renouvelé et cet achat ne vous
+sera plus jamais facturé.
+{{#portalUrl}}
+Voir votre formule : {{portalUrl}}
+{{/portalUrl}}

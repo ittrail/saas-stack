@@ -1,0 +1,16 @@
+Bonjour {{holderName}},
+
+Votre formule {{planName}} sur {{appName}} a pris fin et votre compte est
+repassé à l'offre gratuite.
+
+Vos données sont toujours là. En souscrivant de nouveau une formule payante,
+vous retrouvez les limites qui l'accompagnent.
+{{^storeName}}{{#portalUrl}}
+Choisir une formule : {{portalUrl}}
+{{/portalUrl}}{{/storeName}}{{#storeName}}
+Cet abonnement était géré via {{storeName}}. C'est là que se trouvent ses
+factures.
+{{/storeName}}
+{{#refundDisplay}}
+La partie non utilisée de votre période payée, soit {{refundDisplay}}, a été remboursée sur votre moyen de paiement initial.
+{{/refundDisplay}}

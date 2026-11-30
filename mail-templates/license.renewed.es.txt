@@ -1,0 +1,13 @@
+Hola, {{holderName}}:
+
+Su suscripción a {{appName}} se ha renovado, así que aquí tiene la clave de
+licencia que sustituye a la anterior. La anterior deja de funcionar en su
+propia fecha de caducidad; instale esta cuando le venga bien.
+
+{{licenseKey}}
+
+  Válida hasta el:            {{expiresAt}}
+  Fin del período de gracia:  {{graceUntil}}
+
+Su instalación también puede obtenerla automáticamente; en ese caso, no tiene
+que hacer nada.

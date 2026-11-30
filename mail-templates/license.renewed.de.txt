@@ -1,0 +1,13 @@
+Guten Tag {{holderName}},
+
+Ihr Abonnement bei {{appName}} wurde verlängert – hier ist daher Ihr neuer
+Lizenzschlüssel. Der bisherige funktioniert bis zu seinem eigenen Ablaufdatum;
+installieren Sie den neuen, wann es Ihnen passt.
+
+{{licenseKey}}
+
+  Gültig bis:       {{expiresAt}}
+  Nachfrist endet:  {{graceUntil}}
+
+Ihre Installation kann den Schlüssel auch automatisch abrufen – dann müssen
+Sie nichts weiter tun.

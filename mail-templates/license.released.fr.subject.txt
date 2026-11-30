@@ -1,0 +1,1 @@
+{{#targetPrefix}}Votre licence a été transférée{{/targetPrefix}}{{^targetPrefix}}Votre licence a été libérée{{/targetPrefix}}

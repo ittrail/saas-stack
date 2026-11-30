@@ -1,0 +1,30 @@
+{
+  // THE WHOLE WORKSPACE IN ONE PROGRAM, FOR `npm run typecheck`.
+  //
+  // The root tsconfig is the BASE every package and service extends; it used
+  // to carry `rootDir: ./src` as well, and pointed at the root it named a
+  // directory that does not exist, so the root typecheck failed before it
+  // read a file. The base now sets no rootDir and no outDir — each workspace
+  // sets its own — and this file is the program: every Node source and test
+  // tree, checked together against the packages' SOURCE (their `exports`
+  // point `types` at `src/`), so nothing has to be built first.
+  //
+  // Two trees are checked by their own configs from the same script: the
+  // widgets (a browser bundle: DOM lib, bundler resolution) and `scripts/`
+  // (ESM run by tsx: `import.meta`, which NodeNext refuses in a CJS package).
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "rootDir": ".",
+    "types": ["node"]
+  },
+  "include": [
+    "packages/shared/src",
+    "packages/db/src",
+    "packages/oidc/src",
+    "packages/oidc/test",
+    "packages/oidc/example",
+    "services/*/src",
+    "services/*/test"
+  ]
+}

@@ -1,0 +1,17 @@
+Bonjour {{holderName}},
+
+Nous n'avons pas pu encaisser le paiement de votre formule {{planName}} sur
+{{appName}}. Le plus souvent, la carte a expiré ou la banque a refusé le
+prélèvement.
+
+  Montant :       {{amountDisplay}}
+  Tentative le :  {{attemptedAt}}
+
+Veuillez mettre à jour vos informations de paiement. Nous réessaierons, mais
+si le paiement continue d'échouer, l'abonnement prendra fin.
+{{^storeName}}{{#portalUrl}}
+Mettre à jour le paiement : {{portalUrl}}
+{{/portalUrl}}{{/storeName}}{{#storeName}}
+Cet abonnement est géré via {{storeName}}. Veuillez y mettre à jour vos
+informations de paiement.
+{{/storeName}}

@@ -1,0 +1,11 @@
+Guten Tag {{holderName}},
+
+vielen Dank – Ihr Kauf bei {{appName}} wurde Ihrem Konto gutgeschrieben und
+steht ab sofort zur Verfügung.
+
+{{#credits}}  {{amount}} {{name}}
+{{/credits}}
+  Bezahlt:  {{#amountDisplay}}{{amountDisplay}}{{/amountDisplay}}{{^amountDisplay}}{{paidAmount}} {{currency}}{{/amountDisplay}}
+{{#portalUrl}}
+Guthaben ansehen: {{portalUrl}}
+{{/portalUrl}}

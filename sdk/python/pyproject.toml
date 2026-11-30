@@ -1,0 +1,74 @@
+[build-system]
+requires = ["hatchling>=1.24"]
+build-backend = "hatchling.build"
+
+[project]
+name = "saas-stack-oidc"
+version = "1.0.0"
+description = "The IT-Trail SaaS Stack's OIDC sign-in and self-registration for Python apps."
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+authors = [{ name = "IT-Trail" }]
+keywords = ["oidc", "keycloak", "authlib", "saas-stack", "sso"]
+classifiers = [
+  "Intended Audience :: Developers",
+  "Programming Language :: Python :: 3",
+  "Topic :: System :: Systems Administration :: Authentication/Directory",
+  "Typing :: Typed",
+]
+dependencies = [
+  # The OIDC cryptography this SDK refuses to reimplement: JWS verification,
+  # JWKS key import and ID-token claim validation (`CodeIDToken`), plus PKCE and
+  # the CSPRNG behind `state`/`nonce`. Pinned below 2.0 because `authlib.jose`
+  # is deprecated in favour of `joserfc` there; see README, "What is wrapped".
+  #
+  # The floors are the first releases past the advisories a resolver could
+  # otherwise pick: authlib 1.6.4 (CVE-2025-59420, `crit` header handling)
+  # and 1.6.5 (CVE-2025-61920, unbounded JWS segments); cryptography 44.0.1
+  # (CVE-2024-12797, OpenSSL); requests 2.32.4 (CVE-2024-47081, .netrc
+  # credential leak; CVE-2024-35195 before it).
+  "authlib>=1.6.5,<2",
+  # `authlib` needs it for RSA/EC key handling; named explicitly because this
+  # SDK's security rests on it.
+  "cryptography>=44.0.1",
+  "requests>=2.32.4",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "ruff>=0.6"]
+example = ["flask>=3"]
+
+[project.urls]
+Homepage = "https://github.com/ittrail/saas-stack"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/saas_stack_oidc"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# The tree beside these tests, never an editable install of another clone.
+pythonpath = ["src"]
+addopts = "-q"
+filterwarnings = [
+  "error",
+  # Authlib 1.x announces the `authlib.jose` -> `joserfc` move on import. The
+  # SDK silences it at its own import site; this keeps a test that imports
+  # authlib directly from turning it into a failure.
+  "ignore::DeprecationWarning:authlib.*",
+]
+
+[tool.ruff]
+line-length = 118
+src = ["src", "tests", "example"]
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "SIM", "C4", "RUF", "S", "BLE"]
+ignore = [
+  # Assertions are how the tests assert.
+  "S101",
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S105", "S106"]

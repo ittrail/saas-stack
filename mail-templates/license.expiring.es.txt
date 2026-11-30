@@ -1,0 +1,14 @@
+Hola, {{holderName}}:
+
+Su licencia {{planName}} para {{appName}} caduca el {{expiresAt}}{{#daysRemaining}}, es decir,
+dentro de {{daysRemaining}} días{{/daysRemaining}}.
+
+Si su suscripción sigue activa, se emitirá automáticamente una licencia nueva
+al renovarse y no tiene que hacer nada. Si no lo está, renovarla ahora evita
+cualquier interrupción.
+
+  Caduca el:          {{expiresAt}}
+  Funciona hasta el:  {{graceUntil}}
+{{#portalUrl}}
+Revisar su suscripción: {{portalUrl}}
+{{/portalUrl}}

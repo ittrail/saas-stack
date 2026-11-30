@@ -1,0 +1,1 @@
+Su plan {{planName}} está activo

@@ -1,0 +1,16 @@
+Bonjour {{holderName}},
+
+Votre formule sur {{appName}} est passée de {{previousPlanName}} à {{planName}}.
+
+  Formule précédente :       {{previousPlanName}}
+  Nouvelle formule :         {{planName}}
+  Prochain renouvellement :  {{periodEnd}}
+
+Les limites inférieures s'appliquent dès maintenant. Ce qui les dépasse déjà
+reste consultable, mais toute nouvelle utilisation est plafonnée.
+{{^storeName}}{{#portalUrl}}
+Voir votre formule : {{portalUrl}}
+{{/portalUrl}}{{/storeName}}{{#storeName}}
+Cet abonnement est géré via {{storeName}}. C'est là que se trouvent vos
+factures et que vous pouvez le résilier.
+{{/storeName}}

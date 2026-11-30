@@ -1,0 +1,17 @@
+{{&body}}
+
+--
+{{brandName}} - {{appName}}
+{{#supportEmail}}Des questions ? Écrivez à {{supportEmail}}
+{{/supportEmail}}Ceci est un message automatique concernant votre compte {{appName}}. Vous le
+recevez parce que cette adresse est associée à ce compte et que le message
+concerne votre abonnement, un paiement, vos crédits ou votre licence. Il ne
+s'agit pas de publicité.
+{{#legalName}}
+{{legalName}}{{#legalAddressLines}}
+{{.}}{{/legalAddressLines}}{{#legalEmail}}
+{{legalEmail}}{{/legalEmail}}
+{{#imprintUrl}}Mentions légales :             {{imprintUrl}}
+{{/imprintUrl}}{{#privacyUrl}}Politique de confidentialité : {{privacyUrl}}
+{{/privacyUrl}}{{#termsUrl}}Conditions d'utilisation :     {{termsUrl}}
+{{/termsUrl}}{{/legalName}}

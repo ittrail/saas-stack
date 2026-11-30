@@ -1,0 +1,16 @@
+Guten Tag {{holderName}},
+
+Ihr Tarif {{planName}} bei {{appName}} wurde gekündigt. Vorerst ändert sich
+nichts – er läuft bis zum Ende des bereits bezahlten Zeitraums weiter.
+
+  Tarif:      {{planName}}
+  Läuft bis:  {{periodEnd}}
+
+Falls das ein Versehen war, können Sie das Abonnement vor dem {{periodEnd}}
+wieder aufnehmen – ohne jede Unterbrechung.
+{{^storeName}}{{#portalUrl}}
+Abonnement wieder aufnehmen: {{portalUrl}}
+{{/portalUrl}}{{/storeName}}{{#storeName}}
+Dieses Abonnement wird über {{storeName}} verwaltet. Rechnungen und Kündigung
+finden Sie dort.
+{{/storeName}}

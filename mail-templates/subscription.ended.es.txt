@@ -1,0 +1,16 @@
+Hola, {{holderName}}:
+
+Su plan {{planName}} en {{appName}} ha finalizado y su cuenta ha vuelto al
+plan gratuito.
+
+Sus datos siguen ahí. Si vuelve a contratar un plan de pago, recuperará los
+límites correspondientes.
+{{^storeName}}{{#portalUrl}}
+Elegir un plan: {{portalUrl}}
+{{/portalUrl}}{{/storeName}}{{#storeName}}
+Esta suscripción se gestionaba a través de {{storeName}}. Allí encontrará sus
+facturas.
+{{/storeName}}
+{{#refundDisplay}}
+La parte no utilizada de su periodo pagado, {{refundDisplay}}, se ha reembolsado a su medio de pago original.
+{{/refundDisplay}}

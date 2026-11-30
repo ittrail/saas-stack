@@ -1,0 +1,46 @@
+# The development stack's images, built from this checkout instead of pulled from a
+# release. Use it with docker-compose.yml (see docs/development.md):
+#
+#   docker compose -f docker-compose.yml -f compose.build.yaml -f docker-compose.local-http.yml up -d --build
+#
+# Leave it out to run a release instead: put that release's compose.yaml asset in
+# place of deploy/compose.yaml and run the same command without this file and --build.
+services:
+  auth-gateway:
+    build:
+      context: ..
+      dockerfile: services/auth-gateway/Dockerfile
+    image: saas-stack-dev/auth-gateway:local
+
+  paygate:
+    build:
+      context: ..
+      dockerfile: services/paygate/Dockerfile
+    image: saas-stack-dev/paygate:local
+
+  platform-api:
+    build:
+      context: ..
+      dockerfile: services/platform-api/Dockerfile
+    image: saas-stack-dev/platform-api:local
+
+  admin-portal:
+    build:
+      # The repo root: the portal's image builds `@saas-stack/oidc` from packages/
+      # and drops it in, exactly as the services do.
+      context: ..
+      dockerfile: admin-portal/Dockerfile
+    image: saas-stack-dev/admin-portal:local
+
+  # The migrations and init-db.sql from the gateway image just built. It is never
+  # pulled: auth-gateway's build above makes it, before any container is created.
+  stack-files:
+    image: saas-stack-dev/auth-gateway:local
+    pull_policy: never
+
+  # The theme straight from the checkout, so an edit needs a Keycloak restart and no
+  # rebuild. Raise the ?v= in theme.properties with every change
+  # (docs/operations.md, "Login-theme changes").
+  keycloak:
+    volumes: !override
+      - ../keycloak/themes/saas-stack:/opt/keycloak/themes/saas-stack:ro

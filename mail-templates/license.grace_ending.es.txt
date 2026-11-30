@@ -1,0 +1,11 @@
+Hola, {{holderName}}:
+
+Este es el último recordatorio. Su licencia {{planName}} para {{appName}}
+caducó el {{expiresAt}} y desde entonces funciona en período de gracia. Ese
+período termina el {{graceUntil}}{{#daysRemaining}}, es decir, dentro de {{daysRemaining}} días{{/daysRemaining}}.
+
+A partir de entonces, el software dejará de aceptar la licencia. Al renovar la
+suscripción se emite una nueva de inmediato.
+{{#portalUrl}}
+Renovar ahora: {{portalUrl}}
+{{/portalUrl}}

@@ -1,0 +1,11 @@
+Guten Tag {{holderName}},
+
+{{#targetPrefix}}Ihre {{planName}}-Lizenz ist jetzt an die Installation
+{{targetPrefix}}… gebunden, die sie bei ihrer nächsten täglichen Prüfung
+übernimmt. Die bisherige Installation kann sie nicht mehr verwenden.
+Umgezogen durch:
+{{#releasedByOperator}}den Betreiber{{/releasedByOperator}}{{^releasedByOperator}}Sie{{/releasedByOperator}}.{{/targetPrefix}}{{^targetPrefix}}Ihre {{planName}}-Lizenz ist nicht mehr an die bisherige Installation
+gebunden. Die nächste Installation, die sie erneuert, übernimmt sie; die
+bisherige kann sie erst nach einer erneuten Freigabe zurückbekommen.
+Freigegeben durch:
+{{#releasedByOperator}}den Betreiber{{/releasedByOperator}}{{^releasedByOperator}}Sie{{/releasedByOperator}}.{{/targetPrefix}}

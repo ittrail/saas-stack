@@ -1,0 +1,223 @@
+{
+  "id": "evt_example_invoice",
+  "object": "event",
+  "api_version": "2026-02-25.clover",
+  "created": 1788297219,
+  "data": {
+    "object": {
+      "id": "in_example_invoice",
+      "object": "invoice",
+      "account_country": "AT",
+      "account_tax_ids": null,
+      "amount_due": 2000,
+      "amount_overpaid": 0,
+      "amount_paid": 2000,
+      "amount_remaining": 0,
+      "amount_shipping": 0,
+      "application": null,
+      "attempt_count": 1,
+      "attempted": true,
+      "auto_advance": false,
+      "automatic_tax": {
+        "disabled_reason": null,
+        "enabled": false,
+        "liability": null,
+        "provider": null,
+        "status": null
+      },
+      "automatically_finalizes_at": null,
+      "billing_reason": "subscription_update",
+      "collection_method": "charge_automatically",
+      "created": 1788297217,
+      "currency": "eur",
+      "custom_fields": null,
+      "customer": "cus_example_customer",
+      "customer_account": "acct_example_account",
+      "customer_tax_exempt": "none",
+      "default_payment_method": null,
+      "default_source": null,
+      "default_tax_rates": [],
+      "description": null,
+      "discounts": [],
+      "due_date": null,
+      "effective_at": 1788297217,
+      "ending_balance": 0,
+      "footer": null,
+      "from_invoice": null,
+      "last_finalization_error": null,
+      "latest_revision": null,
+      "lines": {
+        "object": "list",
+        "data": [
+          {
+            "id": "il_example_credit",
+            "object": "line_item",
+            "amount": -999,
+            "currency": "eur",
+            "description": "Unused time on Test SaaS App — Basic after 01 Sep 2026",
+            "discount_amounts": [],
+            "discountable": false,
+            "discounts": [],
+            "invoice": "in_example_invoice",
+            "livemode": false,
+            "metadata": {},
+            "parent": {
+              "invoice_item_details": null,
+              "license_fee_subscription_details": null,
+              "subscription_item_details": {
+                "invoice_item": "ii_example_credit",
+                "proration": true,
+                "proration_details": {
+                  "credited_items": {
+                    "invoice": "in_example_previous_invoice",
+                    "invoice_line_items": [
+                      "il_example_previous_credit"
+                    ]
+                  }
+                },
+                "subscription": "sub_example_subscription",
+                "subscription_item": "si_example_subscription_item"
+              },
+              "type": "subscription_item_details"
+            },
+            "period": {
+              "end": 1790889203,
+              "start": 1788297217
+            },
+            "pretax_credit_amounts": [],
+            "pricing": {
+              "price_details": {
+                "price": "price_example_basic",
+                "product": "prod_example_basic"
+              },
+              "type": "price_details",
+              "unit_amount_decimal": null
+            },
+            "quantity": 1,
+            "quantity_decimal": "1",
+            "subtotal": -999,
+            "taxes": []
+          },
+          {
+            "id": "il_example_charge",
+            "object": "line_item",
+            "amount": 2999,
+            "currency": "eur",
+            "description": "Remaining time on Test SaaS App — Pro after 01 Sep 2026",
+            "discount_amounts": [],
+            "discountable": false,
+            "discounts": [],
+            "invoice": "in_example_invoice",
+            "livemode": false,
+            "metadata": {},
+            "parent": {
+              "invoice_item_details": null,
+              "license_fee_subscription_details": null,
+              "subscription_item_details": {
+                "invoice_item": "ii_example_charge",
+                "proration": true,
+                "proration_details": {
+                  "credited_items": null
+                },
+                "subscription": "sub_example_subscription",
+                "subscription_item": "si_example_subscription_item"
+              },
+              "type": "subscription_item_details"
+            },
+            "period": {
+              "end": 1790889203,
+              "start": 1788297217
+            },
+            "pretax_credit_amounts": [],
+            "pricing": {
+              "price_details": {
+                "price": "price_example_pro",
+                "product": "prod_example_pro"
+              },
+              "type": "price_details",
+              "unit_amount_decimal": null
+            },
+            "quantity": 1,
+            "quantity_decimal": "1",
+            "subtotal": 2999,
+            "taxes": []
+          }
+        ],
+        "has_more": false,
+        "total_count": 2,
+        "url": "/v1/invoices/in_example_invoice/lines"
+      },
+      "livemode": false,
+      "metadata": {},
+      "next_payment_attempt": null,
+      "number": "EXAMPLE-0001",
+      "on_behalf_of": null,
+      "parent": {
+        "quote_details": null,
+        "subscription_details": {
+          "metadata": {
+            "app_id": "test-app",
+            "billing_cycle": "monthly",
+            "checkout_type": "subscription",
+            "tier": "basic",
+            "user_id": "00000000-0000-4000-8000-000000000001"
+          },
+          "subscription": "sub_example_subscription"
+        },
+        "type": "subscription_details"
+      },
+      "payment_settings": {
+        "default_mandate": null,
+        "payment_method_options": {
+          "acss_debit": null,
+          "bancontact": null,
+          "billie": null,
+          "card": {
+            "request_three_d_secure": "automatic"
+          },
+          "customer_balance": null,
+          "konbini": null,
+          "payto": null,
+          "pix": null,
+          "sepa_debit": null,
+          "upi": null,
+          "us_bank_account": null
+        },
+        "payment_method_types": null
+      },
+      "period_end": 1788297217,
+      "period_start": 1788297203,
+      "post_payment_credit_notes_amount": 0,
+      "pre_payment_credit_notes_amount": 0,
+      "receipt_number": null,
+      "rendering": null,
+      "shipping_cost": null,
+      "shipping_details": null,
+      "starting_balance": 0,
+      "statement_descriptor": null,
+      "status": "paid",
+      "status_transitions": {
+        "finalized_at": 1788297217,
+        "marked_uncollectible_at": null,
+        "paid_at": 1788297217,
+        "voided_at": null
+      },
+      "subtotal": 2000,
+      "subtotal_excluding_tax": 2000,
+      "test_clock": null,
+      "total": 2000,
+      "total_discount_amounts": [],
+      "total_excluding_tax": 2000,
+      "total_pretax_credit_amounts": [],
+      "total_taxes": [],
+      "webhooks_delivered_at": 1788297217
+    }
+  },
+  "livemode": false,
+  "pending_webhooks": 0,
+  "request": {
+    "id": "req_example_request",
+    "idempotency_key": "00000000-0000-4000-8000-000000000002"
+  },
+  "type": "invoice.payment_succeeded"
+}

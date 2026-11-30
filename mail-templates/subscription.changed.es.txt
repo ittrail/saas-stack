@@ -1,0 +1,14 @@
+Hola, {{holderName}}:
+
+Su plan en {{appName}} se ha cambiado{{#previousPlanName}} de {{previousPlanName}}{{/previousPlanName}} a {{planName}}.
+
+  Plan:                 {{planName}}
+  Precio:               {{amountDisplay}} {{#yearly}}al año{{/yearly}}{{^yearly}}al mes{{/yearly}}
+{{#chargedDisplay}}  Cobrado hoy:          {{chargedDisplay}} (la diferencia por el resto del periodo en curso)
+{{/chargedDisplay}}{{#creditDisplay}}  Abono:                {{creditDisplay}} (se descontará de sus próximas facturas)
+{{/creditDisplay}}{{#nextBilling}}  Próxima facturación:  {{nextBilling}}
+{{/nextBilling}}
+La suscripción se renueva automáticamente {{#yearly}}cada año{{/yearly}}{{^yearly}}cada mes{{/yearly}} hasta que la cancele.
+{{#portalUrl}}
+Ver su plan: {{portalUrl}}
+{{/portalUrl}}

@@ -1,0 +1,17 @@
+{{&body}}
+
+--
+{{brandName}} - {{appName}}
+{{#supportEmail}}Fragen? Schreiben Sie an {{supportEmail}}
+{{/supportEmail}}Dies ist eine automatische Nachricht zu Ihrem Konto bei {{appName}}. Sie
+erhalten sie, weil diese Adresse mit dem Konto verknüpft ist und die Nachricht
+Ihr Abonnement, eine Zahlung, Ihr Guthaben oder Ihre Lizenz betrifft. Sie ist
+keine Werbung.
+{{#legalName}}
+{{legalName}}{{#legalAddressLines}}
+{{.}}{{/legalAddressLines}}{{#legalEmail}}
+{{legalEmail}}{{/legalEmail}}
+{{#imprintUrl}}Impressum:           {{imprintUrl}}
+{{/imprintUrl}}{{#privacyUrl}}Datenschutzhinweise: {{privacyUrl}}
+{{/privacyUrl}}{{#termsUrl}}Nutzungsbedingungen: {{termsUrl}}
+{{/termsUrl}}{{/legalName}}

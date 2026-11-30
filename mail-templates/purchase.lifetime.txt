@@ -1,0 +1,18 @@
+Hello {{holderName}},
+
+Your one-time purchase on {{appName}} is complete. {{planName}} is now
+unlocked on your account permanently.
+
+  Plan:   {{planName}}
+  Paid:   {{amountDisplay}}
+  Valid:  permanently
+
+{{#refundDisplay}}Your subscription ended with this purchase. The unused rest of its paid term, {{refundDisplay}}, has been refunded to your original payment method.
+
+{{/refundDisplay}}{{#storeName}}Your subscription through {{storeName}} is not ended by this purchase. Please cancel it in {{storeName}}; it then runs until the end of its term{{#storeUntil}} on {{storeUntil}}{{/storeUntil}}.
+
+{{/storeName}}This is not a subscription: nothing renews, and you will not be charged for it
+again.
+{{#portalUrl}}
+View your plan: {{portalUrl}}
+{{/portalUrl}}

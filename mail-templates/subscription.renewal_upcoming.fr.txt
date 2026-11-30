@@ -1,0 +1,19 @@
+Bonjour {{holderName}},
+
+Votre formule {{planName}} sur {{appName}} sera renouvelée automatiquement le
+{{periodEnd}}{{#daysRemaining}}, soit dans {{daysRemaining}} jours{{/daysRemaining}}.
+
+  Formule :            {{planName}}
+  Montant :            {{amountDisplay}} {{#yearly}}par an{{/yearly}}{{^yearly}}par mois{{/yearly}}
+  Renouvellement le :  {{periodEnd}}
+
+Si vous ne faites rien, votre abonnement sera automatiquement renouvelé le {{periodEnd}} pour {{#yearly}}une année{{/yearly}}{{^yearly}}un mois{{/yearly}} de plus et {{amountDisplay}} seront prélevés : votre silence vaut acceptation du renouvellement. Jusqu'au {{periodEnd}}, vous pouvez résilier sans frais.
+
+Si vous préférez ne pas continuer, résiliez avant le {{periodEnd}}.
+L'abonnement prendra alors fin à cette date et aucun nouveau paiement ne sera
+prélevé.
+{{#cancelUrl}}
+Résilier l'abonnement : {{cancelUrl}}
+{{/cancelUrl}}{{#manageUrl}}
+Gérer votre abonnement : {{manageUrl}}
+{{/manageUrl}}

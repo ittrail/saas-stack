@@ -1,0 +1,11 @@
+Guten Tag {{holderName}},
+
+dies ist die letzte Erinnerung. Ihre Lizenz für {{planName}} bei {{appName}}
+ist am {{expiresAt}} abgelaufen und läuft seitdem in der Nachfrist. Diese endet
+am {{graceUntil}}{{#daysRemaining}}, also in {{daysRemaining}} Tagen{{/daysRemaining}}.
+
+Danach akzeptiert die Software die Lizenz nicht mehr. Wenn Sie das Abonnement
+verlängern, erhalten Sie sofort eine neue.
+{{#portalUrl}}
+Jetzt verlängern: {{portalUrl}}
+{{/portalUrl}}

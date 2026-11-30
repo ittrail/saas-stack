@@ -1,0 +1,28 @@
+# GitHub Pages builds this directory with Jekyll.
+title: IT-Trail SaaS Stack
+description: Self-hosted authentication, billing, credits and offline licences for SaaS applications.
+baseurl: /saas-stack
+
+remote_theme: just-the-docs/just-the-docs@v0.12.0
+plugins:
+  - jekyll-remote-theme
+  - jekyll-relative-links
+
+defaults:
+  - scope:
+      path: ""
+      type: "pages"
+    values:
+      layout: "default"
+
+aux_links:
+  "Source on GitHub":
+    - "https://github.com/ittrail/saas-stack"
+aux_links_new_tab: false
+
+search_enabled: true
+heading_anchors: true
+back_to_top: true
+back_to_top_text: "Back to top"
+
+footer_content: 'Distributed under the <a href="https://github.com/ittrail/saas-stack/blob/main/LICENSE">MIT licence</a>. Built by <a href="https://www.ittrail.at">IT-Trail GmbH</a>.'

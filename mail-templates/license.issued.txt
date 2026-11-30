@@ -1,0 +1,12 @@
+Hello {{holderName}},
+
+Here is your {{planName}} licence for {{appName}}.
+
+{{licenseKey}}
+
+  Valid until:  {{expiresAt}}
+  Grace ends:   {{graceUntil}}
+
+Set it in your installation as the licence key. It is renewed automatically
+when your subscription renews, and your installation can collect the current
+one by itself - so this mail is a convenience, not the only copy.

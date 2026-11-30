@@ -1,0 +1,31 @@
+Bonjour {{holderName}},
+
+Nous confirmons avoir reçu votre résiliation le {{receivedAt}}. Vous trouverez
+ci-dessous ce que nous avons reçu.
+
+  Nom :             {{holderName}}
+  Adresse e-mail :  {{email}}
+  Reçue le :        {{receivedAt}}
+  Type :            {{#extraordinary}}Résiliation extraordinaire{{/extraordinary}}{{^extraordinary}}Résiliation ordinaire{{/extraordinary}}{{#reason}}
+  Motif :           {{reason}}{{/reason}}
+{{#contracts}}
+Votre abonnement {{planName}} est résilié et prend fin le {{endsAt}}. Vous
+pouvez l'utiliser jusqu'à cette date.
+{{#keepUrl}}Si vous n'avez pas envoyé cette résiliation, vous pouvez conserver l'abonnement jusqu'au {{endsAt}} :
+{{keepUrl}}
+{{/keepUrl}}{{/contracts}}{{#storeContracts}}
+{{planName}} a été souscrit via {{storeName}}. Un abonnement souscrit de cette
+manière ne peut être résilié que dans {{storeName}}, si bien que cette demande
+n'y met pas fin. Veuillez le résilier directement dans {{storeName}}.
+{{#manageUrl}}
+Gérer vos abonnements {{storeName}} : {{manageUrl}}
+{{/manageUrl}}{{/storeContracts}}{{#notFound}}
+Votre demande a bien été reçue et enregistrée. Nous allons la vérifier et vous
+répondrons à l'adresse {{email}}.
+{{/notFound}}{{#extraordinary}}
+Vous avez demandé une résiliation extraordinaire{{#reason}} pour le motif indiqué
+ci-dessus{{/reason}}. Nous allons l'examiner et reviendrons vers vous. Dans tous les cas,
+votre abonnement est résilié au plus tard à la fin de sa période en cours.
+{{/extraordinary}}
+Veuillez conserver ce message. Il confirme ce que vous nous avez envoyé et
+quand nous l'avons reçu.

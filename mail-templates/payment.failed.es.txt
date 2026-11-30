@@ -1,0 +1,17 @@
+Hola, {{holderName}}:
+
+No hemos podido cobrar el pago de su plan {{planName}} en {{appName}}.
+Normalmente se debe a una tarjeta caducada o a que el banco ha rechazado el
+cargo.
+
+  Importe:            {{amountDisplay}}
+  Fecha del intento:  {{attemptedAt}}
+
+Por favor, actualice sus datos de pago. Lo volveremos a intentar, pero si el
+cobro sigue fallando, la suscripción finalizará.
+{{^storeName}}{{#portalUrl}}
+Actualizar datos de pago: {{portalUrl}}
+{{/portalUrl}}{{/storeName}}{{#storeName}}
+Esta suscripción se gestiona a través de {{storeName}}. Por favor, actualice
+allí sus datos de pago.
+{{/storeName}}

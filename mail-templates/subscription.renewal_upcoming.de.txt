@@ -1,0 +1,18 @@
+Guten Tag {{holderName}},
+
+Ihr Tarif {{planName}} bei {{appName}} verlängert sich am {{periodEnd}}
+automatisch{{#daysRemaining}} – also in {{daysRemaining}} Tagen{{/daysRemaining}}.
+
+  Tarif:            {{planName}}
+  Betrag:           {{amountDisplay}} {{#yearly}}pro Jahr{{/yearly}}{{^yearly}}pro Monat{{/yearly}}
+  Verlängerung am:  {{periodEnd}}
+
+Wenn Sie nichts unternehmen, verlängert sich Ihr Abonnement am {{periodEnd}} automatisch um ein weiteres {{#yearly}}Jahr{{/yearly}}{{^yearly}}Monat{{/yearly}}, und es werden {{amountDisplay}} abgebucht: Ihr Schweigen gilt als Zustimmung zur Verlängerung. Bis zum {{periodEnd}} können Sie kostenlos kündigen.
+
+Möchten Sie es nicht fortsetzen, kündigen Sie bitte vor dem {{periodEnd}}. Das
+Abonnement endet dann zu diesem Datum, und es wird nichts mehr abgebucht.
+{{#cancelUrl}}
+Abonnement kündigen: {{cancelUrl}}
+{{/cancelUrl}}{{#manageUrl}}
+Abonnement verwalten: {{manageUrl}}
+{{/manageUrl}}

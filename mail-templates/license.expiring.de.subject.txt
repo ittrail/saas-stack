@@ -1,0 +1,1 @@
+Ihre Lizenz für {{planName}} läuft am {{expiresAt}} ab

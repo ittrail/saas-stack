@@ -1,0 +1,1 @@
+Votre abonnement {{planName}} a pris fin

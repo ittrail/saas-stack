@@ -1,0 +1,18 @@
+Hola, {{holderName}}:
+
+Su plan {{planName}} en {{appName}} se renovará automáticamente el
+{{periodEnd}}{{#daysRemaining}}, es decir, dentro de {{daysRemaining}} días{{/daysRemaining}}.
+
+  Plan:           {{planName}}
+  Importe:        {{amountDisplay}} {{#yearly}}al año{{/yearly}}{{^yearly}}al mes{{/yearly}}
+  Se renueva el:  {{periodEnd}}
+
+Si no hace nada, su suscripción se renovará automáticamente el {{periodEnd}} por {{#yearly}}un año{{/yearly}}{{^yearly}}un mes{{/yearly}} más y se cobrarán {{amountDisplay}}: su silencio se considerará aceptación de la renovación. Hasta el {{periodEnd}} puede cancelarla sin coste.
+
+Si prefiere no continuar, cancélela antes del {{periodEnd}}. La suscripción
+finalizará entonces en esa fecha y no se le volverá a cobrar.
+{{#cancelUrl}}
+Cancelar la suscripción: {{cancelUrl}}
+{{/cancelUrl}}{{#manageUrl}}
+Gestionar su suscripción: {{manageUrl}}
+{{/manageUrl}}

@@ -1,0 +1,18 @@
+Hello {{holderName}},
+
+Your {{planName}} plan on {{appName}} renews automatically on {{periodEnd}}{{#daysRemaining}},
+in {{daysRemaining}} days{{/daysRemaining}}.
+
+  Plan:       {{planName}}
+  Amount:     {{amountDisplay}} {{#yearly}}per year{{/yearly}}{{^yearly}}per month{{/yearly}}
+  Renews on:  {{periodEnd}}
+
+If you do nothing, your subscription renews automatically on {{periodEnd}} for another {{#yearly}}year{{/yearly}}{{^yearly}}month{{/yearly}}, and {{amountDisplay}} will be charged: your silence counts as agreement to the renewal. Until {{periodEnd}} you can cancel free of charge.
+
+If you would rather not continue, cancel before {{periodEnd}}. The subscription
+then ends on that date and you will not be charged again.
+{{#cancelUrl}}
+Cancel the subscription: {{cancelUrl}}
+{{/cancelUrl}}{{#manageUrl}}
+Manage your subscription: {{manageUrl}}
+{{/manageUrl}}

@@ -1,0 +1,9 @@
+Hola, {{holderName}}:
+
+{{#targetPrefix}}Su licencia de {{planName}} está ahora vinculada a la instalación
+{{targetPrefix}}…, que la asume en su próxima comprobación diaria. La
+instalación anterior ya no puede usarla. Trasladada por:
+{{#releasedByOperator}}el operador{{/releasedByOperator}}{{^releasedByOperator}}usted{{/releasedByOperator}}.{{/targetPrefix}}{{^targetPrefix}}Su licencia de {{planName}} ya no está vinculada a la instalación en la que se
+usaba. La próxima instalación que la renueve la asume; la anterior no puede
+recuperarla hasta que usted la libere de nuevo. Liberada por:
+{{#releasedByOperator}}el operador{{/releasedByOperator}}{{^releasedByOperator}}usted{{/releasedByOperator}}.{{/targetPrefix}}

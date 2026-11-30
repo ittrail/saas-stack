@@ -1,0 +1,71 @@
+# Changelog
+
+Every release has a section here. A section names what changed, every new required
+setting, whether the release brings a database migration, and the Keycloak it pins. The
+images of a release are published under its tag only; the release notes list them with
+their digests, and the release's `compose.yaml` names them by those digests.
+
+## 1.2.0
+
+The first public version.
+
+The stack gives a family of SaaS applications one sign-in, one billing account and one set
+of customer pages. Applications integrate OpenID Connect and a small REST API, and declare
+their own redirect URIs, plans, credit types, consent documents, mail, licence entitlements
+and MCP scopes; the same declaration can run on every boot. The stack operates Keycloak,
+Stripe or Paddle, the hosted sign-in, app hub, order, plan and cancellation pages, invoices,
+data export and account deletion, versioned consent with exportable acceptance records,
+credit packs, Ed25519-signed offline licences bound to an installation, localized
+transactional mail with per-app overrides and relays, MCP authorization, and an operator
+portal with a cross-app user directory, GDPR webhooks and user suspension. The pages are in
+English, German, French and Spanish.
+
+It consists of four images, `auth-gateway`, `paygate`, `platform-api` and `admin-portal`.
+All four carry the version 1.2.0 and are used together. The auth-gateway image also carries
+the Keycloak theme, `init-db.sql` and the database migrations; a one-shot service,
+`stack-files`, hands them to Keycloak and Postgres on every start, so an update brings them
+along.
+
+An installation is made from the two files attached to the release, `compose.yaml` and
+`env.example`: copy `env.example` to `.env`, fill it in, and run `docker compose up -d`. It
+needs Docker Compose 2.24.4 or newer. The TLS edge (Caddy) runs with
+`COMPOSE_PROFILES=gate` and needs `ACME_EMAIL`; without the profile, the stack sits behind a
+proxy of your own.
+
+New optional settings:
+
+- `BRAND_LOGO_URL`: the logo on the sign-in pages and in the account console when an app
+  brings none of its own. Without it, a neutral mark is shown.
+- `KEYCLOAK_IMAGE`: runs another Keycloak image than the one pinned, for example to take a
+  Keycloak security release before the stack's next release. Remove it again with the
+  release that pins that version or a newer one.
+
+Fixed, for installations that ran an earlier, unpublished version:
+
+- The first sign-in to the admin portal of a new installation was refused by Keycloak
+  ("Invalid parameter: redirect_uri") until the auth-gateway restarted. The gateway now
+  makes sure an app's client accepts the consent gate's return address before the first
+  login that needs it.
+- Postgres reported healthy while its first-start initialisation was still running, so
+  `db-migrate` could meet the temporary init server and fail. The healthcheck now asks over
+  TCP, which that server does not accept.
+- The SDKs (Node, Go, Python, .NET) refused an override for the mail templates
+  `license.bound_elsewhere`, `license.released` and `subscription.changed` before sending
+  the declaration, although the stack accepts them. Each SDK's tests now compare its list
+  with the stack's.
+- With PayGate on Paddle, `ENVIRONMENT=production` and no `PADDLE_ENVIRONMENT`, the admin
+  portal loaded Paddle's sandbox script while PayGate created live transactions. Both now
+  take `PADDLE_ENVIRONMENT`, falling back to `ENVIRONMENT`.
+- The .NET SDK named its sign-in scheme "IT-Trail SaaS Stack"; login pickers now show
+  "SaaS Stack".
+- Behind the TLS gate, the browser refused Paddle's checkout on the plan page: the gate's
+  Content-Security-Policy allowed neither Paddle.js and its stylesheet nor the checkout
+  frame. It now allows Paddle's CDN, the frame from `buy.paddle.com` and, in production,
+  the script of Paddle Retain. Stripe's checkout, a redirect, was not affected.
+
+Database: the migrations 001 to 006, all idempotent; a new installation runs them on its
+first start.
+
+Pinned: Keycloak 26.8.2, Postgres 17.11, Valkey 9.1.2, Traefik 3.7.13 and Caddy 2.11.4,
+each by digest. Tested on `linux/amd64`; the `linux/arm64` images are built and started,
+not tested.

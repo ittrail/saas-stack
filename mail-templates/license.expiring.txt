@@ -1,0 +1,14 @@
+Hello {{holderName}},
+
+Your {{planName}} licence for {{appName}} expires on {{expiresAt}}{{#daysRemaining}}, in
+{{daysRemaining}} days{{/daysRemaining}}.
+
+If your subscription is still active, a replacement licence is issued
+automatically at renewal and there is nothing to do. If it is not, renewing now
+avoids any interruption.
+
+  Expires:            {{expiresAt}}
+  Still works until:  {{graceUntil}}
+{{#portalUrl}}
+Check your subscription: {{portalUrl}}
+{{/portalUrl}}

@@ -1,0 +1,30 @@
+node_modules/
+dist/
+.env
+.env.sandbox
+.env.production
+.env.local
+*.log
+.DS_Store
+coverage/
+.turbo/
+.claude/
+docs/_site/
+docs/.jekyll-cache/
+docs/.sass-cache/
+docs/.jekyll-metadata
+
+__pycache__/
+*.pyc
+
+# Compose auto-loads this filename. COMPOSE_FILE is pinned in the example
+# environment so an accidental copy stays inert unless explicitly requested.
+docker_compose_*/docker-compose.override.yml
+
+# An installation in deploy/ (docs/configuration.md): its .env, its own overrides and the
+# operator's legal documents are the installation's, never the repository's.
+deploy/.env
+deploy/compose.override.yaml
+deploy/legal/*
+!deploy/legal/README.md
+docker_compose_*/compose.override.yaml

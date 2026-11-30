@@ -1,0 +1,1 @@
+Su licencia de {{planName}} caduca el {{expiresAt}}

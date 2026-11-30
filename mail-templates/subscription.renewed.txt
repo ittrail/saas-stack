@@ -1,0 +1,13 @@
+Hello {{holderName}},
+
+Your {{planName}} plan on {{appName}} has renewed. Nothing is required from you.
+
+  Plan:          {{planName}}
+  Amount:        {{amountDisplay}}
+  Next renewal:  {{periodEnd}}
+{{^storeName}}{{#portalUrl}}
+View your invoices: {{portalUrl}}
+{{/portalUrl}}{{/storeName}}{{#storeName}}
+This subscription is managed through {{storeName}}; invoices and cancellation
+are there.
+{{/storeName}}

@@ -1,0 +1,1319 @@
+/* ═══════════════════════════════════════════════════
+   SaaS Stack Keycloak account console theme
+
+   The console is a compiled PatternFly 5 application. It is repainted in two
+   layers, and neither of them forks anything Keycloak ships:
+
+   1. The design tokens the whole application already reads — PatternFly's own
+      `--pf-v5-global--*` custom properties, set to the stack's palette. This
+      is what keeps a screen that a future Keycloak release adds themed on
+      arrival.
+   2. A thin set of component rules on PatternFly's public class names
+      (`.pf-v5-c-*`), for the things tokens cannot reach: the masthead's
+      wordmark, the navigation's trail, borders PatternFly draws with
+      pseudo-elements, the phone layout. Keycloak's own hashed classes
+      (`._title_…`, `._brand_…`) are never targeted — they change on every
+      build.
+
+   THE LOOK. This is the platform's account, not an app's, so it wears the
+   sign-in screen's language: the #1b1f22 ground with the grain overlay, the
+   white line-drawn logo circle with its short connecting line, the operator's
+   name in letter-spaced capitals, light 300 body type. White is the accent,
+   as on the login page and the gateway's account selector and consent gate;
+   colour only appears where it means something (danger, the current session)
+   or where an app's referrer brings its own. The one memorable element is the
+   navigation: a single 1px trail with a node where you are, which is the
+   logo's circle-and-line again.
+
+   EVERYTHING DERIVES FROM --brand-bg. Surfaces, rules and text are white at
+   an alpha over the ground, and the opaque chrome and overlays are mixed from
+   it, so an app that sets backgroundColor through ?referrer= recolours the
+   whole console coherently instead of leaving the stack's greys floating on
+   its colour.
+
+   SPECIFICITY, NOT !important. The parent's index.ftl renders this sheet
+   after the application's entry stylesheet, but the console lazy-loads more
+   PatternFly CSS per page (data lists, labels, description lists arrive in
+   chunks such as DataListItemRow-*.css), and those land AFTER this file. So
+   every component rule here is prefixed with `html`: one extra type selector
+   outranks PatternFly's equal-class rules whatever order they load in. The
+   only `!important`s left beat the inline style Keycloak writes on its own
+   loading screen, and switch the trail's animation off for reduced motion.
+
+   The e2e test (`npm run test:account`) reads three things off a live page:
+   the `--saas-stack-account-theme` marker at the end of this file, <body>'s
+   background (#1b1f22 with no referrer) and a font family naming
+   "Source Sans Pro". A redesign keeps all three.
+   ═══════════════════════════════════════════════════ */
+
+/* Self-hosted Source Sans 3 (successor to Source Sans Pro) — GDPR compliant,
+   and the same faces the login theme serves. The files are variable across
+   300–600, which covers every weight below. Only the upright faces are
+   carried: the console sets no italics. */
+@font-face {
+  font-family: "Source Sans Pro";
+  font-style: normal;
+  font-weight: 300 600;
+  font-display: swap;
+  src: url("../fonts/SourceSans3-Regular-LatinExt.woff2") format("woff2");
+  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C0, U+2113, U+2C60-2C7F, U+A720-A7FF;
+}
+@font-face {
+  font-family: "Source Sans Pro";
+  font-style: normal;
+  font-weight: 300 600;
+  font-display: swap;
+  src: url("../fonts/SourceSans3-Regular.woff2") format("woff2");
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+
+/* ── Brand custom properties ─────────────────────────
+   Defaults only. `saas-stack-account.js` overwrites --brand-* from the
+   referring app's stored theme (`?referrer=<clientId>`), exactly the three
+   colours the login page applies, and sets --saas-stack-brand-name from
+   /platform-info for the masthead's wordmark. With no referrer these are the
+   login page's own defaults: white on #1b1f22. */
+:root {
+  --brand-bg: #1b1f22;
+  /* Fill of the primary button; its label is the ground colour. */
+  --brand-primary: #ffffff;
+  /* The accent: links, focus rings, the navigation's current node. */
+  --brand-secondary: #ffffff;
+
+  /* The palette, derived. */
+  --ss-ground: var(--brand-bg);
+  --ss-chrome: color-mix(in srgb, var(--brand-bg) 80%, #000);
+  --ss-raised: color-mix(in srgb, var(--brand-bg) 91%, #fff);
+  --ss-panel: rgba(255, 255, 255, 0.035);
+  --ss-panel-hover: rgba(255, 255, 255, 0.06);
+  --ss-rule-soft: rgba(255, 255, 255, 0.07);
+  --ss-rule: rgba(255, 255, 255, 0.1);
+  --ss-rule-strong: rgba(255, 255, 255, 0.28);
+  --ss-ink: #ffffff;
+  --ss-ink-muted: rgba(255, 255, 255, 0.64);
+  --ss-ink-faint: rgba(255, 255, 255, 0.5);
+  --ss-accent: var(--brand-secondary);
+
+  /* Meaning, not identity — the login theme's alert colours. */
+  --ss-success: #82e6ad;
+  --ss-warning: #ffd966;
+  --ss-danger: #ff9999;
+  --ss-danger-fill: #c9190b;
+  --ss-danger-fill-hover: #a30000;
+
+  --ss-radius-panel: 8px;
+  --ss-radius-control: 4px;
+  --ss-font: "Source Sans Pro", system-ui, -apple-system, "Segoe UI", sans-serif;
+
+  /* Where the navigation's trail runs, from the sidebar's left edge. */
+  --ss-trail-x: 1.75rem;
+}
+
+/* ── The palette, handed to PatternFly ───────────────
+   Declared on BOTH `:root` and `html.pf-v5-theme-dark`, and that is not belt
+   and braces. PatternFly declares its own values under `:where(:root)` and
+   `:where(.pf-v5-theme-dark)`, which have zero specificity, so `:root` alone
+   already wins — and it wins BEFORE any script has run, which is what stops
+   the page flashing white on its way in. The dark class is then added by
+   `saas-stack-account.js` for the component rules PatternFly gates on it,
+   and finds the palette already correct. */
+:root,
+html.pf-v5-theme-dark {
+  /* Surfaces. --100 is what menus, modals and popovers sit on, so it is
+     opaque; the page's own panels are painted translucent further down. */
+  --pf-v5-global--BackgroundColor--100: var(--ss-raised);
+  --pf-v5-global--BackgroundColor--150: var(--ss-raised);
+  --pf-v5-global--BackgroundColor--200: var(--ss-ground);
+  --pf-v5-global--BackgroundColor--300: var(--ss-raised);
+  --pf-v5-global--BackgroundColor--400: var(--ss-raised);
+  --pf-v5-global--BackgroundColor--light-100: var(--ss-raised);
+  --pf-v5-global--BackgroundColor--light-200: var(--ss-ground);
+  --pf-v5-global--BackgroundColor--light-300: var(--ss-ground);
+  --pf-v5-global--BackgroundColor--dark-100: var(--ss-chrome);
+  --pf-v5-global--BackgroundColor--dark-200: var(--ss-ground);
+  --pf-v5-global--BackgroundColor--dark-300: var(--ss-chrome);
+  --pf-v5-global--BackgroundColor--dark-400: var(--ss-raised);
+
+  /* Text */
+  --pf-v5-global--Color--100: var(--ss-ink);
+  --pf-v5-global--Color--200: var(--ss-ink-muted);
+  --pf-v5-global--Color--dark-100: var(--ss-ink);
+  --pf-v5-global--Color--dark-200: var(--ss-ink-muted);
+  --pf-v5-global--Color--light-100: var(--ss-ink);
+  --pf-v5-global--Color--light-200: var(--ss-ink-muted);
+
+  /* Rules and borders */
+  --pf-v5-global--BorderColor--100: var(--ss-rule);
+  --pf-v5-global--BorderColor--200: var(--ss-rule-strong);
+  --pf-v5-global--BorderColor--300: var(--ss-rule);
+  --pf-v5-global--BorderColor--400: var(--ss-rule-strong);
+  --pf-v5-global--BorderColor--dark-100: var(--ss-rule);
+  --pf-v5-global--BorderColor--light-100: var(--ss-rule);
+
+  /* Accent. Every link, focus ring and current-item marker PatternFly draws
+     on its own comes from these. */
+  --pf-v5-global--primary-color--100: var(--ss-accent);
+  --pf-v5-global--primary-color--200: var(--ss-accent);
+  --pf-v5-global--primary-color--light-100: var(--ss-accent);
+  --pf-v5-global--primary-color--dark-100: var(--ss-accent);
+  --pf-v5-global--active-color--100: var(--ss-accent);
+  --pf-v5-global--active-color--400: var(--ss-accent);
+  --pf-v5-global--link--Color: var(--ss-accent);
+  --pf-v5-global--link--Color--light: var(--ss-accent);
+  --pf-v5-global--link--Color--dark: var(--ss-accent);
+  --pf-v5-global--link--Color--hover: var(--ss-ink);
+  --pf-v5-global--link--Color--light--hover: var(--ss-ink);
+  --pf-v5-global--link--Color--dark--hover: var(--ss-ink);
+  --pf-v5-global--link--Color--visited: var(--ss-accent);
+
+  /* Icons */
+  --pf-v5-global--icon--Color--dark: var(--ss-ink);
+  --pf-v5-global--icon--Color--light: var(--ss-ink-muted);
+
+  /* Type. PatternFly ships Red Hat Text; the rest of the stack is
+     Source Sans Pro, and a font change is the first thing a user notices.
+     "Normal" is the login page's light 300; bold is the face's 600, the
+     heaviest the files carry. */
+  --pf-v5-global--FontFamily--text: var(--ss-font);
+  --pf-v5-global--FontFamily--heading: var(--ss-font);
+  --pf-v5-global--FontFamily--redhatfont--text: var(--ss-font);
+  --pf-v5-global--FontFamily--redhatfont--heading: var(--ss-font);
+  --pf-v5-global--FontFamily--redhatVF--text: var(--ss-font);
+  --pf-v5-global--FontFamily--redhatVF--heading: var(--ss-font);
+  --pf-v5-global--FontWeight--normal: 300;
+  --pf-v5-global--FontWeight--semi-bold: 600;
+  --pf-v5-global--FontWeight--bold: 600;
+}
+
+/* ── The ground and its texture ──────────────────────
+   The same overlay the login screen carries, fixed behind the whole page so
+   the masthead, the sidebar and the content sit on one continuous ground.
+   <body> keeps the solid colour (the e2e test reads it). */
+html,
+body {
+  background-color: var(--brand-bg);
+}
+
+body {
+  font-family: var(--ss-font);
+  font-weight: 300;
+  color: var(--ss-ink);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+body::before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  background-image: linear-gradient(to top, rgba(19, 21, 25, 0.5), rgba(19, 21, 25, 0.5)),
+    url("../img/overlay.png");
+  background-size: auto, 256px 256px;
+  background-repeat: no-repeat, repeat;
+  pointer-events: none;
+  z-index: 0;
+}
+
+html .pf-v5-c-page {
+  position: relative;
+  z-index: 1;
+  background-color: transparent;
+}
+
+html .pf-v5-c-page__main,
+html .pf-v5-c-page__main-section {
+  background-color: transparent;
+}
+
+/* The loading screen the parent's index.ftl paints inline before React
+   mounts. Without this the first frame of every visit is white. */
+.keycloak__loading-container {
+  background-color: var(--brand-bg) !important;
+  color: #ffffff !important;
+}
+
+/* ── Masthead ────────────────────────────────────────
+   The admin portal's nav bar colour, so the hub and this page read as one
+   product. The brand is the login screen's mark turned on its side: the
+   bordered logo circle, a short 1px line, the operator's name in
+   letter-spaced capitals. */
+html .pf-v5-c-masthead {
+  --pf-v5-c-masthead--inset: 1.25rem;
+  --pf-v5-c-masthead--m-display-inline__main--MinHeight: 4rem;
+  --pf-v5-c-masthead--m-display-inline__content--MinHeight: 4rem;
+  background-color: var(--ss-chrome);
+  border-bottom: 1px solid var(--ss-rule);
+  column-gap: 0.75rem;
+}
+
+/* The masthead's toolbar carries a background of its own that comes out
+   near-black and paints a strip across the bar; it has nothing to say. */
+html .pf-v5-c-masthead .pf-v5-c-toolbar,
+html .pf-v5-c-masthead .pf-v5-c-toolbar__content,
+html .pf-v5-c-masthead .pf-v5-c-toolbar__content-section {
+  background-color: transparent;
+}
+
+html .pf-v5-c-masthead__toggle .pf-v5-c-button {
+  color: var(--ss-ink-muted);
+}
+html .pf-v5-c-masthead__toggle .pf-v5-c-button:hover {
+  color: var(--ss-ink);
+}
+
+html .pf-v5-c-masthead__brand {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  color: var(--ss-ink);
+  text-decoration: none;
+}
+
+html .pf-v5-c-masthead__brand img {
+  flex: none;
+  width: 2.375rem;
+  height: 2.375rem;
+  max-height: none;
+  padding: 0.45rem;
+  border: 1px solid #ffffff;
+  border-radius: 50%;
+  box-sizing: border-box;
+  object-fit: contain;
+}
+
+/* The wordmark. Its text is the operator's BRAND_NAME, which the script puts
+   in --saas-stack-brand-name; until it does (or when /platform-info is
+   unreachable) the fallback `none` renders no box at all, so there is never a
+   line leading to nothing. The line itself is a 1px background stroke on the
+   same box, touching the circle the way the login page's does. */
+html .pf-v5-c-masthead__brand::after {
+  content: var(--saas-stack-brand-name, none);
+  min-width: 0;
+  padding-left: 1.375rem;
+  background: linear-gradient(#ffffff, #ffffff) no-repeat left center / 0.875rem 1px;
+  font-size: 0.875rem;
+  font-weight: 600;
+  letter-spacing: 0.2rem;
+  line-height: 1;
+  text-transform: uppercase;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* The user menu: plain text, not PatternFly's boxed select. */
+html .pf-v5-c-masthead .pf-v5-c-menu-toggle {
+  --pf-v5-c-menu-toggle--BackgroundColor: transparent;
+  background-color: transparent;
+  color: var(--ss-ink-muted);
+  border-radius: var(--ss-radius-control);
+  font-size: 0.9375rem;
+  font-weight: 400;
+}
+html .pf-v5-c-masthead .pf-v5-c-menu-toggle::before,
+html .pf-v5-c-masthead .pf-v5-c-menu-toggle::after {
+  border-width: 0;
+}
+html .pf-v5-c-masthead .pf-v5-c-menu-toggle:hover,
+html .pf-v5-c-masthead .pf-v5-c-menu-toggle.pf-m-expanded {
+  background-color: var(--ss-panel-hover);
+  color: var(--ss-ink);
+}
+
+/* The avatar: PatternFly's stock silhouette, inverted into a line drawing on
+   a dark disc and given the logo's ring, so the two circles in the bar match. */
+html .pf-v5-c-masthead .pf-v5-c-avatar {
+  width: 2.125rem;
+  height: 2.125rem;
+  border-radius: 50%;
+  filter: invert(1) brightness(3.2);
+  box-shadow: 0 0 0 1px #000000;
+}
+
+/* "Back to <app>" — Keycloak draws it when the visit came with a referrer,
+   in the app's accent. The brand is a link too and stays the platform's
+   white whatever the referrer. */
+html .pf-v5-c-masthead a:not(.pf-v5-c-masthead__brand),
+html .pf-v5-c-masthead .pf-v5-c-button.pf-m-link {
+  color: var(--ss-accent);
+  font-weight: 600;
+  font-size: 0.9375rem;
+}
+
+/* ── Sidebar and the trail ───────────────────────────
+   One 1px line runs down the navigation; every item is a point on it, and
+   the page you are on is a ringed node. Children of "Account security" sit
+   on the same line, indented in text only, because they are stops on the
+   same route rather than a second one. */
+html .pf-v5-c-page__sidebar {
+  --pf-v5-c-page__sidebar--Width: 16rem;
+  --pf-v5-c-page__sidebar--md--Width: 16rem;
+  --pf-v5-c-page__sidebar--xl--Width: 16rem;
+  background-color: transparent;
+  border-right: 1px solid var(--ss-rule);
+}
+
+html .pf-v5-c-page__sidebar-body {
+  padding-top: 1.75rem;
+  padding-bottom: 2rem;
+}
+
+html .pf-v5-c-nav {
+  background-color: transparent;
+}
+
+html .pf-v5-c-nav > .pf-v5-c-nav__list {
+  position: relative;
+}
+
+/* The trail: from the first node's centre to the last one's. */
+html .pf-v5-c-nav > .pf-v5-c-nav__list::before {
+  content: "";
+  position: absolute;
+  left: var(--ss-trail-x);
+  top: 1.375rem;
+  bottom: 1.375rem;
+  width: 1px;
+  background-color: var(--ss-rule-strong);
+  transform-origin: top;
+}
+
+html .pf-v5-c-nav__item {
+  margin: 0;
+}
+/* PatternFly rules items off from each other with ::before — an expandable
+   item with a two-class rule, hence the matching selector. The trail is the
+   only line the navigation has. */
+html .pf-v5-c-nav .pf-v5-c-nav__item::before,
+html .pf-v5-c-nav .pf-v5-c-nav__item::after,
+html .pf-v5-c-nav .pf-v5-c-nav__item.pf-m-expandable::before,
+html .pf-v5-c-nav .pf-v5-c-nav__item.pf-m-expandable::after {
+  content: none;
+  border-width: 0;
+}
+
+html .pf-v5-c-nav .pf-v5-c-nav__link {
+  position: relative;
+  display: flex;
+  align-items: center;
+  min-height: 2.75rem;
+  padding: 0.5rem 1rem 0.5rem calc(var(--ss-trail-x) + 1.25rem);
+  background-color: transparent;
+  color: var(--ss-ink-muted);
+  font-size: 0.9375rem;
+  font-weight: 400;
+  line-height: 1.3;
+  border-radius: 0;
+  outline-offset: -2px;
+}
+
+html .pf-v5-c-nav .pf-v5-c-nav__subnav .pf-v5-c-nav__link {
+  min-height: 2.5rem;
+  padding-left: calc(var(--ss-trail-x) + 2.25rem);
+}
+
+html .pf-v5-c-nav .pf-v5-c-nav__subnav {
+  margin: 0;
+  padding: 0;
+}
+
+html .pf-v5-c-nav .pf-v5-c-nav__link:hover,
+html .pf-v5-c-nav .pf-v5-c-nav__link:focus-visible {
+  color: var(--ss-ink);
+  background-color: transparent;
+}
+
+/* PatternFly draws a bottom rule with ::before and the current-item bar with
+   ::after. The rule goes; ::after becomes the node. */
+html .pf-v5-c-nav .pf-v5-c-nav__link::before {
+  border-width: 0;
+}
+
+html .pf-v5-c-nav .pf-v5-c-nav__link::after {
+  content: "";
+  position: absolute;
+  inset: auto;
+  left: calc(var(--ss-trail-x) - 2.5px);
+  top: 50%;
+  width: 6px;
+  height: 6px;
+  margin-top: -3px;
+  border: 0;
+  border-radius: 50%;
+  background-color: var(--ss-rule-strong);
+  box-shadow: 0 0 0 3px var(--ss-ground);
+}
+
+html .pf-v5-c-nav .pf-v5-c-nav__link:hover::after {
+  background-color: var(--ss-ink);
+}
+
+/* Where you are: a ringed node, the logo circle again. */
+html .pf-v5-c-nav .pf-v5-c-nav__link.pf-m-current,
+html .pf-v5-c-nav .pf-v5-c-nav__link.pf-m-current:hover {
+  color: var(--ss-ink);
+  font-weight: 600;
+}
+
+html .pf-v5-c-nav .pf-v5-c-nav__link.pf-m-current::after,
+html .pf-v5-c-nav .pf-v5-c-nav__link.pf-m-current:hover::after {
+  left: calc(var(--ss-trail-x) - 5.5px);
+  width: 12px;
+  height: 12px;
+  margin-top: -6px;
+  border: 1px solid var(--ss-accent);
+  background: radial-gradient(circle, var(--ss-accent) 0 2px, var(--ss-ground) 2.5px);
+  box-shadow: 0 0 0 4px var(--ss-ground);
+}
+
+/* A section whose child is the current page: its node is filled, solid. */
+html .pf-v5-c-nav__item.pf-m-expandable.pf-m-current > .pf-v5-c-nav__link {
+  color: var(--ss-ink);
+}
+html .pf-v5-c-nav__item.pf-m-expandable.pf-m-current > .pf-v5-c-nav__link::after {
+  background-color: var(--ss-ink);
+}
+
+html .pf-v5-c-nav__toggle {
+  color: var(--ss-ink-faint);
+}
+
+/* ── The page ────────────────────────────────────────
+   One left-aligned column, wide enough for the data lists and no wider:
+   past 64rem a session row is mostly air. */
+html .pf-v5-c-page__main > .pf-v5-c-page__main-section {
+  max-width: 64rem;
+  padding: 0 3rem 2.5rem;
+}
+
+/* The page header: the title is the largest thing on the page and the
+   lightest, as the login page's headline is. */
+html .pf-v5-c-page__main > .pf-v5-c-page__main-section:first-child {
+  padding-top: 3rem;
+  padding-bottom: 2.25rem;
+}
+
+html .pf-v5-c-page__main-section .pf-v5-c-content h1,
+html .pf-v5-c-page__main-section .pf-v5-c-content h1.pf-v5-c-title {
+  margin: 0 0 0.5rem;
+  color: var(--ss-ink);
+  font-size: 2.25rem;
+  font-weight: 300;
+  line-height: 1.15;
+  letter-spacing: -0.01em;
+}
+
+html .pf-v5-c-page__main-section .pf-v5-c-content p {
+  margin: 0;
+  max-width: 40rem;
+  color: var(--ss-ink-muted);
+  font-size: 1.0625rem;
+  line-height: 1.55;
+}
+
+/* Section headings ("General", "Basic authentication", "Signed in devices"). */
+html .pf-v5-c-page__main .pf-v5-c-title.pf-m-xl {
+  margin-top: 0;
+  color: var(--ss-ink);
+  font-size: 1.25rem;
+  font-weight: 600;
+  line-height: 1.3;
+  letter-spacing: 0;
+}
+
+/* A credential type's own heading ("Password", "Authenticator application"). */
+html .pf-v5-c-page__main .pf-v5-c-title.pf-m-md {
+  color: var(--ss-ink);
+  font-size: 1rem;
+  font-weight: 600;
+  margin-bottom: 0.25rem;
+}
+
+html .pf-v5-c-page__main strong,
+html .pf-v5-c-page__main b {
+  font-weight: 600;
+}
+
+/* Links — text links and buttons styled as links alike — carry the login
+   page's signature: a dotted underline at half strength that steps aside on
+   hover. With the default white accent it is the only thing telling a link
+   from a label, so it is never left off. */
+html .pf-v5-c-page__main a:not(.pf-v5-c-button):not(.pf-v5-c-jump-links__link),
+html .pf-v5-c-button.pf-m-link:not(.pf-m-plain):not(.pf-m-inline) {
+  color: var(--ss-accent);
+  text-decoration-line: underline;
+  text-decoration-style: dotted;
+  text-decoration-thickness: 1px;
+  text-decoration-color: color-mix(in srgb, var(--ss-accent) 55%, transparent);
+  text-underline-offset: 0.28em;
+}
+html .pf-v5-c-page__main a:not(.pf-v5-c-button):not(.pf-v5-c-jump-links__link):hover,
+html .pf-v5-c-button.pf-m-link:not(.pf-m-plain):not(.pf-m-inline):hover {
+  color: var(--ss-accent);
+  text-decoration-color: transparent;
+}
+
+/* ── Buttons ─────────────────────────────────────────
+   Primary is the login page's button: filled with the app's primaryColor
+   (white by default), labelled in the ground colour so any brand stays
+   readable. Secondary is the login's outline. PatternFly draws button
+   borders with ::after; those are dropped and the edges drawn inset. */
+html .pf-v5-c-button {
+  font-family: var(--ss-font);
+  font-size: 0.9375rem;
+  border-radius: var(--ss-radius-control);
+}
+
+html .pf-v5-c-button.pf-m-primary,
+html .pf-v5-c-button.pf-m-secondary,
+html .pf-v5-c-button.pf-m-danger {
+  padding: 0.5625rem 1.25rem;
+  font-weight: 600;
+  line-height: 1.25;
+}
+
+html .pf-v5-c-button.pf-m-primary::after,
+html .pf-v5-c-button.pf-m-secondary::after,
+html .pf-v5-c-button.pf-m-danger::after,
+html .pf-v5-c-button.pf-m-control::after {
+  border-width: 0;
+}
+
+html .pf-v5-c-button.pf-m-primary {
+  background-color: var(--brand-primary);
+  color: var(--brand-bg);
+}
+html .pf-v5-c-button.pf-m-primary:hover {
+  background-color: var(--brand-primary);
+  color: var(--brand-bg);
+  filter: brightness(0.92);
+}
+html .pf-v5-c-button.pf-m-primary:active {
+  filter: brightness(0.84);
+}
+
+html .pf-v5-c-button.pf-m-secondary {
+  background-color: transparent;
+  color: var(--ss-ink);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.6);
+}
+html .pf-v5-c-button.pf-m-secondary:hover {
+  background-color: rgba(255, 255, 255, 0.075);
+  color: var(--ss-ink);
+  box-shadow: inset 0 0 0 1px #ffffff;
+}
+html .pf-v5-c-button.pf-m-secondary:active {
+  background-color: rgba(255, 255, 255, 0.15);
+}
+
+/* Deleting an account is not an ordinary action and must not look like one:
+   the one filled colour in the theme that means something. */
+html .pf-v5-c-button.pf-m-danger {
+  background-color: var(--ss-danger-fill);
+  color: #ffffff;
+}
+html .pf-v5-c-button.pf-m-danger:hover {
+  background-color: var(--ss-danger-fill-hover);
+  color: #ffffff;
+}
+
+html .pf-v5-c-button.pf-m-link {
+  color: var(--ss-accent);
+  font-weight: 600;
+}
+html .pf-v5-c-button.pf-m-link.pf-m-danger {
+  background-color: transparent;
+  color: var(--ss-danger);
+}
+
+html .pf-v5-c-button.pf-m-plain {
+  color: var(--ss-ink-muted);
+}
+html .pf-v5-c-button.pf-m-plain:hover {
+  color: var(--ss-ink);
+}
+
+/* ── Focus ───────────────────────────────────────────
+   One ring everywhere, in the accent, the gateway pages' 2px outline. */
+html .pf-v5-c-button:focus-visible,
+html .pf-v5-c-menu-toggle:focus-visible,
+html .pf-v5-c-nav__link:focus-visible,
+html .pf-v5-c-jump-links__link:focus-visible,
+html .pf-v5-c-expandable-section__toggle:focus-visible,
+html .pf-v5-c-menu__item:focus-visible,
+html .pf-v5-c-masthead__brand:focus-visible,
+html .pf-v5-c-page__main a:focus-visible {
+  outline: 2px solid var(--ss-accent);
+  outline-offset: 2px;
+  box-shadow: none;
+}
+html .pf-v5-c-nav__link:focus-visible,
+html .pf-v5-c-menu__item:focus-visible {
+  outline-offset: -2px;
+}
+
+/* ── Forms ───────────────────────────────────────────
+   Labels above their fields, as on the login page, in a column a line of
+   text can be read across. PatternFly's horizontal form put a 150px label
+   gutter beside every field, which on a phone and in German alike was a
+   column of wrapped labels. */
+html .pf-v5-c-form {
+  --pf-v5-c-form--GridGap: 1.375rem;
+}
+
+html .pf-v5-c-form .pf-v5-c-form__group {
+  max-width: 36rem;
+}
+
+html .pf-v5-c-form.pf-m-horizontal .pf-v5-c-form__group {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  row-gap: 0.5rem;
+}
+
+html .pf-v5-c-form.pf-m-horizontal .pf-v5-c-form__group .pf-v5-c-form__group-label,
+html .pf-v5-c-form.pf-m-horizontal .pf-v5-c-form__group .pf-v5-c-form__group-control,
+html .pf-v5-c-form.pf-m-horizontal .pf-v5-c-form__group.pf-m-action .pf-v5-c-form__group-control {
+  grid-column: 1;
+  padding-top: 0;
+}
+
+html .pf-v5-c-form__label {
+  color: var(--ss-ink);
+  font-size: 0.875rem;
+  font-weight: 600;
+}
+
+html .pf-v5-c-form__label-required {
+  color: var(--ss-ink-faint);
+  font-weight: 400;
+}
+
+html .pf-v5-c-form__helper-text,
+html .pf-v5-c-helper-text__item-text {
+  color: var(--ss-ink-muted);
+  font-size: 0.875rem;
+}
+
+/* PatternFly clips the action row (overflow: hidden), which cut the focus
+   ring around Save down to one edge. */
+html .pf-v5-c-form__group.pf-m-action {
+  margin-top: 0.75rem;
+  overflow: visible;
+}
+html .pf-v5-c-form__actions {
+  gap: 0.75rem;
+}
+
+/* Fields, selects and the search box share one edge: a 1px line all round,
+   brighter on hover, and the login page's doubled white line on focus.
+   PatternFly's own edges are pseudo-elements and are dropped. */
+html .pf-v5-c-form-control,
+html .pf-v5-c-page__main .pf-v5-c-menu-toggle:not(.pf-m-plain):not(.pf-m-primary):not(.pf-m-secondary),
+html .pf-v5-c-text-input-group,
+html .pf-v5-c-modal-box .pf-v5-c-menu-toggle:not(.pf-m-plain):not(.pf-m-primary):not(.pf-m-secondary) {
+  background-color: rgba(255, 255, 255, 0.03);
+  color: var(--ss-ink);
+  border-radius: var(--ss-radius-control);
+  box-shadow: inset 0 0 0 1px var(--ss-rule-strong);
+  min-height: 2.75rem;
+}
+
+html .pf-v5-c-form-control::before,
+html .pf-v5-c-form-control::after,
+html .pf-v5-c-page__main .pf-v5-c-menu-toggle::before,
+html .pf-v5-c-page__main .pf-v5-c-menu-toggle::after,
+html .pf-v5-c-modal-box .pf-v5-c-menu-toggle::before,
+html .pf-v5-c-modal-box .pf-v5-c-menu-toggle::after,
+html .pf-v5-c-text-input-group__main::before,
+html .pf-v5-c-text-input-group__main::after,
+html .pf-v5-c-text-input-group::before,
+html .pf-v5-c-text-input-group::after {
+  border-width: 0;
+}
+
+html .pf-v5-c-form-control:hover,
+html .pf-v5-c-page__main .pf-v5-c-menu-toggle:not(.pf-m-plain):not(.pf-m-primary):not(.pf-m-secondary):hover,
+html .pf-v5-c-text-input-group:hover {
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.5);
+}
+
+html .pf-v5-c-form-control:focus-within,
+html .pf-v5-c-page__main .pf-v5-c-menu-toggle:not(.pf-m-plain):not(.pf-m-primary):not(.pf-m-secondary):focus-visible,
+html .pf-v5-c-page__main .pf-v5-c-menu-toggle:not(.pf-m-plain):not(.pf-m-primary):not(.pf-m-secondary).pf-m-expanded,
+html .pf-v5-c-text-input-group:focus-within {
+  outline: 0;
+  box-shadow: inset 0 0 0 1px var(--ss-accent), 0 0 0 1px var(--ss-accent);
+}
+
+html .pf-v5-c-form-control > input,
+html .pf-v5-c-form-control > select,
+html .pf-v5-c-form-control > textarea,
+html .pf-v5-c-text-input-group__text-input {
+  color: var(--ss-ink);
+  font-family: var(--ss-font);
+  font-size: 1rem;
+  font-weight: 300;
+  outline: 0;
+}
+
+html .pf-v5-c-form-control > input,
+html .pf-v5-c-form-control > select {
+  padding: 0.625rem 0.875rem;
+}
+
+html .pf-v5-c-form-control > input::placeholder,
+html .pf-v5-c-text-input-group__text-input::placeholder {
+  color: var(--ss-ink-faint);
+}
+
+html .pf-v5-c-form-control.pf-m-disabled,
+html .pf-v5-c-form-control.pf-m-readonly {
+  background-color: transparent;
+  box-shadow: inset 0 0 0 1px var(--ss-rule);
+}
+html .pf-v5-c-form-control.pf-m-disabled > input,
+html .pf-v5-c-form-control.pf-m-readonly > input {
+  color: var(--ss-ink-muted);
+}
+
+html .pf-v5-c-form-control.pf-m-error {
+  box-shadow: inset 0 0 0 1px var(--ss-danger);
+}
+html .pf-v5-c-form-control.pf-m-error:focus-within {
+  box-shadow: inset 0 0 0 1px var(--ss-danger), 0 0 0 1px var(--ss-danger);
+}
+html .pf-v5-c-helper-text__item.pf-m-error,
+html .pf-v5-c-helper-text__item.pf-m-error .pf-v5-c-helper-text__item-text {
+  color: var(--ss-danger);
+}
+
+html .pf-v5-c-page__main .pf-v5-c-menu-toggle:not(.pf-m-plain) .pf-v5-c-menu-toggle__text {
+  font-weight: 300;
+}
+
+/* The search box and its arrow button are one control. */
+html .pf-v5-c-input-group > .pf-v5-c-input-group__item:first-child .pf-v5-c-text-input-group {
+  border-top-right-radius: 0;
+  border-bottom-right-radius: 0;
+}
+html .pf-v5-c-input-group .pf-v5-c-button.pf-m-control {
+  min-height: 2.75rem;
+  margin-left: -1px;
+  background-color: transparent;
+  color: var(--ss-ink-muted);
+  border-radius: 0 var(--ss-radius-control) var(--ss-radius-control) 0;
+  box-shadow: inset 0 0 0 1px var(--ss-rule-strong);
+}
+html .pf-v5-c-input-group .pf-v5-c-button.pf-m-control:hover {
+  background-color: rgba(255, 255, 255, 0.075);
+  color: var(--ss-ink);
+}
+html .pf-v5-c-text-input-group__icon {
+  color: var(--ss-ink-faint);
+}
+
+/* ── Jump links ("Jump to section") ──────────────────
+   A short trail of its own, drawn the same way as the navigation's. */
+html .pf-v5-c-jump-links__label {
+  color: var(--ss-ink-muted);
+  font-size: 0.875rem;
+  font-weight: 600;
+}
+
+html .pf-v5-c-jump-links.pf-m-vertical {
+  --pf-v5-c-jump-links__list--before--BorderColor: var(--ss-rule-strong);
+  --pf-v5-c-jump-links__list--before--BorderLeftWidth: 1px;
+}
+
+html .pf-v5-c-jump-links__link {
+  color: var(--ss-ink-muted);
+  font-weight: 400;
+}
+html .pf-v5-c-jump-links__link:hover {
+  color: var(--ss-ink);
+}
+html .pf-v5-c-jump-links__link::before {
+  border-width: 0;
+}
+html .pf-v5-c-jump-links__item.pf-m-current .pf-v5-c-jump-links__link {
+  color: var(--ss-ink);
+  font-weight: 600;
+}
+html .pf-v5-c-jump-links.pf-m-vertical .pf-v5-c-jump-links__item.pf-m-current .pf-v5-c-jump-links__link::after {
+  content: "";
+  position: absolute;
+  left: -5.5px;
+  top: 50%;
+  width: 12px;
+  height: 12px;
+  margin-top: -6px;
+  border: 1px solid var(--ss-accent);
+  border-radius: 50%;
+  background: radial-gradient(circle, var(--ss-accent) 0 2px, var(--ss-ground) 2.5px);
+  box-shadow: 0 0 0 4px var(--ss-ground);
+}
+html .pf-v5-c-jump-links.pf-m-vertical .pf-v5-c-jump-links__link {
+  position: relative;
+}
+
+/* ── Panels: data lists ──────────────────────────────
+   Every list in the console — credentials, sessions, providers,
+   applications — is a PatternFly data list. Each becomes one flat panel with
+   hairline rows, as the account selector's card is: no drop shadow, no
+   PatternFly half-centimetre gaps between rows. */
+html .pf-v5-c-data-list {
+  background-color: var(--ss-panel);
+  border: 1px solid var(--ss-rule);
+  border-radius: var(--ss-radius-panel);
+}
+
+html .pf-v5-c-data-list .pf-v5-c-data-list__item {
+  background-color: transparent;
+  border-block-end: 1px solid var(--ss-rule-soft);
+}
+html .pf-v5-c-data-list .pf-v5-c-data-list__item:last-child {
+  border-block-end: 0;
+}
+html .pf-v5-c-data-list .pf-v5-c-data-list__item::before {
+  background-color: transparent;
+}
+
+html .pf-v5-c-data-list .pf-v5-c-data-list__item-row {
+  padding-inline: 1.25rem;
+}
+
+/* Device activity puts every session in ONE item, as rows of it; without a
+   rule between them the sessions run together. */
+html .pf-v5-c-data-list .pf-v5-c-data-list__item-row + .pf-v5-c-data-list__item-row {
+  border-top: 1px solid var(--ss-rule-soft);
+}
+
+html .pf-v5-c-data-list .pf-v5-c-data-list__cell {
+  color: var(--ss-ink);
+}
+
+html .pf-v5-c-data-list .pf-v5-c-data-list__expandable-content {
+  background-color: transparent;
+  box-shadow: none;
+}
+
+/* The Applications list's column headings. */
+html #applications-list-header strong {
+  color: var(--ss-ink-muted);
+  font-size: 0.875rem;
+  font-weight: 600;
+}
+
+/* An empty list says so quietly. */
+html [data-testid$="not-set-up"],
+html #linked-idps .pf-v5-c-data-list__cell:only-child {
+  color: var(--ss-ink-muted);
+}
+
+/* Session rows: the device is the heading, the facts are small and quiet. */
+html .session-title {
+  color: var(--ss-ink);
+  font-weight: 600;
+}
+
+html .pf-v5-c-description-list__term {
+  color: var(--ss-ink-muted);
+  font-size: 0.8125rem;
+  font-weight: 600;
+}
+html .pf-v5-c-description-list__description {
+  color: var(--ss-ink);
+  font-size: 0.9375rem;
+}
+
+/* ── Labels (pills) ──────────────────────────────────
+   Outlined, never filled. "Current session" is the one that means
+   something, and gets the login page's success green with a node in front. */
+html .pf-v5-c-label {
+  background-color: transparent;
+  color: var(--ss-ink-muted);
+  font-size: 0.8125rem;
+  font-weight: 400;
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.22);
+}
+html .pf-v5-c-label .pf-v5-c-label__content {
+  color: inherit;
+}
+html .pf-v5-c-label .pf-v5-c-label__content::before {
+  border-width: 0;
+}
+html .pf-v5-c-label.pf-m-green {
+  color: var(--ss-success);
+  box-shadow: inset 0 0 0 1px rgba(130, 230, 173, 0.4);
+}
+html .pf-v5-c-label.pf-m-green .pf-v5-c-label__text::before {
+  content: "";
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  margin: 0 0.4rem 0.1rem 0;
+  border-radius: 50%;
+  background-color: currentColor;
+  vertical-align: middle;
+}
+
+/* ── Toolbar and pagination above a list ─────────────*/
+html .pf-v5-c-page__main .pf-v5-c-toolbar {
+  background-color: transparent;
+  padding-block: 0 0.75rem;
+}
+html .pf-v5-c-page__main .pf-v5-c-toolbar__content {
+  padding-inline: 0;
+}
+html .pf-v5-c-pagination {
+  color: var(--ss-ink-muted);
+}
+html .pf-v5-c-pagination b {
+  font-weight: 600;
+}
+
+/* ── Account deletion ────────────────────────────────
+   Set apart from the form it follows by a rule, and kept quiet until it is
+   opened: the toggle is muted, the panel it opens is the login page's danger
+   alert. */
+html [data-testid="delete-account"] {
+  max-width: 36rem;
+  margin-top: 2.75rem;
+  padding-top: 1.5rem;
+  border-top: 1px solid var(--ss-rule);
+}
+
+html .pf-v5-c-expandable-section__toggle {
+  color: var(--ss-ink-muted);
+  font-weight: 600;
+}
+html .pf-v5-c-expandable-section__toggle:hover {
+  color: var(--ss-ink);
+}
+html .pf-v5-c-expandable-section__toggle-icon {
+  color: inherit;
+}
+
+/* ── Alerts: inline, and the toasts after a save ─────*/
+html .pf-v5-c-alert {
+  background-color: var(--ss-raised);
+  color: var(--ss-ink);
+  border: 0;
+  border-radius: var(--ss-radius-panel);
+  box-shadow: inset 0 0 0 1px var(--ss-rule);
+}
+html .pf-v5-c-alert::before {
+  border-width: 0;
+}
+html .pf-v5-c-alert__title {
+  color: var(--ss-ink);
+  font-weight: 600;
+}
+html .pf-v5-c-alert__description {
+  color: var(--ss-ink-muted);
+}
+
+html .pf-v5-c-alert.pf-m-inline.pf-m-danger {
+  background-color: rgba(255, 76, 76, 0.1);
+  box-shadow: inset 0 0 0 1px rgba(255, 76, 76, 0.4);
+}
+html .pf-v5-c-alert.pf-m-danger .pf-v5-c-alert__icon,
+html .pf-v5-c-alert.pf-m-danger .pf-v5-c-alert__title {
+  color: var(--ss-danger);
+}
+html .pf-v5-c-alert.pf-m-success .pf-v5-c-alert__icon,
+html .pf-v5-c-alert.pf-m-success .pf-v5-c-alert__title {
+  color: var(--ss-success);
+}
+html .pf-v5-c-alert.pf-m-warning .pf-v5-c-alert__icon,
+html .pf-v5-c-alert.pf-m-warning .pf-v5-c-alert__title {
+  color: var(--ss-warning);
+}
+html .pf-v5-c-alert.pf-m-info .pf-v5-c-alert__icon {
+  color: var(--ss-ink-muted);
+}
+
+html .pf-v5-c-alert-group.pf-m-toast .pf-v5-c-alert {
+  box-shadow: inset 0 0 0 1px var(--ss-rule-strong), 0 16px 40px rgba(0, 0, 0, 0.45);
+}
+
+/* ── Overlays: menus, modals ─────────────────────────
+   The only shadows in the theme, and only because these float over the
+   page and have to be seen to. */
+html .pf-v5-c-menu {
+  background-color: var(--ss-raised);
+  border-radius: var(--ss-radius-panel);
+  box-shadow: inset 0 0 0 1px var(--ss-rule), 0 16px 40px rgba(0, 0, 0, 0.45);
+  padding-block: 0.375rem;
+}
+html .pf-v5-c-menu__item {
+  color: var(--ss-ink);
+  font-weight: 300;
+}
+html .pf-v5-c-menu__list-item:hover,
+html .pf-v5-c-menu__list-item:focus-within {
+  background-color: var(--ss-panel-hover);
+}
+html .pf-v5-c-menu__list-item.pf-m-danger .pf-v5-c-menu__item {
+  color: var(--ss-danger);
+}
+
+html .pf-v5-c-backdrop {
+  background-color: rgba(8, 10, 12, 0.72);
+}
+
+html .pf-v5-c-modal-box {
+  background-color: var(--ss-raised);
+  color: var(--ss-ink);
+  border-radius: 10px;
+  box-shadow: inset 0 0 0 1px var(--ss-rule-strong), 0 24px 64px rgba(0, 0, 0, 0.55);
+}
+html .pf-v5-c-modal-box__title,
+html .pf-v5-c-modal-box__title-text {
+  color: var(--ss-ink);
+  font-size: 1.25rem;
+  font-weight: 600;
+}
+html .pf-v5-c-modal-box__body {
+  color: var(--ss-ink-muted);
+}
+
+html .pf-v5-c-tooltip__content,
+html .pf-v5-c-popover__content {
+  background-color: var(--ss-raised);
+  color: var(--ss-ink);
+  box-shadow: inset 0 0 0 1px var(--ss-rule-strong);
+}
+
+html .pf-v5-c-page__main hr {
+  border: 0;
+  border-top: 1px solid var(--ss-rule);
+}
+
+/* ── Sidebar as an overlay ───────────────────────────
+   Below PatternFly's xl breakpoint the sidebar slides in over the page, so
+   it needs a ground of its own and an edge. */
+@media (max-width: 1199.98px) {
+  html .pf-v5-c-page__sidebar {
+    background-color: var(--ss-ground);
+  }
+  html .pf-v5-c-page__sidebar.pf-m-expanded {
+    box-shadow: 16px 0 40px rgba(0, 0, 0, 0.45);
+  }
+}
+
+/* ── Tablet ──────────────────────────────────────────*/
+@media (max-width: 991.98px) {
+  html .pf-v5-c-page__main > .pf-v5-c-page__main-section {
+    padding: 0 2rem 2rem;
+  }
+  html .pf-v5-c-page__main > .pf-v5-c-page__main-section:first-child {
+    padding-top: 2.25rem;
+    padding-bottom: 1.75rem;
+  }
+}
+
+/* ── Phone ───────────────────────────────────────────
+   One masthead row, not two: below its inline breakpoint PatternFly moves
+   the toolbar onto a second line under the logo, which spent a sixth of a
+   phone screen on a menu button and an avatar. */
+@media (max-width: 767.98px) {
+  html .pf-v5-c-masthead {
+    --pf-v5-c-masthead--inset: 0.75rem;
+    grid-template-columns: max-content minmax(0, 1fr) max-content;
+    align-items: center;
+    min-height: 3.5rem;
+  }
+  html .pf-v5-c-masthead__toggle {
+    grid-column: 1;
+    grid-row: 1;
+  }
+  html .pf-v5-c-masthead__brand {
+    grid-column: 2;
+    grid-row: 1;
+  }
+  html .pf-v5-c-masthead__content {
+    grid-column: 3;
+    grid-row: 1;
+    order: 0;
+    min-height: 0;
+    margin: 0;
+  }
+  html .pf-v5-c-masthead__content .pf-v5-c-toolbar,
+  html .pf-v5-c-masthead__content .pf-v5-c-toolbar__content {
+    padding: 0;
+  }
+  html .pf-v5-c-masthead__brand img {
+    width: 2.125rem;
+    height: 2.125rem;
+    padding: 0.4rem;
+  }
+  html .pf-v5-c-masthead__brand::after {
+    padding-left: 1.125rem;
+    background-size: 0.625rem 1px;
+    font-size: 0.8125rem;
+    letter-spacing: 0.16rem;
+  }
+  /* A visit an app referred has "Back to <app>" in the bar, and a phone has
+     room for that or the wordmark, not both: the way back wins, and the logo
+     circle carries the brand alone. A long app name is cut, not allowed to
+     push the logo off the screen. */
+  html .pf-v5-c-masthead:has(.pf-v5-c-masthead__content a.pf-v5-c-button) .pf-v5-c-masthead__brand::after {
+    content: none;
+  }
+  html .pf-v5-c-masthead__content a.pf-v5-c-button {
+    display: inline-block;
+    max-width: 11.5rem;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    vertical-align: middle;
+  }
+
+  html .pf-v5-c-page__main > .pf-v5-c-page__main-section {
+    padding: 0 1rem 1.75rem;
+  }
+  html .pf-v5-c-page__main > .pf-v5-c-page__main-section:first-child {
+    padding-top: 1.75rem;
+    padding-bottom: 1.5rem;
+  }
+  html .pf-v5-c-page__main-section .pf-v5-c-content h1,
+  html .pf-v5-c-page__main-section .pf-v5-c-content h1.pf-v5-c-title {
+    font-size: 1.875rem;
+  }
+  html .pf-v5-c-page__main-section .pf-v5-c-content p {
+    font-size: 1rem;
+  }
+
+  /* On a phone "Jump to section" is a list of the one or two headings
+     directly below it; scrolling is the faster jump. Its grid cell goes with
+     it, or its padding stays behind as a gap above the form. */
+  html .pf-v5-c-page__main .pf-v5-c-jump-links,
+  html .pf-v5-c-page__main .pf-v5-l-grid__item:has(.pf-v5-c-jump-links) {
+    display: none;
+  }
+
+  html .pf-v5-c-form .pf-v5-c-form__group {
+    max-width: none;
+  }
+
+  /* A heading with actions beside it ("Signed in devices" + two buttons)
+     puts the actions on their own line rather than squeezing the heading
+     into a column one word wide. */
+  html .pf-v5-c-page__main .pf-v5-l-split.pf-m-gutter {
+    flex-wrap: wrap;
+    row-gap: 0.75rem;
+  }
+  html .pf-v5-c-page__main .pf-v5-l-split.pf-m-gutter > .pf-v5-l-split__item.pf-m-fill {
+    flex-basis: 100%;
+  }
+
+  /* Data lists. PatternFly stacks the cells under each other below md but
+     keeps the desktop's 1.5rem above every one, and puts a credential's
+     button between its name and its date. Rows get their own padding, cells
+     a small gap, and the action comes last. */
+  html .pf-v5-c-data-list .pf-v5-c-data-list__item-row {
+    padding: 1rem;
+  }
+  html .pf-v5-c-data-list.pf-m-grid-md .pf-v5-c-data-list__item-content {
+    row-gap: 0.375rem;
+    padding-bottom: 0;
+  }
+  html .pf-v5-c-data-list.pf-m-grid-md .pf-v5-c-data-list__cell {
+    padding-top: 0;
+    padding-bottom: 0;
+  }
+  html .pf-v5-c-data-list.pf-m-grid-md .pf-v5-c-data-list__item-content > .pf-v5-c-data-list__item-action {
+    order: 2;
+    grid-column: 1 / -1;
+    justify-self: start;
+    margin: 0.5rem 0 0;
+    padding: 0;
+  }
+  html .pf-v5-c-data-list.pf-m-grid-md .pf-v5-c-data-list__item-row > .pf-v5-c-data-list__item-action {
+    padding-block: 0;
+  }
+  html .pf-v5-c-data-list.pf-m-grid-md .pf-v5-c-data-list__item-control {
+    padding-block: 0;
+  }
+  /* A linked-account row with no username has an empty cell for it. */
+  html .pf-v5-c-data-list__cell:has(> .pf-v5-l-split > .pf-v5-l-split__item > span:empty:only-child) {
+    display: none;
+  }
+  /* Column headings over a list that no longer has columns. */
+  html #applications-list-header {
+    display: none;
+  }
+
+  /* A session: icon, device and its Sign out button on one line, the facts
+     below. PatternFly gave the button a twelfth of the row, and on a phone
+     it hung off the edge of the screen. */
+  html .signed-in-device-list .pf-v5-c-data-list__expandable-content-body {
+    padding: 0;
+  }
+  html .signed-in-device-list .pf-v5-l-grid {
+    grid-template-columns: 1.25rem minmax(0, 1fr) auto;
+    column-gap: 0.75rem;
+    row-gap: 0.75rem;
+  }
+  html .signed-in-device-list .pf-v5-l-grid > .pf-v5-l-grid__item {
+    grid-column: auto;
+    grid-row: auto;
+  }
+  html .signed-in-device-list .pf-v5-l-grid > .pf-v5-l-grid__item:last-child {
+    grid-column: 2 / -1;
+  }
+  html .signed-in-device-list .pf-v5-c-description-list {
+    --pf-v5-c-description-list--RowGap: 0.875rem;
+    row-gap: 0.875rem;
+  }
+  html .signed-in-device-list .pf-v5-c-description-list__group {
+    row-gap: 0.125rem;
+  }
+}
+
+/* ── Motion ──────────────────────────────────────────
+   Transitions answer a hover or a focus and nothing else; the one moment of
+   unprompted motion is the trail drawing itself down the sidebar when the
+   console first loads. None of it runs for a reader who asked for less. */
+@media (prefers-reduced-motion: no-preference) {
+  html .pf-v5-c-nav .pf-v5-c-nav__link,
+  html .pf-v5-c-nav .pf-v5-c-nav__link::after,
+  html .pf-v5-c-button,
+  html .pf-v5-c-menu-toggle,
+  html .pf-v5-c-form-control,
+  html .pf-v5-c-text-input-group,
+  html .pf-v5-c-jump-links__link,
+  html .pf-v5-c-expandable-section__toggle {
+    transition: color 0.15s ease, background-color 0.15s ease, box-shadow 0.15s ease, filter 0.15s ease;
+  }
+
+  html .pf-v5-c-nav > .pf-v5-c-nav__list::before {
+    animation: saas-stack-trail 0.7s cubic-bezier(0.2, 0.7, 0.2, 1) both;
+  }
+}
+
+@keyframes saas-stack-trail {
+  from {
+    transform: scaleY(0);
+  }
+  to {
+    transform: scaleY(1);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html .pf-v5-c-nav > .pf-v5-c-nav__list::before {
+    animation: none !important;
+  }
+}
+
+/* ── The marker the branding test looks for ──────────
+   A single custom property that only this theme sets. An end-to-end test can
+   read it off the live page and know it is looking at the stack's theme and
+   not at stock PatternFly, without having to assert on a colour that a
+   redesign is allowed to change. */
+:root {
+  --saas-stack-account-theme: "saas-stack";
+}

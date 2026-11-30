@@ -1,0 +1,13 @@
+Hola, {{holderName}}:
+
+Aquí tiene su clave de licencia {{planName}} para {{appName}}.
+
+{{licenseKey}}
+
+  Válida hasta el:            {{expiresAt}}
+  Fin del período de gracia:  {{graceUntil}}
+
+Introdúzcala en su instalación como clave de licencia. Se renueva
+automáticamente cada vez que se renueva su suscripción, y su instalación puede
+obtener por sí misma la clave vigente; este correo es, por tanto, una
+comodidad y no la única copia.

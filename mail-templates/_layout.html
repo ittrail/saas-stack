@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="{{lang}}">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{brandName}}</title>
+</head>
+<body style="margin:0;padding:0;background:#f4f5f7;">
+  <!-- Mail clients are twenty years behind; tables and inline styles are not a
+       stylistic choice here, they are the only thing that renders everywhere. -->
+  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#f4f5f7;padding:24px 12px;">
+    <tr>
+      <td align="center">
+        <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:560px;background:#ffffff;border-radius:10px;border:1px solid #e3e5e8;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;color:#1f2328;">
+          <tr>
+            <td style="padding:24px 28px 8px 28px;border-bottom:1px solid #eef0f2;">
+              <span style="font-size:15px;font-weight:600;letter-spacing:0.02em;color:#1f2328;">{{brandName}}</span>
+            </td>
+          </tr>
+          <tr>
+            <td style="padding:24px 28px;font-size:15px;line-height:1.55;">
+{{&body}}
+            </td>
+          </tr>
+          <tr>
+            <td style="padding:16px 28px 24px 28px;border-top:1px solid #eef0f2;font-size:12px;line-height:1.5;color:#6b7280;">
+              {{#supportEmail}}Questions? Write to <a href="mailto:{{supportEmail}}" style="color:#3355cc;">{{supportEmail}}</a>.<br>{{/supportEmail}}
+              This is an automated message about your {{appName}} account. You are receiving it because
+              this address is registered with that account and the message concerns your subscription,
+              payment, credits or licence &mdash; it is not marketing and cannot be unsubscribed from
+              while the account exists.
+            </td>
+          </tr>
+          <!-- Who is sending, in law. The operator's legal identity and the links every
+               commercial message from an EU business has to carry. Filled from BRAND_*
+               on paygate; nothing here is a fixed string. -->
+          {{#legalName}}
+          <tr>
+            <td style="padding:0 28px 22px 28px;font-size:11px;line-height:1.5;color:#9ca3af;">
+              {{legalName}}{{#legalAddressLines}} &middot; {{.}}{{/legalAddressLines}}{{#legalEmail}} &middot; <a href="mailto:{{legalEmail}}" style="color:#9ca3af;">{{legalEmail}}</a>{{/legalEmail}}<br>
+              {{#imprintUrl}}<a href="{{imprintUrl}}" style="color:#9ca3af;">Legal notice</a>{{/imprintUrl}}{{#privacyUrl}} &middot; <a href="{{privacyUrl}}" style="color:#9ca3af;">Privacy notice</a>{{/privacyUrl}}{{#termsUrl}} &middot; <a href="{{termsUrl}}" style="color:#9ca3af;">Platform terms</a>{{/termsUrl}}
+            </td>
+          </tr>
+          {{/legalName}}
+        </table>
+      </td>
+    </tr>
+  </table>
+</body>
+</html>

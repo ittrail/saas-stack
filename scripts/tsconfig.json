@@ -1,0 +1,24 @@
+{
+  // The e2e suites and probes. Run by tsx as ES modules (they use
+  // `import.meta.url`), so they are checked as ES modules — the root base's
+  // NodeNext would treat them as CommonJS, because the root package.json
+  // declares no "type". Bundler resolution is what lets an `.js` import
+  // find its `.ts` source and a workspace package resolve to `src/`.
+  //
+  // `mcp-integration-probe.ts` is left out on purpose: it imports the
+  // auth-gateway's BUILT adapter (`dist/`), because it is run with
+  // `node --experimental-strip-types` against a throwaway Keycloak, and a
+  // typecheck that demanded the build artefact would fail on every clean
+  // checkout for a probe nobody runs in CI.
+  "extends": "../tsconfig.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "rootDir": "..",
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "lib": ["ES2022", "DOM"],
+    "types": ["node"]
+  },
+  "include": ["."],
+  "exclude": ["mcp-integration-probe.ts"]
+}

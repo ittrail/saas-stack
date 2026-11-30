@@ -1,0 +1,31 @@
+Hello {{holderName}},
+
+This confirms that we received your cancellation on {{receivedAt}}. Below is
+what we received.
+
+  Name:           {{holderName}}
+  Email address:  {{email}}
+  Received:       {{receivedAt}}
+  Type:           {{#extraordinary}}Extraordinary cancellation{{/extraordinary}}{{^extraordinary}}Ordinary cancellation{{/extraordinary}}{{#reason}}
+  Reason:         {{reason}}{{/reason}}
+{{#contracts}}
+Your {{planName}} subscription is cancelled and ends on {{endsAt}}. You can
+keep using it until then.
+{{#keepUrl}}If you did not send this cancellation, you can keep the subscription until {{endsAt}}:
+{{keepUrl}}
+{{/keepUrl}}{{/contracts}}{{#storeContracts}}
+{{planName}} was bought through {{storeName}}. A subscription bought there can
+only be cancelled in {{storeName}} itself, so this request does not end it.
+Please cancel it there.
+{{#manageUrl}}
+Manage your {{storeName}} subscriptions: {{manageUrl}}
+{{/manageUrl}}{{/storeContracts}}{{#notFound}}
+Your request has been received and recorded. We will check it and reply to you
+at {{email}}.
+{{/notFound}}{{#extraordinary}}
+You asked for an extraordinary cancellation{{#reason}} for the reason given above{{/reason}}. We
+will review it and get back to you. In any case, your subscription is
+cancelled with effect from the end of its current term at the latest.
+{{/extraordinary}}
+Please keep this message. It confirms what you sent us and when we received
+it.

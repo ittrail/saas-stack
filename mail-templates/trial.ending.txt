@@ -1,0 +1,13 @@
+Hello {{holderName}},
+
+Your trial of {{planName}} on {{appName}} ends on {{periodEnd}}{{#daysRemaining}} - that is in
+{{daysRemaining}} days{{/daysRemaining}}.
+
+If you do nothing, the trial converts to the paid {{planName}} plan and the
+first charge is taken then. If you would rather not continue, cancel before
+{{periodEnd}} and you will not be charged.
+{{^storeName}}{{#portalUrl}}
+Manage your trial: {{portalUrl}}
+{{/portalUrl}}{{/storeName}}{{#storeName}}
+This subscription is managed through {{storeName}}; you can cancel it there.
+{{/storeName}}

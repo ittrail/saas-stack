@@ -1,0 +1,16 @@
+Guten Tag {{holderName}},
+
+Ihr Tarif bei {{appName}} wurde von {{previousPlanName}} auf {{planName}} umgestellt.
+
+  Bisheriger Tarif:      {{previousPlanName}}
+  Neuer Tarif:           {{planName}}
+  Nächste Verlängerung:  {{periodEnd}}
+
+Ab sofort gelten die niedrigeren Limits. Was sie bereits überschreitet, bleibt
+lesbar, neue Nutzung ist jedoch begrenzt.
+{{^storeName}}{{#portalUrl}}
+Tarif ansehen: {{portalUrl}}
+{{/portalUrl}}{{/storeName}}{{#storeName}}
+Dieses Abonnement wird über {{storeName}} verwaltet. Rechnungen und Kündigung
+finden Sie dort.
+{{/storeName}}

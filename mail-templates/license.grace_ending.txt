@@ -1,0 +1,11 @@
+Hello {{holderName}},
+
+This is the last reminder. Your {{planName}} licence for {{appName}} expired on
+{{expiresAt}} and has been running on its grace period since. That grace ends
+on {{graceUntil}}{{#daysRemaining}}, in {{daysRemaining}} days{{/daysRemaining}}.
+
+After that the software stops accepting the licence. Renewing the subscription
+issues a new one immediately.
+{{#portalUrl}}
+Renew now: {{portalUrl}}
+{{/portalUrl}}

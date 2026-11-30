@@ -1,0 +1,1 @@
+Letzte Erinnerung: Ihre Lizenz für {{planName}} funktioniert nur noch bis zum {{graceUntil}}

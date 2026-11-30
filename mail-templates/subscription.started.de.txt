@@ -1,0 +1,16 @@
+Guten Tag {{holderName}},
+
+Ihr Tarif {{planName}} bei {{appName}} ist jetzt aktiv.
+
+  Tarif:            {{planName}}{{#isPaid}}
+  Abrechnung:       {{#yearly}}jährlich{{/yearly}}{{^yearly}}monatlich{{/yearly}}
+  Verlängerung am:  {{periodEnd}}{{/isPaid}}{{^isPaid}}
+  Kosten:           kostenlos{{/isPaid}}
+{{^storeName}}{{#portalUrl}}
+Zu Ihrem Konto: {{portalUrl}}
+{{/portalUrl}}
+Sie können Ihren Tarif jederzeit in Ihrem Konto ändern{{#isPaid}} oder kündigen{{/isPaid}}.
+{{/storeName}}{{#storeName}}
+Dieses Abonnement wird über {{storeName}} verwaltet. Rechnungen und Kündigung
+finden Sie dort.
+{{/storeName}}

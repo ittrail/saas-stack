@@ -1,0 +1,9 @@
+{
+  // Typechecks the tests and the example as well as `src`, which the build config
+  // deliberately does not: two of the registrar's rules — no realm-wide fields, no
+  // provider price id — are enforced by TYPES, and the `@ts-expect-error` directives
+  // that assert them are only checked when the tests are compiled.
+  "extends": "../../tsconfig.json",
+  "compilerOptions": { "noEmit": true, "rootDir": ".", "types": ["node"] },
+  "include": ["src", "test", "example"]
+}

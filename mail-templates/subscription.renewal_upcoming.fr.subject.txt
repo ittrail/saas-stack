@@ -1,0 +1,1 @@
+Votre abonnement {{planName}} sera renouvelé le {{periodEnd}}

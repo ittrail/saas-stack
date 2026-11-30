@@ -1,0 +1,16 @@
+{
+  "name": "@saas-stack/widgets",
+  "version": "1.2.0",
+  "license": "MIT",
+  "private": true,
+  "main": "./dist/saas-stack-widgets.js",
+  "scripts": {
+    "build": "esbuild src/index.ts --bundle --format=iife --global-name=SaasStack --outfile=dist/saas-stack-widgets.js --target=es2020 --minify",
+    "dev": "esbuild src/index.ts --bundle --format=iife --global-name=SaasStack --outfile=dist/saas-stack-widgets.js --target=es2020 --watch",
+    "test": "tsx --test test/*.test.ts"
+  },
+  "devDependencies": {
+    "esbuild": "^0.24.0",
+    "typescript": "^5.9.0"
+  }
+}

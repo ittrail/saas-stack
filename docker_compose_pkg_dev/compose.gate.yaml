@@ -1,0 +1,21 @@
+# Merged onto deploy/compose.yaml by docker-compose.yml's include. On a server with TLS
+# (COMPOSE_PROFILES=gate, docs/install.md), the gate serves the demo app beside the
+# stack's own hosts: its Caddyfile imports the release's unchanged and adds that one site.
+# scripts/check-dev-gate.sh checks it.
+services:
+  caddy:
+    configs:
+      - source: caddyfile
+        target: /etc/caddy/Caddyfile.release
+      - source: caddyfile-demo
+        target: /etc/caddy/Caddyfile
+
+configs:
+  caddyfile-demo:
+    content: |
+      import /etc/caddy/Caddyfile.release
+
+      test-app.saas-stack.${BASE_DOMAIN} {
+        import security_headers
+        reverse_proxy traefik:80
+      }

@@ -1,0 +1,31 @@
+Hola, {{holderName}}:
+
+Le confirmamos que hemos recibido su cancelación el {{receivedAt}}. A
+continuación puede ver lo que hemos recibido.
+
+  Nombre:              {{holderName}}
+  Correo electrónico:  {{email}}
+  Recibida el:         {{receivedAt}}
+  Tipo:                {{#extraordinary}}Cancelación extraordinaria{{/extraordinary}}{{^extraordinary}}Cancelación ordinaria{{/extraordinary}}{{#reason}}
+  Motivo:              {{reason}}{{/reason}}
+{{#contracts}}
+Su suscripción {{planName}} queda cancelada y finaliza el {{endsAt}}. Hasta
+entonces puede seguir utilizándola.
+{{#keepUrl}}Si usted no ha enviado esta cancelación, puede conservar la suscripción hasta el {{endsAt}}:
+{{keepUrl}}
+{{/keepUrl}}{{/contracts}}{{#storeContracts}}
+{{planName}} se contrató a través de {{storeName}}. Una suscripción contratada
+allí solo puede cancelarse en el propio {{storeName}}, por lo que esta
+solicitud no la finaliza. Por favor, cancélela allí.
+{{#manageUrl}}
+Gestionar suscripciones en {{storeName}}: {{manageUrl}}
+{{/manageUrl}}{{/storeContracts}}{{#notFound}}
+Hemos recibido y registrado su solicitud. La revisaremos y le responderemos a
+{{email}}.
+{{/notFound}}{{#extraordinary}}
+Ha solicitado una cancelación extraordinaria{{#reason}} por el motivo indicado arriba{{/reason}}. La
+revisaremos y nos pondremos en contacto con usted. En cualquier caso, su
+suscripción queda cancelada, como muy tarde, con efecto al final de su período
+vigente.
+{{/extraordinary}}
+Conserve este mensaje: confirma lo que nos envió y cuándo lo recibimos.

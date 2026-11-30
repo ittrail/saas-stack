@@ -1,0 +1,1 @@
+Su período de prueba termina el {{periodEnd}}

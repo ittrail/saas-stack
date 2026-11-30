@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+
+  <PropertyGroup>
+    <TargetFramework>net9.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <RootNamespace>SaasStack.Example</RootNamespace>
+    <UserSecretsId>saas-stack-dotnet-example</UserSecretsId>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="../../src/SaasStack.AspNetCore/SaasStack.AspNetCore.csproj" />
+  </ItemGroup>
+
+</Project>

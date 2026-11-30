@@ -1,0 +1,16 @@
+Guten Tag {{holderName}},
+
+Ihr Tarif {{planName}} bei {{appName}} ist beendet, und Ihr Konto nutzt
+wieder den kostenlosen Tarif.
+
+Ihre Daten sind weiterhin vorhanden. Mit einem neuen kostenpflichtigen Tarif
+erhalten Sie dessen Limits zurück.
+{{^storeName}}{{#portalUrl}}
+Tarif auswählen: {{portalUrl}}
+{{/portalUrl}}{{/storeName}}{{#storeName}}
+Dieses Abonnement wurde über {{storeName}} verwaltet. Die Rechnungen finden Sie
+dort.
+{{/storeName}}
+{{#refundDisplay}}
+Der nicht genutzte Rest Ihrer bezahlten Laufzeit, {{refundDisplay}}, wurde auf Ihr ursprüngliches Zahlungsmittel erstattet.
+{{/refundDisplay}}

@@ -1,0 +1,11 @@
+Bonjour {{holderName}},
+
+Merci pour votre achat sur {{appName}}. Il a été crédité sur votre compte et
+est disponible dès maintenant.
+
+{{#credits}}  {{amount}} {{name}}
+{{/credits}}
+  Payé :  {{#amountDisplay}}{{amountDisplay}}{{/amountDisplay}}{{^amountDisplay}}{{paidAmount}} {{currency}}{{/amountDisplay}}
+{{#portalUrl}}
+Voir votre solde : {{portalUrl}}
+{{/portalUrl}}

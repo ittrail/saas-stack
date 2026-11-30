@@ -1,0 +1,13 @@
+Hola, {{holderName}}:
+
+Su plan {{planName}} en {{appName}} se ha renovado. No necesita hacer nada.
+
+  Plan:                {{planName}}
+  Importe:             {{amountDisplay}}
+  Próxima renovación:  {{periodEnd}}
+{{^storeName}}{{#portalUrl}}
+Ver sus facturas: {{portalUrl}}
+{{/portalUrl}}{{/storeName}}{{#storeName}}
+Esta suscripción se gestiona a través de {{storeName}}. Allí encontrará sus
+facturas y podrá cancelarla.
+{{/storeName}}

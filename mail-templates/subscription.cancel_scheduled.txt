@@ -1,0 +1,16 @@
+Hello {{holderName}},
+
+Your {{planName}} plan on {{appName}} has been cancelled. Nothing changes yet -
+it keeps working until the end of the period you have already paid for.
+
+  Plan:         {{planName}}
+  Works until:  {{periodEnd}}
+
+If this was a mistake, you can restart the subscription before {{periodEnd}}
+and nothing will be interrupted.
+{{^storeName}}{{#portalUrl}}
+Restart the subscription: {{portalUrl}}
+{{/portalUrl}}{{/storeName}}{{#storeName}}
+This subscription is managed through {{storeName}}; invoices and cancellation
+are there.
+{{/storeName}}

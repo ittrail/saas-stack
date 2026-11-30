@@ -1,0 +1,14 @@
+Guten Tag {{holderName}},
+
+Ihr Tarif bei {{appName}} wurde von {{previousPlanName}} auf {{planName}} umgestellt.
+Die neuen Limits gelten ab sofort.
+
+  Bisheriger Tarif:      {{previousPlanName}}
+  Neuer Tarif:           {{planName}}
+  Nächste Verlängerung:  {{periodEnd}}
+{{^storeName}}{{#portalUrl}}
+Zu Ihrem Konto: {{portalUrl}}
+{{/portalUrl}}{{/storeName}}{{#storeName}}
+Dieses Abonnement wird über {{storeName}} verwaltet. Rechnungen und Kündigung
+finden Sie dort.
+{{/storeName}}

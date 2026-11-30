@@ -1,0 +1,13 @@
+Guten Tag {{holderName}},
+
+hier ist Ihr Lizenzschlüssel für {{planName}} bei {{appName}}.
+
+{{licenseKey}}
+
+  Gültig bis:       {{expiresAt}}
+  Nachfrist endet:  {{graceUntil}}
+
+Hinterlegen Sie ihn in Ihrer Installation als Lizenzschlüssel. Er wird bei
+jeder Verlängerung Ihres Abonnements automatisch erneuert, und Ihre
+Installation kann den jeweils aktuellen Schlüssel selbst abrufen – diese
+E-Mail ist also eine Annehmlichkeit, nicht die einzige Kopie.

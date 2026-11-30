@@ -1,0 +1,11 @@
+Hello {{holderName}},
+
+Thank you - your purchase on {{appName}} has been credited to your account and
+is available now.
+{{#credits}}
+  {{amount}} {{name}}{{/credits}}
+
+  Paid: {{#amountDisplay}}{{amountDisplay}}{{/amountDisplay}}{{^amountDisplay}}{{paidAmount}} {{currency}}{{/amountDisplay}}
+{{#portalUrl}}
+View your balance: {{portalUrl}}
+{{/portalUrl}}

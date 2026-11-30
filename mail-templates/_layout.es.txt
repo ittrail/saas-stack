@@ -1,0 +1,16 @@
+{{&body}}
+
+--
+{{brandName}} - {{appName}}
+{{#supportEmail}}¿Preguntas? Escriba a {{supportEmail}}
+{{/supportEmail}}Este es un mensaje automático sobre su cuenta de {{appName}}. Lo recibe
+porque esta dirección está registrada en esa cuenta y el mensaje se refiere a
+su suscripción, un pago, sus créditos o su licencia. No es publicidad.
+{{#legalName}}
+{{legalName}}{{#legalAddressLines}}
+{{.}}{{/legalAddressLines}}{{#legalEmail}}
+{{legalEmail}}{{/legalEmail}}
+{{#imprintUrl}}Aviso legal:                  {{imprintUrl}}
+{{/imprintUrl}}{{#privacyUrl}}Política de privacidad:       {{privacyUrl}}
+{{/privacyUrl}}{{#termsUrl}}Condiciones de la plataforma: {{termsUrl}}
+{{/termsUrl}}{{/legalName}}

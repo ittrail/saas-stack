@@ -1,0 +1,14 @@
+Guten Tag {{holderName}},
+
+Ihr Tarif {{planName}} bei {{appName}} wurde verlängert. Sie müssen nichts
+weiter tun.
+
+  Tarif:                 {{planName}}
+  Betrag:                {{amountDisplay}}
+  Nächste Verlängerung:  {{periodEnd}}
+{{^storeName}}{{#portalUrl}}
+Rechnungen ansehen: {{portalUrl}}
+{{/portalUrl}}{{/storeName}}{{#storeName}}
+Dieses Abonnement wird über {{storeName}} verwaltet. Rechnungen und Kündigung
+finden Sie dort.
+{{/storeName}}

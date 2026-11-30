@@ -1,0 +1,11 @@
+Hola, {{holderName}}:
+
+Gracias por su compra en {{appName}}. Ya se ha abonado en su cuenta y está
+disponible desde ahora.
+
+{{#credits}}  {{amount}} {{name}}
+{{/credits}}
+  Pagado:  {{#amountDisplay}}{{amountDisplay}}{{/amountDisplay}}{{^amountDisplay}}{{paidAmount}} {{currency}}{{/amountDisplay}}
+{{#portalUrl}}
+Ver su saldo: {{portalUrl}}
+{{/portalUrl}}

@@ -1,0 +1,16 @@
+Hola, {{holderName}}:
+
+Su plan en {{appName}} ha pasado de {{previousPlanName}} a {{planName}}.
+
+  Plan anterior:       {{previousPlanName}}
+  Plan nuevo:          {{planName}}
+  Próxima renovación:  {{periodEnd}}
+
+Los límites más bajos se aplican a partir de ahora. Lo que ya los supere se
+podrá seguir consultando, pero el nuevo uso queda limitado.
+{{^storeName}}{{#portalUrl}}
+Revisar su plan: {{portalUrl}}
+{{/portalUrl}}{{/storeName}}{{#storeName}}
+Esta suscripción se gestiona a través de {{storeName}}. Allí encontrará sus
+facturas y podrá cancelarla.
+{{/storeName}}

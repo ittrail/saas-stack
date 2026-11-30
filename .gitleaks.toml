@@ -1,0 +1,35 @@
+# gitleaks configuration of this repository: the default rules and two exceptions.
+title = "saas-stack"
+
+[extend]
+useDefault = true
+
+# Placeholders in the documentation's request examples, which the rules for generic secrets
+# and for curl's Authorization header take for real ones: a JWT cut off after its first
+# characters (`eyJhbGciOiJSUzI1NiI...`) and the invented client secret
+# `a1b2c3d4-e5f6-7890-abcd-ef1234567890`. Both conditions must hold: the finding lies in a
+# page under docs/ AND it is one of these placeholders. Anything else there is reported.
+#
+# Each exception is bound to its rules on purpose. An exception for all rules that names
+# paths makes gitleaks (seen with 8.30.0) skip those files altogether when it reads a folder.
+[[allowlists]]
+description = "placeholders in the documentation"
+targetRules = ["generic-api-key", "curl-auth-header"]
+condition = "AND"
+paths = [
+  '''(^|/)docs/[^/]+\.md$''',
+]
+regexTarget = "match"
+regexes = [
+  '''eyJhbGciOiJSUzI1NiI(sInR5cCI6IkpXVCJ9)?\.\.\.''',
+  '''a1b2c3d4-e5f6-7890-abcd-ef1234567890''',
+]
+
+# The throwaway leaf key of the test certificate chain that
+# services/paygate/test/fixtures/stores/generate.sh makes. It is trusted nowhere.
+[[allowlists]]
+description = "throwaway key of the store test chain"
+targetRules = ["private-key"]
+paths = [
+  '''(^|/)services/paygate/test/fixtures/stores/leaf\.key$''',
+]

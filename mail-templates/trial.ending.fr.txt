@@ -1,0 +1,14 @@
+Bonjour {{holderName}},
+
+Votre période d'essai de {{planName}} sur {{appName}} se termine le
+{{periodEnd}}{{#daysRemaining}}, soit dans {{daysRemaining}} jours{{/daysRemaining}}.
+
+Si vous ne faites rien, l'essai se poursuit avec la formule payante
+{{planName}} et le premier paiement est alors prélevé. Si vous ne souhaitez
+pas continuer, résiliez avant le {{periodEnd}} et rien ne vous sera facturé.
+{{^storeName}}{{#portalUrl}}
+Gérer votre essai : {{portalUrl}}
+{{/portalUrl}}{{/storeName}}{{#storeName}}
+Cet abonnement est géré via {{storeName}}. C'est là que vous pouvez le
+résilier.
+{{/storeName}}

@@ -1,0 +1,13 @@
+Hola, {{holderName}}:
+
+Su período de prueba de {{planName}} en {{appName}} termina el {{periodEnd}}{{#daysRemaining}},
+es decir, dentro de {{daysRemaining}} días{{/daysRemaining}}.
+
+Si no hace nada, la prueba pasará al plan de pago {{planName}} y en ese
+momento se realizará el primer cobro. Si prefiere no continuar, cancele antes
+del {{periodEnd}} y no se le cobrará nada.
+{{^storeName}}{{#portalUrl}}
+Gestionar su prueba: {{portalUrl}}
+{{/portalUrl}}{{/storeName}}{{#storeName}}
+Esta suscripción se gestiona a través de {{storeName}}. Allí puede cancelarla.
+{{/storeName}}

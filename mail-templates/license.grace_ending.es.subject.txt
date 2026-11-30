@@ -1,0 +1,1 @@
+Último aviso: su licencia de {{planName}} dejará de funcionar el {{graceUntil}}

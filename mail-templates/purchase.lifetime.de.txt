@@ -1,0 +1,18 @@
+Guten Tag {{holderName}},
+
+Ihr einmaliger Kauf bei {{appName}} ist abgeschlossen. {{planName}} ist jetzt
+dauerhaft für Ihr Konto freigeschaltet.
+
+  Tarif:    {{planName}}
+  Bezahlt:  {{amountDisplay}}
+  Gültig:   unbefristet
+
+{{#refundDisplay}}Ihr Abonnement endet mit diesem Kauf. Der nicht genutzte Rest seiner bezahlten Laufzeit, {{refundDisplay}}, wurde auf Ihr ursprüngliches Zahlungsmittel erstattet.
+
+{{/refundDisplay}}{{#storeName}}Ihr Abonnement über {{storeName}} wird durch diesen Kauf nicht beendet. Bitte kündigen Sie es in {{storeName}}; es läuft dann bis zum Ende seiner Laufzeit{{#storeUntil}} am {{storeUntil}}{{/storeUntil}}.
+
+{{/storeName}}Dies ist kein Abonnement: Es verlängert sich nichts, und Ihnen wird dafür
+nichts mehr berechnet.
+{{#portalUrl}}
+Tarif ansehen: {{portalUrl}}
+{{/portalUrl}}

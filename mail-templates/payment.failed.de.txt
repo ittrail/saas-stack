@@ -1,0 +1,17 @@
+Guten Tag {{holderName}},
+
+wir konnten die Zahlung für Ihren Tarif {{planName}} bei {{appName}} nicht
+einziehen. Meist liegt das an einer abgelaufenen Karte oder daran, dass die
+Bank die Abbuchung abgelehnt hat.
+
+  Betrag:       {{amountDisplay}}
+  Versucht am:  {{attemptedAt}}
+
+Bitte aktualisieren Sie Ihre Zahlungsdaten. Wir versuchen es erneut; schlägt
+die Zahlung jedoch weiterhin fehl, endet das Abonnement.
+{{^storeName}}{{#portalUrl}}
+Zahlungsdaten aktualisieren: {{portalUrl}}
+{{/portalUrl}}{{/storeName}}{{#storeName}}
+Dieses Abonnement wird über {{storeName}} verwaltet. Bitte aktualisieren Sie
+Ihre Zahlungsdaten dort.
+{{/storeName}}

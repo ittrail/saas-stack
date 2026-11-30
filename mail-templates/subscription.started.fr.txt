@@ -1,0 +1,17 @@
+Bonjour {{holderName}},
+
+Votre formule {{planName}} sur {{appName}} est désormais active.
+
+  Formule :            {{planName}}{{#isPaid}}
+  Facturation :        {{#yearly}}annuelle{{/yearly}}{{^yearly}}mensuelle{{/yearly}}
+  Renouvellement le :  {{periodEnd}}{{/isPaid}}{{^isPaid}}
+  Coût :               gratuit{{/isPaid}}
+{{^storeName}}{{#portalUrl}}
+Accéder à votre compte : {{portalUrl}}
+{{/portalUrl}}
+Vous pouvez modifier{{#isPaid}} ou résilier{{/isPaid}} votre formule à tout moment depuis votre
+compte.
+{{/storeName}}{{#storeName}}
+Cet abonnement est géré via {{storeName}}. C'est là que se trouvent vos
+factures et que vous pouvez le résilier.
+{{/storeName}}

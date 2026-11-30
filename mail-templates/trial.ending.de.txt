@@ -1,0 +1,15 @@
+Guten Tag {{holderName}},
+
+Ihr Testzeitraum für {{planName}} bei {{appName}} endet am {{periodEnd}}{{#daysRemaining}} –
+also in {{daysRemaining}} Tagen{{/daysRemaining}}.
+
+Wenn Sie nichts unternehmen, geht der Testzeitraum in den kostenpflichtigen
+Tarif {{planName}} über, und die erste Zahlung wird dann fällig. Möchten Sie
+nicht weitermachen, kündigen Sie vor dem {{periodEnd}} – dann entstehen Ihnen
+keine Kosten.
+{{^storeName}}{{#portalUrl}}
+Testzeitraum verwalten: {{portalUrl}}
+{{/portalUrl}}{{/storeName}}{{#storeName}}
+Dieses Abonnement wird über {{storeName}} verwaltet. Dort können Sie es auch
+kündigen.
+{{/storeName}}

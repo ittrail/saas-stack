@@ -1,0 +1,31 @@
+Guten Tag {{holderName}},
+
+hiermit bestätigen wir den Eingang Ihrer Kündigung am {{receivedAt}}. Unten
+sehen Sie, was wir erhalten haben.
+
+  Name:            {{holderName}}
+  E-Mail-Adresse:  {{email}}
+  Eingegangen am:  {{receivedAt}}
+  Art:             {{#extraordinary}}Außerordentliche Kündigung{{/extraordinary}}{{^extraordinary}}Ordentliche Kündigung{{/extraordinary}}{{#reason}}
+  Begründung:      {{reason}}{{/reason}}
+{{#contracts}}
+Ihr Abonnement {{planName}} ist gekündigt und endet am {{endsAt}}. Bis dahin
+können Sie es weiter nutzen.
+{{#keepUrl}}Falls Sie diese Kündigung nicht geschickt haben, können Sie das Abonnement bis {{endsAt}} behalten:
+{{keepUrl}}
+{{/keepUrl}}{{/contracts}}{{#storeContracts}}
+{{planName}} wurde über {{storeName}} abgeschlossen. Ein dort abgeschlossenes
+Abonnement kann nur direkt über {{storeName}} gekündigt werden; diese Kündigung
+beendet es daher nicht. Bitte kündigen Sie es dort.
+{{#manageUrl}}
+Abonnements in {{storeName}} verwalten: {{manageUrl}}
+{{/manageUrl}}{{/storeContracts}}{{#notFound}}
+Ihre Kündigung ist bei uns eingegangen und wurde erfasst. Wir prüfen sie und
+antworten Ihnen an {{email}}.
+{{/notFound}}{{#extraordinary}}
+Sie haben eine außerordentliche Kündigung{{#reason}} mit der oben genannten Begründung{{/reason}}
+erklärt. Wir prüfen sie und melden uns bei Ihnen. In jedem Fall ist Ihr
+Abonnement spätestens zum Ende der laufenden Vertragslaufzeit gekündigt.
+{{/extraordinary}}
+Bitte bewahren Sie diese Nachricht auf. Sie bestätigt, was Sie uns geschickt
+haben und wann es bei uns eingegangen ist.

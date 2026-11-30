@@ -1,0 +1,9 @@
+Hola, {{holderName}}:
+
+Su licencia de {{planName}} está vinculada a una instalación (desde el
+{{boundSince}}). Hoy otra instalación, o una que no indicó cuál es (una
+versión anterior o un identificador de instalación ilegible), intentó
+renovarla y fue rechazada. Si se ha trasladado a una nueva instalación,
+traslade la licencia a ella en su portal de cliente, con el identificador de
+esa instalación. Si no lo esperaba, es posible que alguien esté usando una
+copia de su clave de licencia: póngase en contacto con el soporte.

@@ -1,0 +1,14 @@
+Bonjour {{holderName}},
+
+Votre formule chez {{appName}} a été modifiée{{#previousPlanName}} de {{previousPlanName}}{{/previousPlanName}} à {{planName}}.
+
+  Formule:                {{planName}}
+  Prix:                   {{amountDisplay}} {{#yearly}}par an{{/yearly}}{{^yearly}}par mois{{/yearly}}
+{{#chargedDisplay}}  Facturé aujourd’hui:    {{chargedDisplay}} (la différence pour le reste de la période en cours)
+{{/chargedDisplay}}{{#creditDisplay}}  Avoir:                  {{creditDisplay}} (déduit de vos prochaines factures)
+{{/creditDisplay}}{{#nextBilling}}  Prochaine facturation:  {{nextBilling}}
+{{/nextBilling}}
+L’abonnement est renouvelé automatiquement {{#yearly}}chaque année{{/yearly}}{{^yearly}}chaque mois{{/yearly}} jusqu’à résiliation.
+{{#portalUrl}}
+Voir votre formule: {{portalUrl}}
+{{/portalUrl}}

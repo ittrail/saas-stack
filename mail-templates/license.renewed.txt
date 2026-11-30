@@ -1,0 +1,13 @@
+Hello {{holderName}},
+
+Your {{appName}} subscription renewed, so here is the replacement licence. The
+previous one stops working at its own expiry - install this one at your
+convenience.
+
+{{licenseKey}}
+
+  Valid until:  {{expiresAt}}
+  Grace ends:   {{graceUntil}}
+
+Your installation can also collect this automatically, in which case there is
+nothing for you to do.

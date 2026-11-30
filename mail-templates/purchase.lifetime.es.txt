@@ -1,0 +1,18 @@
+Hola, {{holderName}}:
+
+Su compra única en {{appName}} se ha completado. El plan {{planName}} queda
+desbloqueado de forma permanente en su cuenta.
+
+  Plan:     {{planName}}
+  Pagado:   {{amountDisplay}}
+  Validez:  permanente
+
+{{#refundDisplay}}Su suscripción finaliza con esta compra. La parte no utilizada de su periodo pagado, {{refundDisplay}}, se ha reembolsado a su medio de pago original.
+
+{{/refundDisplay}}{{#storeName}}Su suscripción a través de {{storeName}} no finaliza con esta compra: cancélela en {{storeName}}; seguirá vigente hasta el final de su periodo{{#storeUntil}}, el {{storeUntil}}{{/storeUntil}}.
+
+{{/storeName}}No se trata de una suscripción: no se renueva nada y no se le volverá a cobrar
+por esta compra.
+{{#portalUrl}}
+Ver su plan: {{portalUrl}}
+{{/portalUrl}}

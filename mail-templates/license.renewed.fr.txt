@@ -1,0 +1,13 @@
+Bonjour {{holderName}},
+
+Votre abonnement sur {{appName}} a été renouvelé. Voici donc la clé de
+licence qui remplace la précédente. L'ancienne cesse de fonctionner à sa
+propre date d'expiration. Installez la nouvelle quand cela vous convient.
+
+{{licenseKey}}
+
+  Valable jusqu'au :       {{expiresAt}}
+  Fin du délai de grâce :  {{graceUntil}}
+
+Votre installation peut aussi la récupérer automatiquement. Dans ce cas, vous
+n'avez rien à faire.

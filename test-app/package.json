@@ -1,0 +1,13 @@
+{
+  "name": "test-saas-app",
+  "version": "1.0.0",
+  "license": "MIT",
+  "private": true,
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "express": "^5.0.0",
+    "express-session": "^1.18.0"
+  }
+}

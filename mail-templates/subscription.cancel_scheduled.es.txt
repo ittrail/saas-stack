@@ -1,0 +1,16 @@
+Hola, {{holderName}}:
+
+Su plan {{planName}} en {{appName}} ha sido cancelado. Por ahora no cambia
+nada: seguirá funcionando hasta el final del período que ya ha pagado.
+
+  Plan:             {{planName}}
+  Activo hasta el:  {{periodEnd}}
+
+Si ha sido un error, puede reactivar la suscripción antes del {{periodEnd}} sin
+ninguna interrupción.
+{{^storeName}}{{#portalUrl}}
+Reactivar la suscripción: {{portalUrl}}
+{{/portalUrl}}{{/storeName}}{{#storeName}}
+Esta suscripción se gestiona a través de {{storeName}}. Allí encontrará sus
+facturas y podrá cancelarla.
+{{/storeName}}

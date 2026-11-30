@@ -1,0 +1,121 @@
+# Local-only overlay for running the stack on a laptop. NOT for any deployed
+# environment.
+#
+# Deliberately NOT named docker-compose.override.yml: compose loads that name
+# automatically, and a file that silently rewrites Keycloak's hostname and
+# publishes a port has no business applying to anyone who did not ask for it.
+# Use it explicitly:
+#
+#   cd docker_compose_pkg_dev
+#   docker compose -f docker-compose.yml -f compose.build.yaml -f docker-compose.local-http.yml up -d --build
+#
+# It also needs BASE_DOMAIN=saas.localtest.me in .env (localtest.me resolves
+# *.localtest.me to 127.0.0.1, so no hosts-file entries are needed) and
+# COMPOSE_PROJECT_NAME=docker_compose_pkg_dev, which Traefik constrains on.
+#
+# The shipped compose expects the Caddy gate (profile "gate") or a proxy of the
+# operator's to terminate TLS in front of Traefik, which means Let's Encrypt,
+# which means real DNS. For a laptop that is all cost and no value, so the gate
+# stays off (no COMPOSE_PROFILES in .env), and this publishes Traefik straight
+# onto the host and tells Keycloak it is reached over plain HTTP on that port.
+#
+# Everything else is left exactly as the real stack has it, so what is tested
+# here is the real configuration minus the TLS edge.
+services:
+  traefik:
+    ports:
+      - "8080:80"
+
+  keycloak:
+    environment:
+      # The shipped value is https://auth.${BASE_DOMAIN}; with the gate gone
+      # there is no TLS, and Keycloak's strict hostname check compares the full
+      # origin including the port.
+      KC_HOSTNAME: http://auth.saas.localtest.me:8080
+      KC_HOSTNAME_STRICT: "false"
+      KC_HTTP_ENABLED: "true"
+      KC_PROXY_HEADERS: xforwarded
+
+  admin-portal:
+    environment:
+      # The shipped values are https://auth.${BASE_DOMAIN}; without the TLS
+      # gate the portal is reached over http on the published port, and both
+      # the OAuth redirect_uri and the browser-facing Keycloak URL have to say
+      # so or the login redirects somewhere that does not exist.
+      PORTAL_URL: http://auth.saas.localtest.me:8080
+      KEYCLOAK_PUBLIC_URL: http://auth.saas.localtest.me:8080
+      # Without this the session cookie is Secure-only and never comes back
+      # over plain HTTP, so the OAuth state check fails and sign-in is
+      # impossible. Local only.
+      SESSION_COOKIE_INSECURE: "true"
+      # Same reason as everything else here: the shipped values are https on
+      # the bare hostname, and the hosted plan page hands BOTH of these to a
+      # browser — the widget bundle's src and the origin its billing calls go
+      # to. Left as shipped, the page loads no script at all locally.
+      PAYGATE_PUBLIC_URL: http://paygate.saas-stack.saas.localtest.me:8080
+      AUTH_GATEWAY_PUBLIC_URL: http://auth-gw.saas-stack.saas.localtest.me:8080
+
+  test-app:
+    environment:
+      # Same reasons as the portal above, and the same values. Without these
+      # the demo app sends the browser to https:// on a host that only answers
+      # http on 8080, so its OWN sign-in — the one this repo's e2e suites do
+      # not drive — is the one flow that cannot be tried locally at all.
+      APP_URL: http://test-app.saas-stack.saas.localtest.me:8080
+      KEYCLOAK_PUBLIC_URL: http://auth.saas.localtest.me:8080
+      PAYGATE_PUBLIC_URL: http://paygate.saas-stack.saas.localtest.me:8080
+      AUTH_GATEWAY_PUBLIC_URL: http://auth-gw.saas-stack.saas.localtest.me:8080
+      SESSION_COOKIE_INSECURE: "true"
+
+  auth-gateway:
+    environment:
+      # The gateway HOSTS pages inside the sign-in — the account selector and
+      # the consent gate — and registers its own callback URLs on Keycloak
+      # clients. The shipped value is https on the bare hostname, which does
+      # not answer locally, so both would send a browser somewhere that does
+      # not exist and Keycloak would refuse the redirect URI as unregistered.
+      AUTH_GATEWAY_PUBLIC_URL: http://auth-gw.saas-stack.saas.localtest.me:8080
+      # Keycloak is told above that it is reached at
+      # http://auth.saas.localtest.me:8080, so that is the origin it stamps
+      # into the `iss` of every token it mints and the origin its discovery
+      # document advertises. Anything that hands a browser a Keycloak URL, or
+      # that later has to agree with the issuer, has to say the same thing.
+      KEYCLOAK_PUBLIC_URL: http://auth.saas.localtest.me:8080
+
+  paygate:
+    environment:
+      # THE ONE THAT BITES.
+      #
+      # paygate verifies the `iss` of every user JWT against this value. The
+      # shipped value is https://auth.${BASE_DOMAIN}/realms/saas-stack, but
+      # with the TLS gate gone Keycloak mints tokens whose issuer is
+      # http://auth.saas.localtest.me:8080/realms/saas-stack — so without this
+      # line every browser token is refused with
+      #
+      #   JWTClaimValidationFailed: unexpected "iss" claim value
+      #
+      # and EVERY `/public/v1/...` route — the whole widget-facing surface,
+      # including the plan-change route that stops a customer being billed
+      # twice — is untestable on a laptop. A path that cannot be tested locally
+      # is a path defects survive in; this overlay exists so that is not the
+      # case here.
+      AUTH_TOKEN_ISSUER: http://auth.saas.localtest.me:8080/realms/saas-stack
+      # Same reason as the portal above: the widget is served over plain HTTP
+      # locally, and CORS is compared on the exact origin including scheme.
+      CORS_ALLOWED_ORIGINS: http://auth.saas.localtest.me:8080,http://test-app.saas-stack.saas.localtest.me:8080
+      # Where the mail footer's default imprint / privacy links point when no
+      # BRAND_*_URL is set: the portal, which locally is http on 8080.
+      PORTAL_PUBLIC_URL: http://auth.saas.localtest.me:8080
+
+  # The GDPR webhooks go OUT of platform-api to each app's own hostname. On a
+  # laptop those are *.localtest.me names, which resolve to 127.0.0.1 -- and
+  # inside this container 127.0.0.1 is the container itself, so an erasure
+  # ordered from the account page or the directory ended in "deletion endpoint
+  # unreachable" and, correctly, deleted nothing. GDPR_WEBHOOK_ALLOW_PRIVATE
+  # lifts the SSRF refusal; this points the names at the host, where the
+  # apps' own compose files publish their ports. Name your apps' hosts in
+  # .env (LOCAL_APP_HOST_1, LOCAL_APP_HOST_2); unset, two placeholders stand.
+  platform-api:
+    extra_hosts:
+      - "${LOCAL_APP_HOST_1:-app1.localtest.me}:host-gateway"
+      - "${LOCAL_APP_HOST_2:-app2.localtest.me}:host-gateway"

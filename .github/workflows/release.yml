@@ -1,0 +1,127 @@
+# A tag v<x.y.z> makes a release, a tag v<x.y.z>-rc.<n> a pre-release: the four images
+# (auth-gateway, paygate, platform-api, admin-portal) for linux/amd64 and linux/arm64, pushed
+# under that tag and under no other (there is no `latest`), and a release whose text is the
+# section of CHANGELOG.md followed by the four image references with their digests. The
+# release carries two files, compose.yaml (deploy/compose.yaml with every image of ours
+# named by its digest) and env.example; an installation is made from those two. The steps
+# themselves are in .github/scripts/release.sh; scripts/release-dry-run.sh runs them against
+# a local registry.
+#
+# Two jobs, so that no job holds more than it needs: `images` may write packages and cannot
+# change the repository; `release` may create the release and never sees the registry.
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+      - 'v[0-9]+.[0-9]+.[0-9]+-rc.[0-9]+'
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  TAG: ${{ github.ref_name }}
+
+jobs:
+  images:
+    name: Build, start and push the images
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      packages: write
+    env:
+      SOURCE: ${{ github.server_url }}/${{ github.repository }}
+      BUILDX_BUILDER: release
+    outputs:
+      auth-gateway: ${{ steps.push.outputs.auth-gateway }}
+      paygate: ${{ steps.push.outputs.paygate }}
+      platform-api: ${{ steps.push.outputs.platform-api }}
+      admin-portal: ${{ steps.push.outputs.admin-portal }}
+    steps:
+      # The whole history, so that `check` finds the tag before this one and its Keycloak.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      # Stops here, before anything is built, when the tag, the versions, the changelog and
+      # deploy/compose.yaml do not agree, or when this tag has its release already: the
+      # digests in a release stay true only if its images are never built a second time.
+      - name: The tag, the versions, the changelog and the compose file agree
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          bash .github/scripts/release.sh check "$TAG"
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            echo "::error::$TAG has a release already; its images are not built again"
+            exit 1
+          fi
+
+      # The registry wants lower case.
+      - name: Name of the images
+        run: echo "IMAGE_PREFIX=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+
+      - name: A builder for both platforms, and emulation to start linux/arm64
+        env:
+          # QEMU 10.2.3
+          BINFMT_IMAGE: tonistiigi/binfmt:qemu-v10.2.3@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0
+          # BuildKit 0.35.1
+          BUILDKIT_IMAGE: moby/buildkit:v0.35.1@sha256:baf6138eb8c37644800c7c913fba051e840ebb9ba13eaf92d92ef9a1712d0b4c
+        run: |
+          docker run --privileged --rm "$BINFMT_IMAGE" --install arm64
+          docker buildx create --name "$BUILDX_BUILDER" --driver docker-container \
+            --driver-opt "image=$BUILDKIT_IMAGE" --bootstrap
+          docker buildx inspect
+
+      - name: Build the four images for both platforms
+        run: bash .github/scripts/release.sh build "$TAG"
+
+      - name: Start each image with no settings
+        run: bash .github/scripts/release.sh start
+
+      - name: Sign in to the registry
+        env:
+          REGISTRY_TOKEN: ${{ github.token }}
+        run: docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<< "$REGISTRY_TOKEN"
+
+      - name: Push under the tag
+        id: push
+        run: bash .github/scripts/release.sh push "$TAG"
+
+  release:
+    name: Create the release
+    needs: images
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Release with the changelog section, the image references and the two files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          WORK: ${{ runner.temp }}/release
+          AUTH_GATEWAY: ${{ needs.images.outputs.auth-gateway }}
+          PAYGATE: ${{ needs.images.outputs.paygate }}
+          PLATFORM_API: ${{ needs.images.outputs.platform-api }}
+          ADMIN_PORTAL: ${{ needs.images.outputs.admin-portal }}
+        run: |
+          refs=("$AUTH_GATEWAY" "$PAYGATE" "$PLATFORM_API" "$ADMIN_PORTAL")
+          bash .github/scripts/release.sh notes "$TAG" "${refs[@]}" > "$RUNNER_TEMP/notes.md"
+          bash .github/scripts/release.sh assets "$TAG" "${refs[@]}"
+          cat "$RUNNER_TEMP/notes.md" >> "$GITHUB_STEP_SUMMARY"
+          kind=()
+          if [[ "$TAG" == *-rc.* ]]; then kind=(--prerelease); fi
+          gh release create "$TAG" --verify-tag --title "$TAG" --notes-file "$RUNNER_TEMP/notes.md" "${kind[@]}" \
+            "$WORK/assets/compose.yaml" "$WORK/assets/env.example"

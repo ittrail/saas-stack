@@ -1,0 +1,17 @@
+{{&body}}
+
+--
+{{brandName}} - {{appName}}
+{{#supportEmail}}Questions? Write to {{supportEmail}}
+{{/supportEmail}}This is an automated message about your {{appName}} account. You are
+receiving it because this address is registered with that account and the
+message concerns your subscription, payment, credits or licence. It is not
+marketing.
+{{#legalName}}
+{{legalName}}{{#legalAddressLines}}
+{{.}}{{/legalAddressLines}}{{#legalEmail}}
+{{legalEmail}}{{/legalEmail}}
+{{#imprintUrl}}Legal notice:   {{imprintUrl}}
+{{/imprintUrl}}{{#privacyUrl}}Privacy notice: {{privacyUrl}}
+{{/privacyUrl}}{{#termsUrl}}Platform terms: {{termsUrl}}
+{{/termsUrl}}{{/legalName}}

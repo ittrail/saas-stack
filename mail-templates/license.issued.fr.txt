@@ -1,0 +1,13 @@
+Bonjour {{holderName}},
+
+Voici votre clé de licence {{planName}} pour {{appName}}.
+
+{{licenseKey}}
+
+  Valable jusqu'au :       {{expiresAt}}
+  Fin du délai de grâce :  {{graceUntil}}
+
+Saisissez-la comme clé de licence dans votre installation. Elle est renouvelée
+automatiquement à chaque renouvellement de votre abonnement, et votre
+installation peut récupérer elle-même la clé en vigueur. Cet e-mail est donc
+une simple commodité, pas la seule copie.

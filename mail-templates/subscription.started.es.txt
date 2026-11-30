@@ -1,0 +1,16 @@
+Hola, {{holderName}}:
+
+Su plan {{planName}} en {{appName}} ya está activo.
+
+  Plan:           {{planName}}{{#isPaid}}
+  Facturación:    {{#yearly}}anual{{/yearly}}{{^yearly}}mensual{{/yearly}}
+  Se renueva el:  {{periodEnd}}{{/isPaid}}{{^isPaid}}
+  Coste:          gratis{{/isPaid}}
+{{^storeName}}{{#portalUrl}}
+Abrir su cuenta: {{portalUrl}}
+{{/portalUrl}}
+Puede cambiar{{#isPaid}} o cancelar{{/isPaid}} su plan en cualquier momento desde su cuenta.
+{{/storeName}}{{#storeName}}
+Esta suscripción se gestiona a través de {{storeName}}. Allí encontrará sus
+facturas y podrá cancelarla.
+{{/storeName}}
