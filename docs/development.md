@@ -109,6 +109,19 @@ change and review each script's fixture cleanup before running it against a shar
 | `npm run test:compliance` | GDPR erasure and provider-side cleanup |
 | `npm run test:mcp-oauth` | MCP discovery, authorization and consent |
 
+The suites run against a fresh development stack. They sign in and buy on the demo app
+(`test-app`). A suite that needs a second app (`account`, `admin-users`, `plan-page`,
+`mcp-oauth`) registers one for the run and removes it afterwards; `checkout` declares a
+licence for the plan it buys on the demo app and puts the app's licensing block back. To run
+them against apps you already have, set `ACCOUNT_STRANGER_APP`, `ADMIN_USERS_APP_B`,
+`PLAN_PAGE_STRANGER_APP`, `MCP_APP_ID` or `CHECKOUT_APP_ID`; each script's header lists its
+variables.
+
+The Stripe suites pay on Stripe's hosted page in Chromium itself
+(`npx playwright install chromium` installs it): Playwright's headless shell does not render
+Stripe's payment form. When Stripe changes that page, run the suite with
+`STRIPE_DEBUG_DIR=<folder>` to get a screenshot and the form fields of every frame there.
+
 The licence-binding suite runs inside PayGate and needs no Node on the host:
 `STACK_DIR=<checkout> INSTALL_DIR=<installation folder> bash scripts/license-binding-dev-e2e/run-on-dev.sh`.
 `INSTALL_DIR` is the folder with the stack's compose file and `.env`, either a release's

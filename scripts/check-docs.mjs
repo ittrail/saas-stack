@@ -54,7 +54,8 @@ const markdownFiles = [join(ROOT, 'README.md'), ...walk(DOCS).filter((path) => p
 const anchorMap = new Map();
 const contents = new Map();
 for (const file of markdownFiles) {
-  const text = readFileSync(file, 'utf8');
+  // A Windows checkout (core.autocrlf) has CRLF line ends; the checks read LF.
+  const text = readFileSync(file, 'utf8').replace(/\r\n/g, '\n');
   contents.set(file, text);
   anchorMap.set(file, anchors(file, text));
 

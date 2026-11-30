@@ -39,14 +39,15 @@
  * Everything it creates — two users, their consent records, two registered
  * clients — is removed afterwards.
  *
- * Needs: the dev stack up (`docker_compose_pkg_dev`) with an app registered
- * with an `mcp` block (the testbed app registers as `example`), and
- * `npx playwright install chromium` once.
+ * Needs: the dev stack up (`docker_compose_pkg_dev`) and
+ * `npx playwright install chromium` once. Unless MCP_APP_ID names an app with
+ * an `mcp` block, the suite registers one for the run (two scopes, open
+ * registration) and removes it afterwards.
  *
  *   EXAMPLE_URL   the app's base URL; its RFC 9728 metadata is read and its
  *                 /mcp called. Without it the resource is MCP_RESOURCE, or the
  *                 registered app's own `mcp.resourceUrl`, and step 6 is skipped.
- *   MCP_APP_ID    the app to authorize for (default `example`).
+ *   MCP_APP_ID    the app to authorize for (default: one registered for the run).
  */
 
 import { execFile } from 'node:child_process';
@@ -58,6 +59,7 @@ import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright';
 import type { Browser, BrowserContext, Page, Request } from 'playwright';
 
+import { registerFixtureApp, removeFixtureApp } from './lib/fixture-app.js';
 import { queryPlatformDb } from './lib/platform-db.js';
 
 const execFileAsync = promisify(execFile);
@@ -97,7 +99,9 @@ const KEYCLOAK_URL = process.env.KEYCLOAK_PUBLIC_URL ?? `http://auth.${BASE_DOMA
 const AUTH_GATEWAY_URL = process.env.AUTH_GATEWAY_URL ?? HOST('auth-gw.saas-stack');
 const PLATFORM_API_URL = process.env.PLATFORM_API_URL ?? HOST('platform.saas-stack');
 const REALM = process.env.KEYCLOAK_REALM ?? 'saas-stack';
-const APP_ID = process.env.MCP_APP_ID ?? 'example';
+/** Unset, the suite registers the app for the run (lib/fixture-app.ts). */
+const OWN_APP = !process.env.MCP_APP_ID;
+const APP_ID = process.env.MCP_APP_ID ?? `mcp-oauth-${Date.now().toString(36)}`;
 const EXAMPLE_URL = process.env.EXAMPLE_URL?.replace(/\/+$/, '');
 
 const ADMIN_KEY = setting('PLATFORM_ADMIN_KEY');
@@ -377,6 +381,7 @@ async function main(): Promise<void> {
   const users: string[] = [];
   const clients: Registered[] = [];
   let browser: Browser | undefined;
+  let appRegistered = false;
 
   console.log('MCP OAuth: the consent gate is never bypassed');
   console.log(`  gateway  ${AUTH_GATEWAY_URL}`);
@@ -390,6 +395,23 @@ async function main(): Promise<void> {
     let resource = process.env.MCP_RESOURCE ?? '';
     let issuer = `${KEYCLOAK_URL}/realms/${REALM}`;
     let appScopes: string[] = [];
+    if (OWN_APP) {
+      await registerFixtureApp({
+        platformUrl: PLATFORM_API_URL, adminKey: ADMIN_KEY, appId: APP_ID,
+        displayName: 'MCP OAuth E2E', baseDomain: BASE_DOMAIN, port: PORT,
+        declaration: {
+          mcp: {
+            resourceUrl: `http://${APP_ID}.${BASE_DOMAIN}:${PORT}/mcp`,
+            scopes: [
+              { name: `${APP_ID}:items:read`, displayName: { en: 'View your items' } },
+              { name: `${APP_ID}:items:write`, displayName: { en: 'Create and change items' } },
+            ],
+            dcr: { enabled: true, maxClients: 50, consentRequired: true },
+          },
+        },
+      });
+      appRegistered = true;
+    }
     if (EXAMPLE_URL) {
       const prm = await call('GET', `${EXAMPLE_URL}/.well-known/oauth-protected-resource/mcp`);
       require_(prm.status === 200, "the app's protected-resource metadata could not be read", prm);
@@ -783,6 +805,9 @@ async function main(): Promise<void> {
       }
       if (users.length > 0) {
         await sql(`delete from consent_records where user_id in (${users.map((u) => `'${u}'`).join(', ')})`).catch(() => []);
+      }
+      if (appRegistered) {
+        console.log(`Removed the app ${APP_ID} (${await removeFixtureApp({ platformUrl: PLATFORM_API_URL, adminKey: ADMIN_KEY, appId: APP_ID })}).`);
       }
     }
   }

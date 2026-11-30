@@ -39,7 +39,9 @@
  *      `delete-account` role.
  *
  * Needs: the dev stack up (`docker_compose_pkg_dev`) and
- * `npx playwright install chromium` once. Credentials are read from the
+ * `npx playwright install chromium` once. The app the user never touches is
+ * registered for the run and removed afterwards; set ACCOUNT_STRANGER_APP to
+ * use one that is already registered instead. Credentials are read from the
  * environment, falling back to `docker_compose_pkg_dev/.env`, exactly as the
  * checkout test does.
  */
@@ -50,6 +52,7 @@ import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright';
 import type { Browser, BrowserContext, Page } from 'playwright';
 
+import { registerFixtureApp, removeFixtureApp } from './lib/fixture-app.js';
 import { acceptTermsIfShown } from './lib/platform-terms.js';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -95,8 +98,12 @@ const HEADLESS = process.env.HEADED !== '1';
 
 /** The app the test user signs into, and therefore the one the hub must show. */
 const MEMBER_APP = process.env.ACCOUNT_MEMBER_APP ?? 'test-app';
-/** A second registered app the user never touches. It must NOT be listed. */
-const STRANGER_APP = process.env.ACCOUNT_STRANGER_APP ?? 'example';
+/**
+ * A second registered app the user never touches. It must NOT be listed.
+ * Unset, the suite registers one for the run (lib/fixture-app.ts).
+ */
+const OWN_STRANGER = !process.env.ACCOUNT_STRANGER_APP;
+const STRANGER_APP = process.env.ACCOUNT_STRANGER_APP ?? `account-stranger-${Date.now().toString(36)}`;
 
 /** Long enough for any realm password policy the stack might grow. */
 const PASSWORD = 'e2e-Account-Console-9!';
@@ -337,6 +344,12 @@ async function main(): Promise<void> {
   try {
     // ── 0. Both apps on the hub, so the user filter has something to hide ──
     console.log('0. Putting both apps on the hub...');
+    if (OWN_STRANGER) {
+      await registerFixtureApp({
+        platformUrl: PLATFORM_URL, adminKey: ADMIN_KEY, appId: STRANGER_APP,
+        displayName: 'Account E2E Stranger', baseDomain: BASE_DOMAIN, port: PORT,
+      });
+    }
     memberBefore = await setShowInHub(MEMBER_APP, true);
     strangerBefore = await setShowInHub(STRANGER_APP, true);
     check(true, `${MEMBER_APP} and ${STRANGER_APP} are both showInHub for this run`);
@@ -448,7 +461,11 @@ async function main(): Promise<void> {
     }
     // Both apps go back to whatever the operator had them set to.
     if (memberBefore) await restoreConfig(memberBefore).catch(() => {});
-    if (strangerBefore) await restoreConfig(strangerBefore).catch(() => {});
+    if (OWN_STRANGER) {
+      if (!process.env.KEEP_ACCOUNT_ARTIFACTS) console.log(`Removed the app ${STRANGER_APP} (${await removeFixtureApp({ platformUrl: PLATFORM_URL, adminKey: ADMIN_KEY, appId: STRANGER_APP })}).`);
+    } else if (strangerBefore) {
+      await restoreConfig(strangerBefore).catch(() => {});
+    }
   }
 
   console.log(`\n${checks - failures.length}/${checks} checks passed.`);

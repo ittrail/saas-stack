@@ -50,7 +50,9 @@
  * route from outside).
  *
  * It creates two apps' worth of users, one identity provider and one licence
- * row, and removes every one of them on the way out.
+ * row, and removes every one of them on the way out. The second app is
+ * registered for the run and removed too; set ADMIN_USERS_APP_B to use one
+ * that is already registered instead.
  */
 
 import { execFile } from 'node:child_process';
@@ -61,6 +63,7 @@ import { promisify } from 'node:util';
 import { chromium } from 'playwright';
 import type { Browser, BrowserContext, Page } from 'playwright';
 
+import { registerFixtureApp, removeFixtureApp } from './lib/fixture-app.js';
 import { acceptTermsIfShown } from './lib/platform-terms.js';
 
 const execFileAsync = promisify(execFile);
@@ -114,7 +117,9 @@ const HEADLESS = process.env.HEADED !== '1';
 
 /** Two DIFFERENT apps: the whole point is a listing that spans them. */
 const APP_A = process.env.ADMIN_USERS_APP_A ?? 'test-app';
-const APP_B = process.env.ADMIN_USERS_APP_B ?? 'example';
+/** Unset, the suite registers APP_B for the run (lib/fixture-app.ts). */
+const OWN_APP_B = !process.env.ADMIN_USERS_APP_B;
+const APP_B = process.env.ADMIN_USERS_APP_B ?? `admin-users-b-${Date.now().toString(36)}`;
 
 /** Long enough for any realm password policy the stack might grow. */
 const PASSWORD = 'e2e-User-Directory-9!';
@@ -349,6 +354,22 @@ async function main(): Promise<void> {
     ]);
     idpCreated = true;
     check(true, `a throwaway identity provider (${IDP_ALIAS}) exists on the realm`);
+    if (OWN_APP_B) {
+      await registerFixtureApp({
+        platformUrl: PLATFORM_URL, adminKey: ADMIN_KEY, appId: APP_B,
+        displayName: 'Admin Users E2E B', baseDomain: BASE_DOMAIN, port: PORT,
+      });
+    }
+    // The directory names apps by their display names, so those are what it
+    // is checked against.
+    const nameOf = async (appId: string): Promise<string> => {
+      const res = await api('GET', `${PLATFORM_URL}/api/v1/apps/${appId}`);
+      const record = (res.body.data ?? res.body) as Record<string, unknown>;
+      require_(res.status === 200 && typeof record.displayName === 'string', `app ${appId} is not registered`, res);
+      return (record.displayName as string).toLowerCase();
+    };
+    const nameA = await nameOf(APP_A);
+    const nameB = await nameOf(APP_B);
 
     // ── 1. Two users, in two different apps ───────────────────────────────
     console.log('\n1. Creating users in two different apps...');
@@ -526,12 +547,12 @@ async function main(): Promise<void> {
 
     check(!!viewA && !!viewB, 'the listing shows both users, from two different apps', rows);
     check(
-      !!viewA && appsOf(viewA).includes('test saas app') && !appsOf(viewA).includes('example'),
+      !!viewA && appsOf(viewA).includes(nameA) && !appsOf(viewA).includes(nameB),
       `the ${APP_A} user is listed against ${APP_A} and not ${APP_B}`,
       viewA,
     );
     check(
-      !!viewB && appsOf(viewB).includes('example') && !appsOf(viewB).includes('test saas app'),
+      !!viewB && appsOf(viewB).includes(nameB) && !appsOf(viewB).includes(nameA),
       `the ${APP_B} user is listed against ${APP_B} and not ${APP_A}`,
       viewB,
     );
@@ -848,6 +869,9 @@ async function main(): Promise<void> {
         await kcadm(['delete', `identity-provider/instances/${IDP_ALIAS}`, '-r', REALM]).catch(() => {});
       }
       console.log('Removed the users, the licence row and the identity provider.');
+      if (OWN_APP_B) {
+        console.log(`Removed the app ${APP_B} (${await removeFixtureApp({ platformUrl: PLATFORM_URL, adminKey: ADMIN_KEY, appId: APP_B })}).`);
+      }
     }
   }
 

@@ -34,7 +34,9 @@
  * with Stripe's declining test card, which must NOT produce a subscription.
  *
  * Needs: the dev stack up (`docker_compose_pkg_dev`), `BILLING_PROVIDER=stripe`
- * with test keys, and `npx playwright install chromium` once. Credentials are
+ * with test keys, and `npx playwright install chromium` once. It buys on the
+ * demo app (`test-app`); if that app's `licensing.plans` does not license the
+ * tier, the suite declares it for the run and puts the block back afterwards. Credentials are
  * read from the environment, falling back to `docker_compose_pkg_dev/.env`.
  */
 
@@ -44,10 +46,11 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright';
-import type { Browser, Page } from 'playwright';
+import type { Browser } from 'playwright';
 import { generateEd25519Keypair, verifyLicense } from '@saas-stack/shared';
 
 import { queryPlatformDb } from './lib/platform-db.js';
+import { payInFreshContext, STRIPE_CHROMIUM } from './lib/stripe-checkout.js';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -106,7 +109,7 @@ const TOS_CONSENT = (process.env.STRIPE_CHECKOUT_TOS_CONSENT ?? FILE_ENV.STRIPE_
 /** The stack's own web origin: a portal `return_url` the app never declared but PayGate must still accept. */
 const STACK_ORIGIN = process.env.STACK_ORIGIN ?? `http://auth.${BASE_DOMAIN}:${PORT}`;
 
-const APP_ID = process.env.CHECKOUT_APP_ID ?? 'example';
+const APP_ID = process.env.CHECKOUT_APP_ID ?? 'test-app';
 const TIER = process.env.CHECKOUT_TIER ?? 'pro';
 const INTERVAL = process.env.CHECKOUT_INTERVAL ?? 'monthly';
 const HEADLESS = process.env.HEADED !== '1';
@@ -227,6 +230,17 @@ async function deliverEvent(event: Record<string, unknown>): Promise<number> {
 interface MailHogPart {
   Headers: Record<string, string[]>;
   Body: string;
+  /** Set on a multipart part: what it contains. */
+  MIME?: { Parts: MailHogPart[] } | null;
+}
+
+/**
+ * Every leaf part of a message. A mail that carries the contract documents
+ * (order S22) is multipart/mixed, with its text and HTML one level down in a
+ * multipart/alternative beside the PDFs.
+ */
+function leafParts(parts: MailHogPart[]): MailHogPart[] {
+  return parts.flatMap((p) => (p.MIME?.Parts?.length ? leafParts(p.MIME.Parts) : [p]));
 }
 
 interface MailHogMessage {
@@ -270,7 +284,7 @@ async function checkMail(email: string, key: string): Promise<void> {
     return;
   }
 
-  const parts = found.MIME?.Parts ?? [];
+  const parts = leafParts(found.MIME?.Parts ?? []);
   const text = parts.find((p) => header(p, 'Content-Type').includes('text/plain'));
   const html = parts.find((p) => header(p, 'Content-Type').includes('text/html'));
   const subject = header(found.Content, 'Subject');
@@ -286,126 +300,6 @@ async function checkMail(email: string, key: string): Promise<void> {
     `${key}: mailed to the customer, both parts non-empty, nothing unrendered`,
     { subject, text: textBody.length, html: htmlBody.length },
   );
-}
-
-// ── Stripe's hosted checkout, in a real browser ────────────────────────────
-
-interface PaymentOutcome {
-  landedOn: string;
-  errorText: string;
-}
-
-/**
- * Fill in Stripe's page and submit it.
- *
- * Everything here is Stripe's DOM, so it is addressed the way Stripe's own
- * docs address it — by the stable input ids (`cardNumber`, `cardExpiry`,
- * `cardCvc`, `billingName`) rather than by position or by label text, which
- * is localised. The context is pinned to en-US for the same reason: Stripe
- * renders the page in the browser's language, and a German page would still
- * pay but its error text would not be assertable.
- */
-async function payOnStripe(
-  browser: Browser,
-  checkoutUrl: string,
-  email: string,
-  cardNumber: string,
-): Promise<PaymentOutcome> {
-  const context = await browser.newContext({
-    locale: 'en-US',
-    extraHTTPHeaders: { 'Accept-Language': 'en-US,en;q=0.9' },
-  });
-  const page: Page = await context.newPage();
-
-  try {
-    // The `#fragment` on a checkout URL is not decoration: without it the page
-    // loads and renders nothing at all.
-    await page.goto(checkoutUrl, { waitUntil: 'load', timeout: 90_000 });
-
-    // Order S21: the stack's order page comes first ("order with obligation
-    // to pay"); its button is what leads on to Stripe's payment page.
-    if (/\/order\/[0-9a-f-]{36}$/.test(new URL(page.url()).pathname)) {
-      await Promise.all([
-        page.waitForURL((u) => u.hostname.endsWith('checkout.stripe.com'), { timeout: 90_000 }),
-        page.click('[data-testid="order-confirm"]'),
-      ]);
-    }
-    await page.waitForSelector('#email', { state: 'visible', timeout: 90_000 });
-    await page.fill('#email', email);
-
-    // Card is one accordion item among several (Klarna, Link, wallets) and is
-    // not always the open one. Opening it explicitly is what makes the card
-    // inputs exist.
-    const cardTab = page.locator('#payment-method-accordion-item-title-card');
-    if ((await cardTab.count()) > 0) {
-      await cardTab.first().click({ force: true });
-    }
-
-    await page.waitForSelector('#cardNumber', { state: 'visible', timeout: 60_000 });
-    await page.fill('#cardNumber', cardNumber);
-    await page.fill('#cardExpiry', '12/34');
-    await page.fill('#cardCvc', '123');
-    await page.fill('#billingName', 'Ada Lovelace');
-
-    // The billing address is REQUIRED on every session paygate creates (an
-    // invoice needs one, and it decides the VAT), so the whole of it is
-    // filled: country first, because it decides which of the other fields
-    // Stripe asks for, then whatever appeared.
-    const country = page.locator('#billingCountry');
-    if ((await country.count()) > 0) {
-      await country.selectOption('AT').catch(() => undefined);
-    }
-    for (const [selector, value] of [
-      ['#billingAddressLine1', 'Musterstraße 1'],
-      ['#billingLocality', 'Wien'],
-      ['#billingPostalCode', '1010'],
-    ] as const) {
-      const field = page.locator(selector);
-      if ((await field.count()) > 0 && (await field.first().isVisible())) {
-        await field.first().fill(value);
-      }
-    }
-
-    // The terms consent Stripe will not let the customer skip. ONLY that
-    // checkbox: the page also offers "I'm purchasing as a business" (which
-    // would then demand a VAT id) and Link's "save my information", and a
-    // suite that ticked every box would be buying something else.
-    const consent = page.locator('#termsOfServiceConsentCheckbox');
-    if ((await consent.count()) > 0 && (await consent.first().isVisible())) {
-      await consent.first().check();
-    }
-
-    await page.locator('button[type="submit"]').first().click();
-
-    // Either it goes through and Stripe redirects, or it does not and Stripe
-    // shows a message. Wait for whichever happens.
-    const settled = await Promise.race([
-      page
-        .waitForURL((url) => url.href.startsWith(APP_URL), { timeout: 120_000 })
-        .then(() => 'redirected' as const),
-      page
-        .waitForSelector('[role="alert"], .Notice, #cardNumber-errors', {
-          state: 'visible',
-          timeout: 120_000,
-        })
-        .then(() => 'error' as const),
-    ]).catch(() => 'timeout' as const);
-
-    // A declined card can also surface as inline text under the field, so read
-    // the whole page rather than trusting one selector.
-    const errorText =
-      settled === 'redirected'
-        ? ''
-        : ((await page.evaluate(() => document.body.innerText)) || '')
-            .split('\n')
-            .map((l) => l.trim())
-            .filter((l) => /declin|error|invalid|not be processed|try again/i.test(l))
-            .join(' | ');
-
-    return { landedOn: page.url(), errorText };
-  } finally {
-    await context.close();
-  }
 }
 
 // ── The chain after the payment ────────────────────────────────────────────
@@ -453,12 +347,34 @@ async function main(): Promise<void> {
   const email = `checkout-e2e-${stamp}@example.test`;
   let browser: Browser | undefined;
   let subscriptionId = '';
+  // The app's `licensing` block as it was, when this run had to add the tier.
+  let licensingBefore: unknown = null;
+  let licensingDeclared = false;
 
   console.log(`Stripe hosted-checkout end-to-end, app=${APP_ID} tier=${TIER} (${INTERVAL})`);
   console.log(`  paygate  ${PAYGATE_URL}`);
   console.log(`  customer ${email}\n`);
 
   try {
+    // ── 0. The tier carries a licence ─────────────────────────────────────
+    // A licence is issued only for a plan the app lists under
+    // `licensing.plans`. The demo app lists none, so the tier is declared for
+    // this run and the block is put back afterwards.
+    const appBefore = await api('GET', `${PLATFORM_URL}/api/v1/apps/${APP_ID}`);
+    require_(appBefore.status === 200, `app ${APP_ID} is not registered on this stack`, appBefore);
+    const declaredLicensing = ((appBefore.body.config ?? {}) as Record<string, unknown>).licensing as
+      | { graceMonths?: number; plans?: Record<string, Record<string, number>> }
+      | undefined;
+    if (!declaredLicensing?.plans?.[TIER]) {
+      licensingBefore = declaredLicensing ?? null;
+      const declared = await api('PATCH', `${PLATFORM_URL}/api/v1/apps/${APP_ID}`, {
+        licensing: { ...declaredLicensing, plans: { ...declaredLicensing?.plans, [TIER]: { seats: 3 } } },
+      });
+      require_(declared.status === 200, `could not license ${TIER} on ${APP_ID} for this run`, declared);
+      licensingDeclared = true;
+      console.log(`0. Declared licensing.plans.${TIER} on ${APP_ID} for this run.`);
+    }
+
     // ── 1. A real Keycloak user, with the profile the stack needs ─────────
     console.log('1. Creating the customer in Keycloak...');
     const created = await api('POST', `${AUTH_GATEWAY_URL}/api/v1/${APP_ID}/users`, {
@@ -570,8 +486,8 @@ async function main(): Promise<void> {
 
     // ── 3. A browser pays ─────────────────────────────────────────────────
     console.log(`\n3. Paying on Stripe's hosted page (${HEADLESS ? 'headless' : 'headed'})...`);
-    browser = await chromium.launch({ headless: HEADLESS });
-    const outcome = await payOnStripe(browser, checkoutUrl, email, GOOD_CARD);
+    browser = await chromium.launch({ headless: HEADLESS, ...STRIPE_CHROMIUM });
+    const outcome = await payInFreshContext(browser, checkoutUrl, { email, cardNumber: GOOD_CARD, returnTo: APP_URL });
     console.log(`   landed on ${outcome.landedOn.slice(0, 120)}`);
     check(
       outcome.landedOn.startsWith(APP_URL) && outcome.landedOn.includes('checkout=success'),
@@ -843,7 +759,11 @@ async function main(): Promise<void> {
         ((declineCheckout.body.data ?? {}) as Record<string, unknown>).checkoutUrl ?? '',
       );
 
-      const declined = await payOnStripe(browser, declineUrl, declineEmail, DECLINED_CARD);
+      const declined = await payInFreshContext(browser, declineUrl, {
+        email: declineEmail,
+        cardNumber: DECLINED_CARD,
+        returnTo: APP_URL,
+      });
       check(
         !declined.landedOn.startsWith(APP_URL),
         'a declined card does not reach success_url',
@@ -889,6 +809,10 @@ async function main(): Promise<void> {
       console.log(
         `\nCancelled the Stripe test subscription ${subscriptionId} (${cancelled.status}).`,
       );
+    }
+    if (licensingDeclared && !process.env.KEEP_CHECKOUT_ARTIFACTS) {
+      const restored = await api('PATCH', `${PLATFORM_URL}/api/v1/apps/${APP_ID}`, { licensing: licensingBefore });
+      console.log(`Put ${APP_ID}'s licensing block back (${restored.status}).`);
     }
   }
 

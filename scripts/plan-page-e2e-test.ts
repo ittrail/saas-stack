@@ -44,7 +44,9 @@
  *
  * It leaves the stack as it found it: the Stripe subscriptions it creates are
  * cancelled, the fixture user is deleted, and the app's theme, hub visibility
- * and billing declaration are restored to whatever they were before.
+ * and billing declaration are restored to whatever they were before. The
+ * stranger app is registered for the run and removed again; set
+ * PLAN_PAGE_STRANGER_APP to use one that is already registered instead.
  */
 
 import crypto from 'node:crypto';
@@ -55,7 +57,9 @@ import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright';
 import type { Browser, BrowserContext, Page } from 'playwright';
 
+import { registerFixtureApp, removeFixtureApp } from './lib/fixture-app.js';
 import { acceptTermsIfShown } from './lib/platform-terms.js';
+import { payOnStripeCheckout, STRIPE_CHROMIUM } from './lib/stripe-checkout.js';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -104,9 +108,11 @@ const APP_ID = process.env.PLAN_PAGE_APP_ID ?? 'test-app';
  * A second registered app the fixture user has never signed into. Its plan
  * page must be a 404 for them: the page authorises on `app_access_<appId>`,
  * and without that check anyone with an account on the stack could open a plan
- * page for every app the operator runs.
+ * page for every app the operator runs. Unset, the suite registers one for the
+ * run (lib/fixture-app.ts).
  */
-const STRANGER_APP = process.env.PLAN_PAGE_STRANGER_APP ?? 'example';
+const OWN_STRANGER = !process.env.PLAN_PAGE_STRANGER_APP;
+const STRANGER_APP = process.env.PLAN_PAGE_STRANGER_APP ?? `plan-page-stranger-${Date.now().toString(36)}`;
 /** Bought first. Must be priced. */
 const LOW_TIER = process.env.PLAN_PAGE_LOW_TIER ?? 'basic';
 /** Upgraded to. Must be a different, also-priced tier. */
@@ -115,6 +121,11 @@ const CYCLE: 'monthly' | 'yearly' = 'monthly';
 
 const HEADLESS = process.env.HEADED !== '1';
 const GOOD_CARD = '4242424242424242';
+/** A 1x1 transparent PNG, served for the theme's example.test images. */
+const PIXEL_PNG = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=',
+  'base64',
+);
 const PASSWORD = `Pl4n-Page!${Date.now()}`;
 
 /**
@@ -390,54 +401,6 @@ async function shownTier(page: Page): Promise<string> {
     .getAttribute('data-tier')) ?? '';
 }
 
-/**
- * Pay on Stripe's hosted checkout, in the page the widget navigated there.
- *
- * Deliberately the SAME page rather than a fresh context: the customer's
- * journey is one browser tab, and the return trip landing back on the plan
- * page is part of what is being asserted.
- */
-async function payOnStripe(page: Page, email: string): Promise<void> {
-  await page.waitForSelector('#email, #cardNumber, #payment-method-accordion-item-title-card', {
-    state: 'visible',
-    timeout: 90_000,
-  });
-
-  const emailInput = page.locator('#email');
-  if ((await emailInput.count()) > 0 && (await emailInput.first().isVisible())) {
-    await emailInput.first().fill(email);
-  }
-
-  const cardTab = page.locator('#payment-method-accordion-item-title-card');
-  if ((await cardTab.count()) > 0) await cardTab.first().click({ force: true });
-
-  await page.waitForSelector('#cardNumber', { state: 'visible', timeout: 60_000 });
-  await page.fill('#cardNumber', GOOD_CARD);
-  await page.fill('#cardExpiry', '12/34');
-  await page.fill('#cardCvc', '123');
-  await page.fill('#billingName', 'Ada Lovelace');
-
-  // A required billing address, then the one consent checkbox — never the
-  // "purchasing as a business" or Link boxes beside it.
-  const country = page.locator('#billingCountry');
-  if ((await country.count()) > 0) await country.selectOption('AT').catch(() => undefined);
-  for (const [selector, value] of [
-    ['#billingAddressLine1', 'Musterstraße 1'],
-    ['#billingLocality', 'Wien'],
-    ['#billingPostalCode', '1010'],
-  ] as const) {
-    const field = page.locator(selector);
-    if ((await field.count()) > 0 && (await field.first().isVisible())) await field.first().fill(value);
-  }
-  const consent = page.locator('#termsOfServiceConsentCheckbox');
-  if ((await consent.count()) > 0 && (await consent.first().isVisible())) await consent.first().check();
-
-  await page.locator('button[type="submit"]').first().click();
-  await page
-    .waitForURL((url) => url.href.startsWith(PORTAL_URL), { timeout: 120_000 })
-    .catch(() => undefined);
-}
-
 // ── The run ────────────────────────────────────────────────────────────────
 
 async function main(): Promise<void> {
@@ -450,6 +413,7 @@ async function main(): Promise<void> {
   let userId = '';
   let appBefore: AppRecord | undefined;
   let themeBefore: Record<string, unknown> | undefined;
+  let strangerRegistered = false;
   const madeSubscriptions = new Set<string>();
 
   console.log(`The stack-hosted plan page, end to end — app=${APP_ID}, ${LOW_TIER} → ${HIGH_TIER} (${CYCLE})`);
@@ -461,6 +425,13 @@ async function main(): Promise<void> {
     // ── 0. Fixtures ───────────────────────────────────────────────────────
     console.log('0. Preparing the app: theme, hub visibility, declared tier order...');
     appBefore = await readApp();
+    if (OWN_STRANGER) {
+      await registerFixtureApp({
+        platformUrl: PLATFORM_URL, adminKey: ADMIN_KEY, appId: STRANGER_APP,
+        displayName: 'Plan Page E2E Stranger', baseDomain: BASE_DOMAIN, port: PORT,
+      });
+      strangerRegistered = true;
+    }
 
     themeBefore = ((await admin('GET', `${AUTH_GATEWAY_URL}/api/v1/${APP_ID}/theme`)).body.data
       ?? {}) as Record<string, unknown>;
@@ -528,11 +499,17 @@ async function main(): Promise<void> {
 
     // ── 1. Sign in, and reach the page the way a person would ─────────────
     console.log(`\n1. Signing in and finding the plan page from the hub (${HEADLESS ? 'headless' : 'headed'})...`);
-    browser = await chromium.launch({ headless: HEADLESS });
+    browser = await chromium.launch({ headless: HEADLESS, ...STRIPE_CHROMIUM });
     context = await browser.newContext({
       locale: 'en-US',
       extraHTTPHeaders: { 'Accept-Language': 'en-US,en;q=0.9' },
     });
+    // The theme's logo and favicon are on example.test, which never resolves:
+    // the page would swap the logo for the app's initial while it is read.
+    // Served here, they load like an app's real images do.
+    await context.route('https://example.test/**', (route) =>
+      route.fulfill({ status: 200, contentType: 'image/png', body: PIXEL_PNG }),
+    );
     const page = await context.newPage();
 
     await signIn(page, email);
@@ -648,15 +625,12 @@ async function main(): Promise<void> {
 
     // ── 4. Buy a plan, from this page ─────────────────────────────────────
     console.log(`\n4. Buying ${LOW_TIER} from the page, and paying on Stripe...`);
-    await page.locator(`saas-pricing .subscribe-link[data-tier="${LOW_TIER}"]`).first().click();
-    await page.waitForSelector('#saas-consent-confirm', { state: 'visible', timeout: 30_000 });
-    await page.check('#saas-consent-agb');
-    await page.check('#saas-consent-withdrawal');
-    // Order S21: the consent leads to the stack's order page, whose
-    // "order with obligation to pay" button leads on to Stripe.
+    // Order S21: the plan's button leads to the stack's order page, which
+    // carries the consent and the waiver, and whose "order with obligation
+    // to pay" button leads on to Stripe.
     await Promise.all([
       page.waitForURL((u) => /^\/order\/[0-9a-f-]{36}$/.test(u.pathname), { timeout: 90_000 }),
-      page.click('#saas-consent-confirm'),
+      page.locator(`saas-pricing .subscribe-link[data-tier="${LOW_TIER}"]`).first().click(),
     ]);
     check(
       (await page.locator('[data-testid="order-confirm"]').count()) === 1,
@@ -668,7 +642,7 @@ async function main(): Promise<void> {
     ]);
     check(true, 'the page opened a real Stripe checkout session');
 
-    await payOnStripe(page, email);
+    await payOnStripeCheckout(page, { email, cardNumber: GOOD_CARD, returnTo: PORTAL_URL });
     check(
       page.url().startsWith(planUrl),
       'and Stripe returned the customer to the plan page, not to the app',
@@ -725,7 +699,33 @@ async function main(): Promise<void> {
 
     // ── 6. Upgrade, proved at Stripe ──────────────────────────────────────
     console.log(`\n7. Upgrading ${LOW_TIER} → ${HIGH_TIER} from the page...`);
-    await page.locator(`saas-pricing .subscribe-link[data-tier="${HIGH_TIER}"]`).first().click();
+    // A paid change goes through the same order page as a first purchase,
+    // naming the plan it replaces; confirming it makes the change.
+    await Promise.all([
+      page.waitForURL((u) => /^\/order\/[0-9a-f-]{36}$/.test(u.pathname), { timeout: 90_000 }),
+      page.locator(`saas-pricing .subscribe-link[data-tier="${HIGH_TIER}"]`).first().click(),
+    ]);
+    check(
+      (await page.locator('[data-testid="order-previous"]').count()) === 1,
+      "the change is ordered on the stack's order page, which names the plan it replaces",
+    );
+    await page.click('[data-testid="order-confirm"]');
+    const confirmed = await Promise.race([
+      page.waitForSelector('[data-testid="order-done"]', { timeout: 90_000 }).then(() => 'done'),
+      page.waitForURL((u) => u.pathname === `/apps/${APP_ID}/plan`, { timeout: 90_000 }).then(() => 'plan page'),
+      page.waitForSelector('[data-testid="order-error"]', { timeout: 90_000 }).then(() => 'error'),
+    ]);
+    if (PORTAL_URL.startsWith('https://') || confirmed !== 'error') {
+      check(confirmed !== 'error', `confirming the change ends on the ${confirmed}`);
+    } else {
+      // The order page only redirects to an https:// address, and the plan page a
+      // change returns to is http:// on a local-http stack, so the page reports an
+      // error for a change that was made. The plan page and Stripe below are the
+      // proof either way.
+      console.log('  note the order page does not redirect to http://, so a local-http stack shows an error here');
+    }
+    await page.goto(planUrl, { waitUntil: 'domcontentloaded', timeout: 60_000 });
+    await waitForPlanPage(page);
     await page.waitForSelector(
       `saas-subscription [data-testid="current-tier"][data-tier="${HIGH_TIER}"]`,
       { timeout: 60_000 },
@@ -828,6 +828,9 @@ async function main(): Promise<void> {
       if (themeBefore) {
         await admin('PUT', `${AUTH_GATEWAY_URL}/api/v1/${APP_ID}/theme`, themeBefore);
         console.log('  Restored the app theme');
+      }
+      if (strangerRegistered) {
+        console.log(`  Removed the app ${STRANGER_APP} (${await removeFixtureApp({ platformUrl: PLATFORM_URL, adminKey: ADMIN_KEY, appId: STRANGER_APP })})`);
       }
       if (appBefore) {
         await admin('PATCH', `${PLATFORM_URL}/api/v1/apps/${APP_ID}`, { config: appBefore.config ?? {} });

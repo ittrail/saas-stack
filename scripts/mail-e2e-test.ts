@@ -10,14 +10,20 @@
  *
  * What it exercises is the wiring, not a stub of it:
  *
- *   - `processWebhookEvent`, the actual paygate webhook handler, for the ten
- *     mails an event produces. Constructing the mail is the part that could be
- *     wrong, so the test goes through the code that constructs it.
- *   - `ReminderService.runOnce`, the actual sweep, for the three mails that
+ *   - `processWebhookEvent`, the actual paygate webhook handler, for the
+ *     eleven mails an event produces (a one-time purchase among them).
+ *     Constructing the mail is the part that could be wrong, so the test goes
+ *     through the code that constructs it.
+ *   - `ReminderService.runOnce`, the actual sweep, for the four mails that
  *     answer a deadline rather than an event.
  *   - `LicenseService`, with a stand-in for platform-api's signing endpoint and
  *     auth-gateway's user lookup — the only two things faked here, because
- *     neither has anything to do with mail.
+ *     neither has anything to do with mail — for the two binding mails.
+ *   - `CancellationService.cancel`, the public cancellation page's service,
+ *     for its confirmation (with a stand-in for the account lookup).
+ *   - `NotificationService.notify` directly for `subscription.changed`: its
+ *     trigger is the order page's change confirmation, which index.ts wires
+ *     to a Stripe preview this test does not have.
  *
  * And it asserts, for every one of the nineteen:
  *
@@ -69,7 +75,7 @@ import {
   SMTP_PASSWORD_REDACTED,
   ValidationError,
 } from '@saas-stack/shared';
-import type { WebhookEvent } from '@saas-stack/shared';
+import type { BillingProvider, WebhookEvent } from '@saas-stack/shared';
 import { AppMailerRegistry } from '../services/paygate/src/services/app-mailer-registry.js';
 import { OrchestratorService } from '../services/platform-api/src/services/orchestrator.js';
 import type { PlatformApiConfig } from '../services/platform-api/src/config.js';
@@ -78,7 +84,8 @@ import type { ConsentService } from '../services/platform-api/src/services/conse
 import { CreditService } from '../services/paygate/src/services/credit-service.js';
 import { SubscriptionService } from '../services/paygate/src/services/subscription-service.js';
 import { LicenseService } from '../services/paygate/src/services/license-service.js';
-import { NotificationService } from '../services/paygate/src/services/notification-service.js';
+import { NotificationService, dateVars } from '../services/paygate/src/services/notification-service.js';
+import { CancellationService } from '../services/paygate/src/services/cancellation-service.js';
 import { ReminderService } from '../services/paygate/src/services/reminder-service.js';
 import { processWebhookEvent } from '../services/paygate/src/routes/webhooks.js';
 import { loadPaygateConfig } from '../services/paygate/src/config.js';
@@ -349,6 +356,8 @@ async function seed(now: Date): Promise<void> {
     auth: { webOrigins: ['https://mailtest.example.test'] },
     theme: { supportEmail: 'support@mailtest.test' },
     email: APP_EMAIL_OVERRIDE,
+    // A licence is issued only for a plan the app lists (license-plans.ts).
+    licensing: { plans: { pro: {} } },
   };
 
   await platformDb.execute(
@@ -379,13 +388,13 @@ async function seed(now: Date): Promise<void> {
 
   // Two priced tiers, so an update between them can be ranked and named an
   // upgrade or a downgrade rather than guessed at.
-  const tier = (key: string, name: string, price: string | null, product: string) =>
+  const tier = (key: string, name: string, price: string | null, product: string, annual?: string) =>
     `INSERT INTO billing_config (app_id, config_type, config_key, display_name, config_data, provider_product_id)
      VALUES ('${APP_ID}', 'tier', '${key}', '{"en":"${name}"}'::jsonb,
-             '${price ? `{"monthlyPrice":"${price}","credits":[]}` : '{"credits":[]}'}'::jsonb, '${product}')`;
+             '${price ? `{"monthlyPrice":"${price}",${annual ? `"annualPrice":"${annual}",` : ''}"credits":[]}` : '{"credits":[]}'}'::jsonb, '${product}')`;
 
   await paygateDb.execute(tier('starter', 'Starter', '9.00', 'prod_starter'));
-  await paygateDb.execute(tier('pro', 'Pro', '29.00', 'prod_pro'));
+  await paygateDb.execute(tier('pro', 'Pro', '29.00', 'prod_pro', '290.00'));
   await paygateDb.execute(
     `INSERT INTO billing_config (app_id, config_type, config_key, display_name, config_data)
      VALUES ('${APP_ID}', 'credit_type', 'render', '{"en":"render credits"}'::jsonb, '{}'::jsonb)`,
@@ -407,12 +416,13 @@ async function seed(now: Date): Promise<void> {
       // and firing a payment is how the "first charge is not a renewal" rule
       // is exercised.
       initialChargeSeen?: boolean;
+      billingCycle?: 'monthly' | 'yearly';
     } = {},
   ) =>
     `INSERT INTO subscriptions (app_id, user_id, tier, status, billing_cycle, current_period_start,
                                 current_period_end, cancel_at_period_end, provider_subscription_id, created_at,
                                 initial_charge_seen)
-     VALUES ('${APP_ID}', '${userId(n)}', '${tierKey}', '${status}', 'monthly', NOW(),
+     VALUES ('${APP_ID}', '${userId(n)}', '${tierKey}', '${status}', '${opts.billingCycle ?? 'monthly'}', NOW(),
              '${iso(opts.periodEnd ?? far)}', ${opts.cancelAtPeriodEnd ? 'TRUE' : 'FALSE'},
              ${opts.providerSubId ? `'${opts.providerSubId}'` : 'NULL'},
              '${iso(opts.createdAt ?? now)}',
@@ -478,6 +488,17 @@ async function seed(now: Date): Promise<void> {
   await paygateDb.execute(sub(13, 'pro', 'active'));
   await paygateDb.execute(boundLicense(13));
   await paygateDb.execute(boundLicense(14));
+
+  // 15 renews yearly in 10 days, inside the default 14-day reminder window
+  // for yearly terms (monthly terms are not reminded by default).
+  await paygateDb.execute(
+    sub(15, 'pro', 'active', {
+      providerSubId: 'sub_yearly_15',
+      billingCycle: 'yearly',
+      periodEnd: new Date(now.getTime() + 10 * DAY),
+      initialChargeSeen: true,
+    }),
+  );
 }
 
 // ── Events ─────────────────────────────────────────────────────────────────
@@ -687,6 +708,56 @@ async function main(): Promise<void> {
       released.status === 'released' && released.previousClusterId === BOUND_CLUSTER && released.clusterId === null,
       `the operator releases a binding (${JSON.stringify(released)})`,
     );
+
+    console.log('Driving a one-time purchase, a cancellation and a plan change...');
+
+    // purchase.lifetime — 16 buys `pro` once, through the real handler. No
+    // subscription runs for 16, so nothing is ended or refunded.
+    await fire(
+      paymentEvent('evt_lifetime', 'payment.succeeded', 16, {
+        checkoutType: 'one_time',
+        metadata: { user_id: userId(16), app_id: APP_ID, tier_key: 'pro' },
+      }),
+    );
+
+    // subscription.cancellation_received — the public cancellation page's
+    // service. The address belongs to no account, so nothing is cancelled at
+    // the provider (whose adapter is never reached) and the confirmation still
+    // goes to the address that was typed.
+    const cancellations = new CancellationService(
+      paygateDb,
+      subscriptionService,
+      {} as BillingProvider,
+      notifications,
+      { findByEmail: async () => null },
+      { PORTAL_PUBLIC_URL: 'https://portal.mailtest.test', BRAND_EMAIL: '' },
+      logger,
+    );
+    const cancellation = await cancellations.cancel(APP_ID, {
+      name: 'Ada Lovelace',
+      email: 'cancel@mailtest.test',
+      kind: 'ordinary',
+    });
+    check(cancellation.outcome === 'not_found', `a cancellation for an unknown address is received (${cancellation.outcome})`);
+
+    // subscription.changed — the order page's confirmation of a plan change,
+    // with the variables index.ts passes.
+    await notifications.notify({
+      key: 'subscription.changed',
+      appId: APP_ID,
+      userId: userId(2),
+      dedupeKey: 'change_mail_e2e',
+      contract: { kind: 'subscription' },
+      vars: {
+        planName: await notifications.planDisplayName(APP_ID, 'pro'),
+        previousPlanName: await notifications.planDisplayName(APP_ID, 'starter'),
+        billingCycle: 'monthly',
+        amount: '29.00',
+        currency: 'EUR',
+        chargedAmount: '20.00',
+        ...dateVars('nextBilling', new Date(now.getTime() + 30 * DAY)),
+      },
+    });
 
     // ── Retention fixtures: one payload past the window, one fresh ──
     const staleAt = new Date(now.getTime() - (config.WEBHOOK_PAYLOAD_RETENTION_DAYS + 1) * DAY);

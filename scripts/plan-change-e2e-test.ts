@@ -33,8 +33,9 @@
  *      it is on the new tier's price, its id is the SAME id as before (the
  *      subscription was changed, not replaced), and the local row agrees.
  *   4. The downgrade direction, asserted the same way.
- *   5. A second checkout for the same user reuses the stored Stripe customer
- *      instead of minting another one.
+ *   5. A second checkout for the same user is refused: `409 already_subscribed`
+ *      with the link to the change on the plan page (purchase-guard.ts), so a
+ *      paying customer is never sold a second subscription beside the first.
  *   6. The webhook backstop: a real second subscription is created directly at
  *      Stripe, and its real `customer.subscription.created` event is
  *      delivered. The handler must cancel the subscription it displaces, so
@@ -54,9 +55,10 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright';
-import type { Browser, Page } from 'playwright';
+import type { Browser } from 'playwright';
 
 import { acceptPlatformTerms } from './lib/platform-terms.js';
+import { payInFreshContext, STRIPE_CHROMIUM } from './lib/stripe-checkout.js';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -101,11 +103,12 @@ const ADMIN_KEY = setting('PLATFORM_ADMIN_KEY');
 const STRIPE_SECRET_KEY = setting('STRIPE_SECRET_KEY');
 const STRIPE_WEBHOOK_SECRET = setting('STRIPE_WEBHOOK_SECRET');
 
-const APP_ID = process.env.CHECKOUT_APP_ID ?? 'example';
+/** The demo app, whose `basic` and `pro` tiers are both priced monthly. */
+const APP_ID = process.env.CHECKOUT_APP_ID ?? 'test-app';
 /** The tier bought first, and the one a downgrade comes back to. */
-const LOW_TIER = process.env.PLAN_CHANGE_LOW_TIER ?? 'pro';
+const LOW_TIER = process.env.PLAN_CHANGE_LOW_TIER ?? 'basic';
 /** The tier upgraded to. Must be a different, also-priced tier. */
-const HIGH_TIER = process.env.PLAN_CHANGE_HIGH_TIER ?? 'studio';
+const HIGH_TIER = process.env.PLAN_CHANGE_HIGH_TIER ?? 'pro';
 const CYCLE: 'monthly' | 'yearly' = 'monthly';
 const HEADLESS = process.env.HEADED !== '1';
 
@@ -341,80 +344,6 @@ async function userAccessToken(
   return body.access_token!;
 }
 
-// ── Stripe's hosted checkout, in a real browser ────────────────────────────
-
-/**
- * Fill in Stripe's page and submit it. Everything here is Stripe's DOM, so it
- * is addressed by the stable input ids Stripe's own docs use, and the context
- * is pinned to en-US because Stripe renders in the browser's language.
- */
-async function payOnStripe(browser: Browser, checkoutUrl: string, email: string): Promise<string> {
-  const context = await browser.newContext({
-    locale: 'en-US',
-    extraHTTPHeaders: { 'Accept-Language': 'en-US,en;q=0.9' },
-  });
-  const page: Page = await context.newPage();
-
-  try {
-    await page.goto(checkoutUrl, { waitUntil: 'load', timeout: 90_000 });
-
-    // Order S21: the stack's order page comes first ("order with obligation
-    // to pay"); its button is what leads on to Stripe's payment page.
-    if (/\/order\/[0-9a-f-]{36}$/.test(new URL(page.url()).pathname)) {
-      await Promise.all([
-        page.waitForURL((u) => u.hostname.endsWith('checkout.stripe.com'), { timeout: 90_000 }),
-        page.click('[data-testid="order-confirm"]'),
-      ]);
-    }
-
-    // The widget passes `customer_email` as a prefill, and a session that
-    // already knows the email renders it as read-only text with NO `#email`
-    // input at all. So wait for whichever of the two the page actually has,
-    // and only type an email when there is somewhere to type it.
-    await page.waitForSelector('#email, #cardNumber, #payment-method-accordion-item-title-card', {
-      state: 'visible',
-      timeout: 90_000,
-    });
-    const emailInput = page.locator('#email');
-    if ((await emailInput.count()) > 0 && (await emailInput.first().isVisible())) {
-      await emailInput.first().fill(email);
-    }
-
-    const cardTab = page.locator('#payment-method-accordion-item-title-card');
-    if ((await cardTab.count()) > 0) await cardTab.first().click({ force: true });
-
-    await page.waitForSelector('#cardNumber', { state: 'visible', timeout: 60_000 });
-    await page.fill('#cardNumber', GOOD_CARD);
-    await page.fill('#cardExpiry', '12/34');
-    await page.fill('#cardCvc', '123');
-    await page.fill('#billingName', 'Ada Lovelace');
-
-    // A required billing address, then the one consent checkbox — never the
-    // "purchasing as a business" or Link boxes beside it.
-    const country = page.locator('#billingCountry');
-    if ((await country.count()) > 0) await country.selectOption('AT').catch(() => undefined);
-    for (const [selector, value] of [
-      ['#billingAddressLine1', 'Musterstraße 1'],
-      ['#billingLocality', 'Wien'],
-      ['#billingPostalCode', '1010'],
-    ] as const) {
-      const field = page.locator(selector);
-      if ((await field.count()) > 0 && (await field.first().isVisible())) await field.first().fill(value);
-    }
-    const consent = page.locator('#termsOfServiceConsentCheckbox');
-    if ((await consent.count()) > 0 && (await consent.first().isVisible())) await consent.first().check();
-
-    await page.locator('button[type="submit"]').first().click();
-    await page
-      .waitForURL((url) => url.href.startsWith(APP_URL), { timeout: 120_000 })
-      .catch(() => undefined);
-
-    return page.url();
-  } finally {
-    await context.close();
-  }
-}
-
 // ── The run ────────────────────────────────────────────────────────────────
 
 async function main(): Promise<void> {
@@ -541,8 +470,8 @@ async function main(): Promise<void> {
     );
 
     console.log(`\n3. Paying on Stripe's hosted page (${HEADLESS ? 'headless' : 'headed'})...`);
-    browser = await chromium.launch({ headless: HEADLESS });
-    const landedOn = await payOnStripe(browser, checkoutUrl, email);
+    browser = await chromium.launch({ headless: HEADLESS, ...STRIPE_CHROMIUM });
+    const { landedOn } = await payInFreshContext(browser, checkoutUrl, { email, cardNumber: GOOD_CARD, returnTo: APP_URL });
     console.log(`   landed on ${landedOn.slice(0, 120)}`);
     require_(landedOn.startsWith(APP_URL), 'the payment did not complete', { landedOn });
 
@@ -686,16 +615,21 @@ async function main(): Promise<void> {
       cancel_url: CANCEL_URL,
       metadata: { tier: HIGH_TIER, billing_cycle: CYCLE },
     });
-    require_(second.status === 201, 'the second checkout was not created', second);
-    const secondId = String(((second.body.data ?? {}) as Record<string, unknown>).checkoutId ?? '');
-    const secondSession = await stripe('GET', `checkout/sessions/${secondId}`);
+    const refusal = second.body as Record<string, unknown>;
+    const refusalDetails = (refusal.details ?? {}) as Record<string, unknown>;
     check(
-      String(secondSession.body.customer ?? '') === customerId,
-      'the session is opened AGAINST THE STORED CUSTOMER, not a freshly minted one',
-      { expected: customerId, got: secondSession.body.customer },
+      second.status === 409 && refusal.error === 'already_subscribed',
+      'a paying customer is refused a second checkout (409 already_subscribed)',
+      { status: second.status, error: refusal.error },
     );
-    // Nothing is paid on it; close it so it cannot be.
-    await stripe('POST', `checkout/sessions/${secondId}/expire`);
+    check(
+      refusalDetails.tier === LOW_TIER && String(refusalDetails.manageUrl ?? '').includes(`tier=${HIGH_TIER}`),
+      'the refusal names the plan they pay for and links to the change on the plan page',
+      refusalDetails,
+    );
+    // Had a session been opened anyway, close it so nothing can be paid on it.
+    const secondId = String(((refusal.data ?? {}) as Record<string, unknown>).checkoutId ?? '');
+    if (secondId) await stripe('POST', `checkout/sessions/${secondId}/expire`);
 
     // ── 7. The webhook backstop ───────────────────────────────────────────
     //
