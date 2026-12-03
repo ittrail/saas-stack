@@ -172,6 +172,8 @@ const checkoutSchema = z.object({
       quantity: z.number().int().positive().default(1),
     }),
   ).min(1),
+  // Accepted and ignored, so callers that still send it keep working: the
+  // provider customer is always the caller's own (see the route).
   customer_id: z.string().optional(),
   customer_email: z.string().email().optional(),
   success_url: z.string().url(),
@@ -215,7 +217,7 @@ export async function checkoutRoutes(
         throw new ValidationError('Invalid request body', { issues: parsed.error.issues });
       }
 
-      const { type, items, customer_id, customer_email, success_url, cancel_url, locale, metadata } = parsed.data;
+      const { type, items, customer_email, success_url, cancel_url, locale, metadata } = parsed.data;
 
       // Build custom_data. Reserved keys are stripped from client metadata and
       // set server-side so the client cannot influence fulfillment.
@@ -251,8 +253,16 @@ export async function checkoutRoutes(
       await customerSettings.rememberLocale(appId, userId, locale);
       const termsUrl = await resolveAppTermsUrl(appId);
 
+      // The provider customer is the CALLER's own, looked up from the user the
+      // token names, as on the browser checkout and the billing portal. A
+      // `customer_id` from the body would have let an app (or anyone holding
+      // its key) start a checkout against another person's customer: their
+      // saved card offered, their name and invoices shown, the charge on
+      // their account. A caller with no customer gets a new one, prefilled
+      // with `customer_email`.
+      const existing = await subscriptionService.getSubscription(appId, userId);
       const session = await billingProvider.createCheckoutSession({
-        customerId: customer_id,
+        customerId: existing.providerCustomerId ?? undefined,
         customerEmail: customer_email,
         items: items.map((item) => ({
           priceId: item.price_id,

@@ -328,7 +328,7 @@ Create a checkout session. Purchased prices are specified directly via `items` (
 | `items` | yes | Array (min 1) of `{ price_id, quantity? }` — `price_id` from billing config; `quantity` defaults to 1 |
 | `success_url` | yes | Redirect URL after successful payment |
 | `cancel_url` | no | Redirect URL if the user cancels |
-| `customer_id` | no | Existing provider customer ID |
+| `customer_id` | no | Ignored. The provider customer is always the caller's own, looked up from the user's subscription; a caller without one gets a new customer. |
 | `customer_email` | no | Prefill the checkout email |
 | `locale` | no | BCP 47 tag of the customer's browser (`de`, `de-AT`, `en-GB`). Renders Stripe's page and the legal wording on it in that language; accepted on every checkout route ([§ 4.7](configuration.md#47-what-every-checkout-session-collects-and-says)) |
 | `metadata` | no | String-to-string map of custom data (reserved keys are stripped — see below) |
