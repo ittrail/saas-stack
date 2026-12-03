@@ -9,12 +9,13 @@
 # builder on the host network, then runs .github/scripts/release.sh with
 # IMAGE_PREFIX=localhost:<port>/saas-stack for linux/amd64 only:
 #
-#   check v1.2.0 passes, check v1.2.1 fails (no such version anywhere), check v1.2.0-rc.1
-#   passes; then build, start, push, notes and assets for v1.2.0-rc.1.
+#   check v<version> passes, check v<next patch> fails (no such version anywhere), check
+#   v<version>-rc.1 passes; then build, start, push, notes and assets for v<version>-rc.1,
+#   where <version> is what package.json carries.
 #
 # and asserts that the asset compose.yaml parses with the asset env.example, names each of
 # the four images with a digest, gives Keycloak's saas-stack.theme-from exactly the
-# stack-files image, and that the notes carry the changelog's section for 1.2.0.
+# stack-files image, and that the notes carry the changelog's section for <version>.
 #
 # Needs a Linux machine (CI runs it) with bash, git, jq, openssl and docker with buildx.
 # Exit 0: the release would work. Exit 1: it would not.
@@ -22,8 +23,10 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 REGISTRY_IMAGE='registry:2.8.3@sha256:a3d8aaa63ed8681a604f1dea0aa03f100d5895b6a58ace528858a7b332415373'
-TAG=v1.2.0-rc.1
-VERSION=1.2.0
+VERSION="$(jq -r .version package.json)"
+[[ "$VERSION" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]] || { echo "release-dry-run: FAIL package.json carries no plain version ($VERSION)" >&2; exit 1; }
+NEXT="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.$((BASH_REMATCH[3] + 1))"
+TAG="v$VERSION-rc.1"
 NAMES=(auth-gateway paygate platform-api admin-portal)
 
 fail() { echo "release-dry-run: FAIL $*" >&2; exit 1; }
@@ -49,10 +52,10 @@ docker run -d --name "$registry" -p "127.0.0.1:$port:5000" "$REGISTRY_IMAGE" > /
 docker buildx create --name "$BUILDX_BUILDER" --driver docker-container --driver-opt network=host --bootstrap > /dev/null
 release() { bash .github/scripts/release.sh "$@"; }
 
-release check v1.2.0 || fail "check v1.2.0 refused the version this tree carries"
-if release check v1.2.1 2> /dev/null; then fail "check v1.2.1 passed, although nothing carries 1.2.1"; fi
+release check "v$VERSION" || fail "check v$VERSION refused the version this tree carries"
+if release check "v$NEXT" 2> /dev/null; then fail "check v$NEXT passed, although nothing carries $NEXT"; fi
 release check "$TAG" || fail "check $TAG refused"
-ok "check: v1.2.0 and $TAG pass, v1.2.1 is refused"
+ok "check: v$VERSION and $TAG pass, v$NEXT is refused"
 
 release build "$TAG"
 release start
