@@ -5,6 +5,43 @@ setting, whether the release brings a database migration, and the Keycloak it pi
 images of a release are published under its tag only; the release notes list them with
 their digests, and the release's `compose.yaml` names them by those digests.
 
+## 1.2.1
+
+A security release. Update every installation.
+
+- **An app can no longer change a user's e-mail address.** `PATCH /public/v1/me` takes an
+  access token of any client in the shared realm, and it used to change the address too. The
+  address is the login name of every app on the stack: an app holding a user's token could
+  point the account at a mailbox of its own, ask for a password reset there and take over the
+  identity. A different `email` is now refused with `403 EMAIL_CHANGE_NOT_ALLOWED`, whose
+  `details.accountConsoleUrl` names the account console, where Keycloak confirms a new address
+  before it takes effect. The current address is accepted and ignored, so forms that send the
+  whole profile keep working; names change as before. The `saas-account` widget shows the
+  address without an input.
+- **App tokens no longer open Keycloak's Account REST API.** With Keycloak's default full role
+  scope, every app's token carried the `account` client's `manage-account` role, so any app on
+  the stack could list and end a user's sessions, remove their second factor, unlink an
+  identity provider or withdraw their consent to other apps. The auth-gateway now narrows every
+  app client's role scope to the realm roles and the client's own roles: on every start, on
+  every client it creates, and before the first sign-in through a client written later. Tokens
+  keep `realm_access.roles` (the SDKs read it) except the `default-roles-<realm>` composite,
+  and lose other clients' entries in `resource_access` and the `account` audience. Existing
+  sessions, refresh and offline tokens keep working. Narrowed clients carry the attribute
+  `stack.role.scope=realm-roles`; a realm role created later reaches their tokens after the
+  next start of the auth-gateway. Clients that were narrow already (an MCP CLI client, a
+  dynamically registered one) are left as they are.
+- **The shared realm's `admin-cli` no longer takes a password.** Keycloak creates this public
+  client with the password grant on, so anyone who knew a user's password got a token without
+  a login page, past the consent gate. The auth-gateway turns the grant off on every start;
+  `admin-cli` in `master` is unchanged.
+- **The app checkout always uses the caller's own payment customer.** `POST
+  /api/v1/:appId/checkout` passed a `customer_id` from the request body to the payment
+  provider, so a checkout could be opened against another person's customer. The field is now
+  ignored and the customer looked up from the user's subscription, as the browser checkout and
+  the billing portal already did.
+
+No new settings, no database migration. Keycloak 26.8.2, as in 1.2.0.
+
 ## 1.2.0
 
 The first public version.

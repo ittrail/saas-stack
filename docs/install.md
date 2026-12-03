@@ -55,7 +55,7 @@ download its two files into a new folder:
 
 ```sh
 mkdir saas-stack && cd saas-stack
-TAG=v1.2.0
+TAG=v1.2.1
 curl -fLO "https://github.com/ittrail/saas-stack/releases/download/$TAG/compose.yaml"
 curl -fLO "https://github.com/ittrail/saas-stack/releases/download/$TAG/env.example"
 cp env.example .env

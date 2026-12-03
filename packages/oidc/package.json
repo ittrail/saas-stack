@@ -1,6 +1,6 @@
 {
   "name": "@saas-stack/oidc",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "license": "MIT",
   "private": true,
   "description": "The stack's OIDC sign-in for Node apps — discovery, PKCE, nonce, real ID-token validation, refresh and RP-initiated logout, with no runtime dependencies.",

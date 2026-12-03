@@ -66,7 +66,7 @@ A server runs a release, not a checkout: a folder with the release's `compose.ya
 names the four images by digest, and an `.env` written from its `env.example`.
 
 ```sh
-TAG=v1.2.0
+TAG=v1.2.1
 curl -fLO "https://github.com/ittrail/saas-stack/releases/download/$TAG/compose.yaml"
 curl -fLO "https://github.com/ittrail/saas-stack/releases/download/$TAG/env.example"
 cp env.example .env && chmod 600 .env    # then edit it, see below

@@ -211,7 +211,7 @@ services:
       # The image the theme comes from. Keycloak reads its theme at start, so a new
       # release must restart it: the label changes with the release, and Compose
       # recreates a container whose labels changed.
-      - "saas-stack.theme-from=ghcr.io/ittrail/saas-stack/auth-gateway:v1.2.0"
+      - "saas-stack.theme-from=ghcr.io/ittrail/saas-stack/auth-gateway:v1.2.1"
       - "traefik.enable=true"
       # ── Rate-limit middleware definitions ──
       # ipStrategy depth=1 keys buckets on the client IP the gate recorded in
@@ -317,7 +317,7 @@ services:
 
   # ─── Auth Gateway ──────────────────────────────
   auth-gateway:
-    image: ghcr.io/ittrail/saas-stack/auth-gateway:v1.2.0
+    image: ghcr.io/ittrail/saas-stack/auth-gateway:v1.2.1
     environment:
       AUTH_PROVIDER: keycloak
       KEYCLOAK_BASE_URL: http://keycloak:8080
@@ -452,7 +452,7 @@ services:
 
   # ─── PayGate (Billing Service) ─────────────────
   paygate:
-    image: ghcr.io/ittrail/saas-stack/paygate:v1.2.0
+    image: ghcr.io/ittrail/saas-stack/paygate:v1.2.1
     environment:
       BILLING_PROVIDER: ${BILLING_PROVIDER:-paddle}
       PADDLE_API_KEY: ${PADDLE_API_KEY:-}
@@ -617,7 +617,7 @@ services:
 
   # ─── Platform API (Orchestrator) ───────────────
   platform-api:
-    image: ghcr.io/ittrail/saas-stack/platform-api:v1.2.0
+    image: ghcr.io/ittrail/saas-stack/platform-api:v1.2.1
     environment:
       AUTH_GATEWAY_URL: http://auth-gateway:3000
       PAYGATE_URL: http://paygate:3001
@@ -686,7 +686,7 @@ services:
 
   # ─── Admin Portal ─────────────────────────────
   admin-portal:
-    image: ghcr.io/ittrail/saas-stack/admin-portal:v1.2.0
+    image: ghcr.io/ittrail/saas-stack/admin-portal:v1.2.1
     environment:
       PORTAL_URL: https://auth.${BASE_DOMAIN}
       PLATFORM_API_URL: http://platform-api:3002
@@ -800,7 +800,7 @@ services:
   # saas-stack.theme-from names the same image, so a new release recreates Keycloak
   # too, and it reads the new theme.
   stack-files:
-    image: ghcr.io/ittrail/saas-stack/auth-gateway:v1.2.0
+    image: ghcr.io/ittrail/saas-stack/auth-gateway:v1.2.1
     command: ["stack-files", "/out"]
     volumes:
       - keycloak-theme:/out/theme
