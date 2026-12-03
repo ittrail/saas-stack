@@ -265,6 +265,23 @@ async function main() {
     );
   }
 
+  // Every app signs in through the one shared realm, so no app's token may
+  // carry the identity provider's account-management roles, and no public
+  // client may mint a token from a bare password. Converged on every start;
+  // never fatal.
+  if (config.SHARED_REALM_NAME) {
+    try {
+      await authProvider.ensureNarrowRoleScope?.(config.SHARED_REALM_NAME);
+    } catch (err) {
+      logger.warn({ err }, 'Could not narrow the role scope of the app clients');
+    }
+    try {
+      await authProvider.ensureNoAdminCliPasswordGrant?.(config.SHARED_REALM_NAME);
+    } catch (err) {
+      logger.warn({ err }, 'Could not turn off the password grant on admin-cli');
+    }
+  }
+
   // ── The MCP client register ─────────────────────────────────
   //
   // Anonymous dynamic registration adds a client for every connector anyone

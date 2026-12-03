@@ -81,6 +81,10 @@ export class KeycloakStub {
   readonly consents = new Map<string, Set<string>>();
   /** userId -> the realm roles the user holds, effective (composites and groups resolved). */
   readonly realmRoles = new Map<string, string[]>();
+  /** The realm's own roles, as `GET /roles` lists them. */
+  readonly roleNames: string[] = ['default-roles-saas-stack', 'offline_access', 'uma_authorization'];
+  /** client internal id -> the realm roles scope-mapped onto it. */
+  readonly clientRealmScope = new Map<string, Set<string>>();
   /** What the realm carries beyond its name: every field a PUT wrote. */
   readonly realm: Record<string, unknown> = { browserFlow: 'browser' };
   /** alias -> the required action, as Keycloak's own defaults have it. */
@@ -380,6 +384,23 @@ export class KeycloakStub {
       }
     }
 
+    // ── realm roles and role scope ──
+    if (p.match(/^\/admin\/realms\/[^/]+\/roles$/) && method === 'GET') {
+      return this.json(200, this.roleNames.map((name) => ({ id: `role-${name}`, name })));
+    }
+    if ((m = p.match(/^\/admin\/realms\/[^/]+\/clients\/([^/]+)\/scope-mappings\/realm$/))) {
+      if (![...this.clients.values()].includes(m[1])) return this.json(404, { error: 'Could not find client' });
+      const held = this.clientRealmScope.get(m[1]) ?? new Set<string>();
+      if (method === 'GET') return this.json(200, [...held].map((name) => ({ id: `role-${name}`, name })));
+      if (method === 'POST') {
+        for (const role of body as Array<{ id: string; name: string }>) {
+          if (!this.roleNames.includes(role.name) || role.id !== `role-${role.name}`) return this.json(404, { error: 'Could not find role' });
+          held.add(role.name);
+        }
+        this.clientRealmScope.set(m[1], held);
+        return new Response(null, { status: 204 });
+      }
+    }
     // ── clients ──
     if (p.match(/^\/admin\/realms\/[^/]+\/clients$/)) {
       if (method === 'GET') {

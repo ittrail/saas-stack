@@ -719,6 +719,7 @@ export function consentGateRoutes(deps: ConsentGateDeps) {
 
   /** The clients known to carry the return URL, as `<realm>/<clientId>`. */
   const returnUriRegistered = new Set<string>();
+  const roleScopeNarrowed = new Set<string>();
 
   /**
    * Make sure the client a login hop names accepts the gate's return URL.
@@ -740,8 +741,18 @@ export function consentGateRoutes(deps: ConsentGateDeps) {
     flow: GateFlow,
     clientId: string | null,
   ): Promise<void> {
-    if (!authProvider.ensureConsentRedirectUriOn || clientId !== `${flow.appId}-app`) return;
+    if (clientId !== `${flow.appId}-app`) return;
     const key = `${flow.realm}/${clientId}`;
+    // The role scope the start-up pass narrows, for the same late client
+    // (`ensureNarrowRoleScope`). Best effort, once per client and process.
+    if (authProvider.ensureNarrowRoleScopeOn && !roleScopeNarrowed.has(key)) {
+      try {
+        if (await authProvider.ensureNarrowRoleScopeOn(flow.realm, clientId)) roleScopeNarrowed.add(key);
+      } catch (err) {
+        request.log.warn({ err, appId: flow.appId }, 'Could not narrow the role scope of the client');
+      }
+    }
+    if (!authProvider.ensureConsentRedirectUriOn) return;
     if (returnUriRegistered.has(key)) return;
     try {
       if (await authProvider.ensureConsentRedirectUriOn(flow.realm, clientId, returnUri)) {

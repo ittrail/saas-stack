@@ -449,6 +449,20 @@ export interface AuthProvider {
   ensureConsentRedirectUriOn?(tenantId: string, clientId: string, returnUri: string): Promise<boolean>;
 
   /**
+   * Narrow every app client's role scope to the realm roles and its own, so
+   * an app's token never carries another client's roles -- the identity
+   * provider's account-management ones above all, which would let any app act
+   * on the user's sessions and credentials. Converged at start-up.
+   */
+  ensureNarrowRoleScope?(tenantId: string): Promise<void>;
+
+  /** The same for one client, the first time a sign-in needs it there. */
+  ensureNarrowRoleScopeOn?(tenantId: string, clientId: string): Promise<boolean>;
+
+  /** Turn off the password grant on the realm's public admin CLI client. */
+  ensureNoAdminCliPasswordGrant?(tenantId: string): Promise<void>;
+
+  /**
    * End every session a user holds. What a DECLINE does: they authenticated,
    * which is how the gate knows who they are, but they must not be left with a
    * single-sign-on session every other app would honour.

@@ -194,6 +194,15 @@ const MCP_BASE_CLIENT_SCOPES = ['openid', 'profile', 'email', 'offline_access'];
  */
 const MCP_CLI_CLIENT_APP_ATTRIBUTE = 'stack.mcp.cli.app';
 
+/**
+ * The attribute that marks a client whose role scope the stack narrowed
+ * (`ensureNarrowRoleScope`): its tokens carry the realm roles, scope-mapped
+ * and kept in step at every start, and its own client roles -- never another
+ * client's. Narrow clients without it are narrow by design and left alone.
+ */
+const ROLE_SCOPE_ATTRIBUTE = 'stack.role.scope';
+const ROLE_SCOPE_REALM_ROLES = 'realm-roles';
+
 /** Redirect URIs of a CLI client: a native tool listens on loopback, on any port (RFC 8252 section 7.3). */
 const MCP_CLI_REDIRECT_URIS = ['http://127.0.0.1/*', 'http://localhost/*'];
 
@@ -374,6 +383,20 @@ const CONSENT_RETURN_BUILT_IN_CLIENTS = new Set([
   'realm-management',
   'security-admin-console',
 ]);
+
+/** The fields of a client its role scope is narrowed from. */
+interface RoleScopeClient {
+  id: string;
+  clientId: string;
+  fullScopeAllowed?: boolean;
+  attributes?: Record<string, string>;
+}
+
+/** A realm role as a scope mapping names it. */
+interface RealmRoleRef {
+  id: string;
+  name: string;
+}
 
 /** The fields of a client the consent gate's return URI is registered from. */
 interface ConsentReturnClient {
@@ -1846,6 +1869,7 @@ export class KeycloakAdapter implements AuthProvider {
             client.appAccessAppId,
           );
         }
+        await this.narrowNewClient(tenantId, client.clientId);
         return this.getClientByInternalId(tenantId, internalId);
       }
     }
@@ -1853,7 +1877,6 @@ export class KeycloakAdapter implements AuthProvider {
     await this.handleResponse<void>(res, 'Client', client.clientId);
 
     // Fallback: look up the client by clientId
-    const created = await this.getClient(tenantId, client.clientId);
     if (client.appAccessAppId) {
       const internalId = await this.findClientInternalId(tenantId, client.clientId);
       if (internalId) {
@@ -1864,7 +1887,21 @@ export class KeycloakAdapter implements AuthProvider {
         );
       }
     }
-    return created;
+    await this.narrowNewClient(tenantId, client.clientId);
+    return this.getClient(tenantId, client.clientId);
+  }
+
+  /**
+   * A new client gets the narrow role scope at once (`ensureNarrowRoleScope`).
+   * Best effort: a failure leaves it with Keycloak's full scope, as every
+   * client had before, and the next start converges it.
+   */
+  private async narrowNewClient(tenantId: string, clientId: string): Promise<void> {
+    try {
+      await this.ensureNarrowRoleScopeOn(this.getRealmName(tenantId), clientId);
+    } catch (err) {
+      this.logger.warn({ err, clientId }, 'Could not narrow the new client\'s role scope; the next start does');
+    }
   }
 
   async getClient(tenantId: string, clientId: string): Promise<ClientResult> {
@@ -3369,6 +3406,140 @@ export class KeycloakAdapter implements AuthProvider {
       'Could not register the consent gate return URI; sign-ins for this client are not gated',
     );
     return false;
+  }
+
+  /**
+   * Narrow the role scope of every app client of a realm to the realm roles
+   * and the client's own roles -- converged at start-up, on every client the
+   * adapter creates, and by the consent gate once per client before its first
+   * login hop (a client written after the start: the admin portal's, on a
+   * first installation).
+   *
+   * Keycloak's default, `fullScopeAllowed`, puts every role a user holds into
+   * every client's token, the `account` client's `manage-account` among them,
+   * and that role (with the `account` audience it brings) opens the Account
+   * REST API to the token. Any app on the stack that held a user's access
+   * token could list and end the user's sessions everywhere, remove their
+   * second factor, unlink an identity provider or withdraw their consent to
+   * other apps. No app needs it: apps send people to the account console.
+   *
+   * The realm roles stay, because the SDKs hand them to apps
+   * (`realm_access.roles`): they are scope-mapped BEFORE the scope is
+   * narrowed, never after, and a realm role created later is mapped at the
+   * next start. The one left out is `default-roles-<realm>`, the composite
+   * that carries the account roles. Existing refresh and offline tokens keep
+   * working -- Keycloak 26 stores no roles in them (checked on 26.8.2) -- and
+   * the next refresh simply issues the narrower token.
+   *
+   * Left alone: Keycloak's own clients, and a client that is narrow without
+   * the stack's marker (an MCP CLI client, a dynamically registered one):
+   * narrow by design, it must not gain realm roles it never had.
+   */
+  async ensureNarrowRoleScope(realmName: string): Promise<void> {
+    const res = await this.adminRequest('GET', `/admin/realms/${realmName}/clients`);
+    if (!res.ok) {
+      this.logger.warn({ realm: realmName, status: res.status }, 'Could not list clients to narrow their role scope');
+      return;
+    }
+    const clients = (await res.json()) as RoleScopeClient[];
+    const roles = await this.realmRolesForAppScope(realmName);
+    if (!roles) return;
+    for (const client of clients) await this.narrowRoleScope(realmName, client, roles);
+  }
+
+  /** The same for one client. True once it is narrow or needs no change; false when absent or not written. */
+  async ensureNarrowRoleScopeOn(realmName: string, clientId: string): Promise<boolean> {
+    const res = await this.adminRequest(
+      'GET',
+      `/admin/realms/${realmName}/clients?clientId=${encodeURIComponent(clientId)}`,
+    );
+    if (!res.ok) {
+      this.logger.warn({ realm: realmName, clientId, status: res.status }, 'Could not read the client to narrow its role scope');
+      return false;
+    }
+    const client = ((await res.json()) as RoleScopeClient[]).find((c) => c.clientId === clientId);
+    if (!client) return false;
+    const roles = await this.realmRolesForAppScope(realmName);
+    if (!roles) return false;
+    return this.narrowRoleScope(realmName, client, roles);
+  }
+
+  /** The realm roles an app's token keeps: all of them but the default-roles composite. */
+  private async realmRolesForAppScope(realmName: string): Promise<RealmRoleRef[] | null> {
+    const res = await this.adminRequest('GET', `/admin/realms/${realmName}/roles?briefRepresentation=true`);
+    if (!res.ok) {
+      this.logger.warn({ realm: realmName, status: res.status }, 'Could not list the realm roles; role scopes left as they are');
+      return null;
+    }
+    return ((await res.json()) as RealmRoleRef[])
+      .filter((r) => r.name !== `default-roles-${realmName}`)
+      .map((r) => ({ id: r.id, name: r.name }));
+  }
+
+  private async narrowRoleScope(realmName: string, client: RoleScopeClient, roles: RealmRoleRef[]): Promise<boolean> {
+    if (CONSENT_RETURN_BUILT_IN_CLIENTS.has(client.clientId)) return true;
+    const marked = client.attributes?.[ROLE_SCOPE_ATTRIBUTE] === ROLE_SCOPE_REALM_ROLES;
+    if (client.fullScopeAllowed === false && !marked) return true;
+
+    // Map first: a client narrowed before its realm roles are mapped would
+    // issue tokens without them in between, or for good if the mapping failed.
+    const mappings = `/admin/realms/${realmName}/clients/${client.id}/scope-mappings/realm`;
+    const held = await this.adminRequest('GET', mappings);
+    if (!held.ok) {
+      this.logger.warn({ realm: realmName, clientId: client.clientId, status: held.status }, 'Could not read the client\'s role scope; left as it is');
+      return false;
+    }
+    const heldNames = new Set(((await held.json()) as RealmRoleRef[]).map((r) => r.name));
+    const missing = roles.filter((r) => !heldNames.has(r.name));
+    if (missing.length > 0) {
+      const add = await this.adminRequest('POST', mappings, missing);
+      if (!add.ok) {
+        this.logger.warn(
+          { realm: realmName, clientId: client.clientId, status: add.status },
+          'Could not map the realm roles onto the client; its role scope stays full',
+        );
+        return false;
+      }
+    }
+    if (client.fullScopeAllowed === false) return true; // marked: narrow already, realm roles topped up
+
+    // Keycloak merges the attribute map on PUT, so the marker goes alone.
+    const put = await this.adminRequest('PUT', `/admin/realms/${realmName}/clients/${client.id}`, {
+      fullScopeAllowed: false,
+      attributes: { [ROLE_SCOPE_ATTRIBUTE]: ROLE_SCOPE_REALM_ROLES },
+    });
+    if (!put.ok) {
+      this.logger.warn({ realm: realmName, clientId: client.clientId, status: put.status }, 'Could not narrow the client\'s role scope');
+      return false;
+    }
+    this.logger.info({ realm: realmName, clientId: client.clientId }, 'Role scope narrowed to the realm roles and the client\'s own');
+    return true;
+  }
+
+  /**
+   * Turn off the password grant on a realm's public `admin-cli` client.
+   *
+   * Keycloak creates it in every realm with the grant on, and it needs no
+   * secret: anyone who knows a user's password gets a token for it without a
+   * login page -- past the consent gate and every step a browser login adds.
+   * Nothing on the stack signs in through it in an app realm; the gateway's
+   * own bootstrap uses `admin-cli` in `master`, which this never touches.
+   */
+  async ensureNoAdminCliPasswordGrant(realmName: string): Promise<void> {
+    if (realmName === 'master') return;
+    const res = await this.adminRequest('GET', `/admin/realms/${realmName}/clients?clientId=admin-cli`);
+    if (!res.ok) {
+      this.logger.warn({ realm: realmName, status: res.status }, 'Could not read admin-cli to turn off its password grant');
+      return;
+    }
+    const client = ((await res.json()) as Array<{ id: string; clientId: string; directAccessGrantsEnabled?: boolean }>)
+      .find((c) => c.clientId === 'admin-cli');
+    if (!client || client.directAccessGrantsEnabled === false) return;
+    const put = await this.adminRequest('PUT', `/admin/realms/${realmName}/clients/${client.id}`, {
+      directAccessGrantsEnabled: false,
+    });
+    if (put.ok) this.logger.info({ realm: realmName }, 'Password grant turned off on admin-cli');
+    else this.logger.warn({ realm: realmName, status: put.status }, 'Could not turn off the password grant on admin-cli');
   }
 
   /**
