@@ -151,7 +151,7 @@ export class SaasAccount extends HTMLElement {
           <div style="display:flex;flex-direction:column;gap:0.75rem;margin-top:0.5rem;">
             <div>
               <label style="display:block;font-size:0.8rem;color:var(--saas-text-muted);margin-bottom:0.25rem;">${t('account.email')}</label>
-              <input type="email" id="edit-email" value="${this.escapeAttr(email)}" style="width:100%;padding:0.5rem 0.75rem;background:var(--saas-card-bg);border:1px solid var(--saas-border);border-radius:6px;color:var(--saas-white);font-size:0.9rem;font-family:inherit;" />
+              <div style="padding:0.5rem 0;color:var(--saas-white);font-size:0.9rem;">${escapeHtml(email) || '—'}</div>
             </div>
             <div style="display:flex;gap:0.75rem;">
               <div style="flex:1;">
@@ -234,13 +234,13 @@ export class SaasAccount extends HTMLElement {
   private async handleSaveProfile() {
     if (this.saving) return;
 
-    // Read input values BEFORE re-rendering (render rebuilds DOM with original values)
-    const emailInput = this.shadow.getElementById('edit-email') as HTMLInputElement | null;
+    // Read input values BEFORE re-rendering (render rebuilds DOM with original values).
+    // The address is shown, not edited: the gateway refuses a new one here, because
+    // it is changed in the account console, where the new address is confirmed first.
     const firstNameInput = this.shadow.getElementById('edit-firstName') as HTMLInputElement | null;
     const lastNameInput = this.shadow.getElementById('edit-lastName') as HTMLInputElement | null;
 
-    const data: { email?: string; firstName?: string; lastName?: string } = {};
-    if (emailInput) data.email = emailInput.value.trim();
+    const data: { firstName?: string; lastName?: string } = {};
     if (firstNameInput) data.firstName = firstNameInput.value.trim();
     if (lastNameInput) data.lastName = lastNameInput.value.trim();
 

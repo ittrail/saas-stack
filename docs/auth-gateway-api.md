@@ -641,7 +641,7 @@ curl https://auth-gw.saas-stack.${BASE_DOMAIN}/public/v1/me \
 
 #### `PATCH /public/v1/me`
 
-Update the authenticated user's own profile. Accepts `email`, `firstName`, and/or `lastName` (all optional).
+Update the authenticated user's own profile: `firstName` and/or `lastName`. `email` is accepted only when it is the current address (in any case); it is then ignored, so a form may send the whole profile.
 
 ```bash
 curl -X PATCH https://auth-gw.saas-stack.${BASE_DOMAIN}/public/v1/me \
@@ -652,6 +652,6 @@ curl -X PATCH https://auth-gw.saas-stack.${BASE_DOMAIN}/public/v1/me \
 
 **Response `200`:** `{ "data": { ...updated user... } }`
 
-> **Changing your email requires re-verification.** If the request changes `email` to a new address, the profile is updated with `emailVerified: false` and a verification email is sent to the new address — the caller cannot self-assert a verified email they don't control. (Requires SMTP configured on the realm for the mail to actually be delivered; the address is stored unverified either way.)
+> **The address is not changed here.** Any access token of the shared realm reaches this route, whichever app it was issued to, and the address is the login name of every app on the stack. A different `email` is refused with `403` and `{ "error": { "code": "EMAIL_CHANGE_NOT_ALLOWED", "details": { "accountConsoleUrl": "https://auth.${BASE_DOMAIN}/realms/<shared realm>/account" } } }`, and nothing else in the request is written. Send the user to `accountConsoleUrl`: the account console changes the address only after the new one is confirmed by mail. An operator changes it with the platform key (`PATCH /api/v1/:appId/users/:userId`).
 
 ---

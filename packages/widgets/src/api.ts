@@ -84,7 +84,6 @@ export function fetchProfile(): Promise<ApiResponse> {
 }
 
 export function updateProfile(data: {
-  email?: string;
   firstName?: string;
   lastName?: string;
 }): Promise<ApiResponse> {

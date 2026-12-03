@@ -2,7 +2,7 @@ import type { FastifyInstance, FastifyRequest, FastifyReply } from 'fastify';
 import { z } from 'zod';
 import { createRemoteJWKSet, jwtVerify } from 'jose';
 import type { AuthProvider, UpdateUserInput } from '@saas-stack/shared';
-import { UnauthorizedError, ValidationError } from '@saas-stack/shared';
+import { AppError, UnauthorizedError, ValidationError } from '@saas-stack/shared';
 
 interface ProfileRouteOptions {
   authProvider: AuthProvider;
@@ -92,39 +92,29 @@ export function profileRoutes(options: ProfileRouteOptions) {
 
         const update: UpdateUserInput = { ...parsed.data };
 
-        // A self-service email change must never inherit the previous verified
-        // status — the user has not proven ownership of the new address. Force it
-        // back to unverified and send a fresh verification mail. Without this, a
-        // user could point `email` at an address they don't own and keep
-        // `email_verified: true`, forging a trust signal other services rely on.
-        let emailChanged = false;
+        // The address is the login name of the whole stack, and this route
+        // takes an access token of ANY client in the shared realm. If it
+        // changed the address, an app holding a user's token could point the
+        // account at a mailbox of its own, ask for a password reset there and
+        // take over the identity every other app signs in with. So it never
+        // changes the address: that happens in the account console, where
+        // Keycloak confirms the new address before it takes effect. The current
+        // address (in any case) is accepted and dropped, so forms that send the
+        // whole profile keep working.
         if (parsed.data.email !== undefined) {
           const currentUser = await authProvider.getUser(sharedRealmName, userId);
-          emailChanged =
-            (currentUser.email ?? '').toLowerCase() !== parsed.data.email.toLowerCase();
-          if (emailChanged) {
-            update.emailVerified = false;
-          } else {
-            // No actual change — drop it so we don't needlessly reset verification.
-            delete update.email;
+          if ((currentUser.email ?? '').toLowerCase() !== parsed.data.email.toLowerCase()) {
+            throw new AppError(
+              'The e-mail address is changed in the account console, where the new address is confirmed first',
+              403,
+              'EMAIL_CHANGE_NOT_ALLOWED',
+              { accountConsoleUrl: `${issuerBaseUrl}/realms/${sharedRealmName}/account` },
+            );
           }
+          delete update.email;
         }
 
         const user = await authProvider.updateUser(sharedRealmName, userId, update);
-
-        if (emailChanged) {
-          // The address is already stored unverified (the safe state), so a mail
-          // failure (e.g. SMTP not configured) must not fail the profile update.
-          try {
-            await authProvider.sendVerifyEmail(sharedRealmName, userId);
-          } catch (err) {
-            request.log.error(
-              { err, userId },
-              'Failed to send verification email after self-service email change',
-            );
-          }
-        }
-
         reply.send({ data: user });
       },
     );
