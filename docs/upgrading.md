@@ -134,10 +134,10 @@ When Keycloak publishes a security release before the stack's next release, you 
 early with `KEYCLOAK_IMAGE` in `.env`:
 
 ```sh
-KEYCLOAK_IMAGE=quay.io/keycloak/keycloak:26.8.3@sha256:<digest>
+KEYCLOAK_IMAGE=quay.io/keycloak/keycloak:<version>@sha256:<digest>
 ```
 
-Take the digest from `docker buildx imagetools inspect quay.io/keycloak/keycloak:26.8.3`
+Take the digest from `docker buildx imagetools inspect quay.io/keycloak/keycloak:<version>`
 and stay within the same minor version, which the stack's theme and realm settings are
 tested against. **Remove the line again** with the stack release that pins that version or
 a newer one, so that the installation follows the releases again. `KEYCLOAK_IMAGE` can also

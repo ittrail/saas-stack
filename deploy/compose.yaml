@@ -117,10 +117,10 @@ services:
 
   # ─── Auth Provider (Keycloak) ───────────────────
   keycloak:
-    # 26.8.2 needs the service account to carry the `kc-admin-api` client
+    # From 26.8.2 on it needs the service account to carry the `kc-admin-api` client
     # scope; the auth-gateway gives it on boot (docs/operations.md, "Keycloak upgrades").
     # KEYCLOAK_IMAGE in .env replaces it, for an image of your own built on this one.
-    image: ${KEYCLOAK_IMAGE:-quay.io/keycloak/keycloak:26.8.2@sha256:7e66a96e4739239070aeaf72e4c5decf0f7f682cfc725b9f7ea2b336eaba38b3}
+    image: ${KEYCLOAK_IMAGE:-quay.io/keycloak/keycloak:26.8.4@sha256:787cf57bff6f1b363a17e15bb87e08b9807159c67c22dc643cf794b740157504}
     environment:
       KC_DB: postgres
       # The management interface on :9000 (never published) answers
