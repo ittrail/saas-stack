@@ -669,7 +669,9 @@ const app = express();
 // Behind the Caddy TLS gate + Traefik: trust the proxy so `secure` cookies are
 // sent (Express sees the X-Forwarded-Proto=https from the edge).
 app.set('trust proxy', 1);
-app.use(express.urlencoded({ extended: false }));
+// A compressed body is refused with 415: no browser sends one, and the parser runs
+// before every sign-in check.
+app.use(express.urlencoded({ extended: false, inflate: false }));
 app.use(session({
   secret: SESSION_SECRET,
   resave: false,
