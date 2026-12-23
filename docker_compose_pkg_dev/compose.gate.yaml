@@ -16,6 +16,7 @@ configs:
       import /etc/caddy/Caddyfile.release
 
       test-app.saas-stack.${BASE_DOMAIN} {
+        import no_encoded_body
         import security_headers
         reverse_proxy traefik:80
       }

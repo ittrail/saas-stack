@@ -19,7 +19,8 @@
 #   d) a file written into the theme volume is gone after the next `up`, which
 #      runs stack-files again;
 #   e) the gate's Caddyfile, as Compose fills it in from .env, is one Caddy accepts, and
-#      its CSP lets the portal's plan page open Paddle's checkout;
+#      its CSP lets the portal's plan page open Paddle's checkout; every site in it
+#      refuses a request with a Content-Encoding;
 #   f) Postgres's healthcheck fails while the image's init server runs: that server takes
 #      no network connections, and db-migrate, which connects over the network and does
 #      not restart, would meet it on a first install;
@@ -173,7 +174,22 @@ missing="$(node -e '
   console.log(csp ? missing.join(", ") : "no Content-Security-Policy header at all");
 ' < "$work/caddy.json")"
 [ -z "$missing" ] || fail "e) the gate's CSP blocks Paddle's checkout: $missing"
-ok "e) Caddy accepts the gate's Caddyfile, and its CSP lets the portal open Paddle's checkout"
+open="$(node -e '
+  // Per site: is there a route that answers 415 to any Content-Encoding, before the proxy?
+  const flat = (routes) => (routes || []).flatMap((r) => (r.handle || []).flatMap((h) =>
+    h.handler === "subroute" ? flat(h.routes) : [{ match: r.match || [], ...h }]));
+  const servers = Object.values(JSON.parse(require("fs").readFileSync(0, "utf8")).apps.http.servers);
+  const sites = servers.flatMap((s) => s.routes);
+  const open = sites.filter((site) => {
+    const steps = flat([{ handle: site.handle }]);
+    const refuse = steps.findIndex((h) => h.handler === "static_response" && String(h.status_code) === "415"
+      && h.match.some((m) => JSON.stringify(m) === JSON.stringify({ header: { "Content-Encoding": ["*"] } })));
+    return refuse === -1 || refuse > steps.findIndex((h) => h.handler === "reverse_proxy");
+  });
+  console.log(sites.length === 0 ? "no site at all" : open.flatMap((s) => (s.match || []).flatMap((m) => m.host || [])).join(", "));
+' < "$work/caddy.json")"
+[ -z "$open" ] || fail "e) the gate passes compressed request bodies on: $open"
+ok "e) Caddy accepts the gate's Caddyfile, its CSP lets the portal open Paddle's checkout, and it refuses compressed request bodies"
 
 # f) The healthcheck as Compose fills it in, run inside a Postgres whose init takes 20 s
 #    longer: while the init scripts run, it must fail; once Postgres is up, it must pass.

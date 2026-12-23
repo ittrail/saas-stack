@@ -948,6 +948,13 @@ configs:
         email ${ACME_EMAIL:-}
       }
 
+      # A compressed request body is refused. No client of the stack sends one, and here
+      # it is refused before any service, and any decoder, gets to see it.
+      (no_encoded_body) {
+        @encoded header Content-Encoding *
+        respond @encoded 415
+      }
+
       # Security headers applied at the edge.
       (security_headers) {
         header -Server
@@ -973,6 +980,7 @@ configs:
       auth-gw.saas-stack.${BASE_DOMAIN},
       paygate.saas-stack.${BASE_DOMAIN},
       platform.saas-stack.${BASE_DOMAIN} {
+        import no_encoded_body
         import security_headers
         reverse_proxy traefik:80
       }

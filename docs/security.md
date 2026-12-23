@@ -37,7 +37,8 @@ routine administration. If direct Keycloak administration is necessary, use a co
 channel inside the private network rather than exposing `/admin` or `/realms/master`.
 
 Production requires valid TLS. HSTS and the edge security headers are set by the supplied
-Caddy configuration; review them if you replace the edge. Do not deploy the local HTTP
+Caddy configuration, which also refuses compressed request bodies (`Content-Encoding`)
+with `415`: nothing on the stack reads one. Review both if you replace the edge. Do not deploy the local HTTP
 overlay on a reachable host.
 
 ## Sign-in and tenant isolation
