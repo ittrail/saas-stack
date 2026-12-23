@@ -12,10 +12,11 @@ exploited, and how to exploit Keycloak's is public.
 
 - **Keycloak 26.8.4** (was 26.8.2). Before 26.8.3, somebody with an account at an identity
   provider the realm offers could take over another person's account (CVE-2026-127227). Keycloak
-  26.8.3 and 26.8.4 fix this and a number of other vulnerabilities.
+  26.8.3 and 26.8.4 fix this and a number of other vulnerabilities. The update does not undo what
+  happened before it: look for links between accounts and identity providers that nobody can explain
+  (table `federated_identity` in Keycloak's database).
 - **Node.js 24.24.0** (was 24.20) in all four images. Before 24.22.1, the Brotli decoder could
-  write outside its memory (CVE-2026-111497), and the admin portal ran it on what a visitor sent
-  before any sign-in. The two security releases after it are in as well.
+  write outside its memory (CVE-2026-111497), and a visitor could reach it without signing in. The two security releases after it are in as well.
 - **Caddy 2.11.9** (was 2.11.4) at the gate, for flaws in its HTTP/2 server that let anybody
   stop it (CVE-2026-78659, CVE-2026-97032, CVE-2026-78669).
 - **Compressed request bodies are refused with `415`**, at the gate and in the admin portal.
@@ -24,18 +25,27 @@ exploited, and how to exploit Keycloak's is public.
 - **The portal's error pages no longer show where in the code an error happened.** It runs with
   `NODE_ENV: production` now. Its log then names the `MemoryStore` of its sessions as not meant for
   production, once at each start: that is known and changes nothing.
-- **Calls to an app's own addresses no longer decode the answer.** The GDPR, suspension and
-  entitlement webhooks and the documents an app declares by URL are asked for with
-  `Accept-Encoding: identity`, and a compressed answer is an error that says so. A server that
-  honours `Accept-Encoding` needs no change.
+- **The GDPR, suspension and entitlement webhooks and the documents an app declares by URL no
+  longer decode the answer.** The stack asks for them with `Accept-Encoding: identity`, and a
+  compressed answer is an error that says so. A server that honours `Accept-Encoding` needs no
+  change.
 - **ChatGPT can still register as an MCP client.** Keycloak now checks every URL a registration
   names, the logo included, so `persistent.oaistatic.com` is on the list of trusted hosts. The
   auth-gateway adds the hosts of a release, and those in `MCP_DCR_TRUSTED_HOSTS`, to the realm when
   it starts; before, that waited until an app registered again. Any other MCP client needs its
   logo, terms and key URLs on a trusted host as well.
 
-Two changes in the new versions can be noticed: Keycloak sends a person at most one password-reset
-mail every 30 seconds, and Caddy refuses request headers of more than 16 KB.
+What can be noticed of the new versions:
+
+- Keycloak sends a person at most one password-reset mail every 30 seconds.
+- Keycloak refuses an e-mail address whose domain has letters outside ASCII. The same address with
+  the domain in its `xn--` form is accepted.
+- For an OpenID Connect identity provider with "Trust Email" on, `email_verified: false` in its ID
+  token now counts: the address is not taken as verified.
+- Keycloak checks all protocol mappers of a client whenever it is saved. If you added one by hand
+  and it is invalid, the client cannot be saved until the mapper is corrected or removed, and
+  registering its app again fails.
+- Caddy refuses request headers of more than 16 KB.
 
 If `KEYCLOAK_IMAGE` is set in your `.env` for an earlier security release, remove the line. While
 Keycloak starts, sign-ins are not possible for about a minute.
