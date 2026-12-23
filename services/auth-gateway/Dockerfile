@@ -1,4 +1,4 @@
-FROM node:24.20-alpine@sha256:e67514e5d0f6c46656005e1b693b2ec9d52e80b641307de684d4a015ba7a4eaf AS base
+FROM node:24.24.0-alpine@sha256:deb5d6677935319519001805859a80efb24b45a7e9e291f574809f3b938eba6f AS base
 WORKDIR /app
 
 # Every workspace's manifest, so that `npm ci` finds the lockfile and the workspaces in

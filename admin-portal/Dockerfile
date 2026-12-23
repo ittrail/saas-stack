@@ -5,7 +5,7 @@
 # ── The shared sign-in package ──
 # It has no runtime dependencies at all — only `node:crypto` and `fetch` — so
 # this stage installs a compiler and nothing else.
-FROM node:24.20-alpine@sha256:e67514e5d0f6c46656005e1b693b2ec9d52e80b641307de684d4a015ba7a4eaf AS oidc
+FROM node:24.24.0-alpine@sha256:deb5d6677935319519001805859a80efb24b45a7e9e291f574809f3b938eba6f AS oidc
 WORKDIR /repo
 COPY tsconfig.json ./
 COPY packages/oidc/package.json packages/oidc/tsconfig.json ./packages/oidc/
@@ -13,7 +13,7 @@ COPY packages/oidc/src ./packages/oidc/src
 RUN npm install --no-save --no-audit --no-fund typescript@^5.9.0 @types/node@^24.0.0 \
  && npx tsc --project packages/oidc/tsconfig.json
 
-FROM node:24.20-alpine@sha256:e67514e5d0f6c46656005e1b693b2ec9d52e80b641307de684d4a015ba7a4eaf
+FROM node:24.24.0-alpine@sha256:deb5d6677935319519001805859a80efb24b45a7e9e291f574809f3b938eba6f
 WORKDIR /app
 COPY admin-portal/package.json admin-portal/package-lock.json ./
 # `ci`, not `install`: the lockfile is the resolved dependency set the image

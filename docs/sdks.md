@@ -141,7 +141,7 @@ a stage and drop the output in as a resolved dependency. It has no runtime
 dependencies, so the builder needs nothing but a compiler:
 
 ```dockerfile
-FROM node:24-alpine AS oidc
+FROM node:24.24-alpine AS oidc
 WORKDIR /repo
 COPY tsconfig.json ./
 COPY packages/oidc/package.json packages/oidc/tsconfig.json ./packages/oidc/
@@ -149,7 +149,7 @@ COPY packages/oidc/src ./packages/oidc/src
 RUN npm install --no-save typescript@^5.9.0 @types/node@^24.0.0 \
  && npx tsc --project packages/oidc/tsconfig.json
 
-FROM node:24-alpine
+FROM node:24.24-alpine
 WORKDIR /app
 COPY your-app/package.json ./
 RUN npm install --omit=dev
