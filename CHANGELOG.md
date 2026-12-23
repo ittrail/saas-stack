@@ -16,7 +16,8 @@ exploited, and how to exploit Keycloak's is public.
   happened before it: look for links between accounts and identity providers that nobody can explain
   (table `federated_identity` in Keycloak's database).
 - **Node.js 24.24.0** (was 24.20) in all four images. Before 24.22.1, the Brotli decoder could
-  write outside its memory (CVE-2026-111497), and a visitor could reach it without signing in. The two security releases after it are in as well.
+  write outside its memory (CVE-2026-111497), and a visitor could reach it without signing in. The
+  two security releases after it are in as well.
 - **Caddy 2.11.9** (was 2.11.4) at the gate, for flaws in its HTTP/2 server that let anybody
   stop it (CVE-2026-78659, CVE-2026-97032, CVE-2026-78669).
 - **Compressed request bodies are refused with `415`**, at the gate and in the admin portal.
@@ -33,7 +34,9 @@ exploited, and how to exploit Keycloak's is public.
   names, the logo included, so `persistent.oaistatic.com` is on the list of trusted hosts. The
   auth-gateway adds the hosts of a release, and those in `MCP_DCR_TRUSTED_HOSTS`, to the realm when
   it starts; before, that waited until an app registered again. Any other MCP client needs its
-  logo, terms and key URLs on a trusted host as well.
+  logo, terms and key URLs on a trusted host as well. If the auth-gateway logs
+  `Could not add the hosts a registered MCP client may name at startup`, Keycloak was not ready in
+  time: run `docker compose restart auth-gateway` once it is.
 
 What can be noticed of the new versions:
 
