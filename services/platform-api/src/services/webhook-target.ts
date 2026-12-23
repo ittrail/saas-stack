@@ -1,7 +1,7 @@
 import { lookup } from 'node:dns/promises';
 import { isIP } from 'node:net';
-import { Agent, fetch as pinnedFetch } from 'undici';
-import { AppError, ValidationError } from '@saas-stack/shared';
+import { Agent, request } from 'undici';
+import { AppError, OUTBOUND_HEADERS, ValidationError, refuseEncoded } from '@saas-stack/shared';
 
 /**
  * Where an app's GDPR webhook may be sent, and how it is reached.
@@ -9,7 +9,8 @@ import { AppError, ValidationError } from '@saas-stack/shared';
  * The URLs are written by whoever holds an app's key, and the platform calls
  * them from INSIDE the stack's network with a signed body — which makes them
  * the one place an outsider can make the platform connect somewhere of their
- * choosing (SSRF, audit F-06). Three things close that:
+ * choosing (SSRF, audit F-06). Three things close that, and a fourth
+ * bounds what its answer can do:
  *
  *   1. The hostname must not be internal by name, and every address it
  *      resolves to must be public — loopback, RFC 1918, link-local (the cloud
@@ -24,6 +25,8 @@ import { AppError, ValidationError } from '@saas-stack/shared';
  *   3. Redirects are not followed. A 307 from the app's URL to
  *      http://auth-gateway:3000/ would otherwise be followed with the signed
  *      body, and the export path would return what came back.
+ *   4. The answer is read as it was sent: no decoder runs over it, and a
+ *      compressed one is refused.
  *
  * `allowPrivate` is the local testbed's escape hatch (GDPR_WEBHOOK_ALLOW_PRIVATE):
  * every *.localtest.me name resolves to 127.0.0.1, so a laptop stack could
@@ -115,7 +118,7 @@ export interface WebhookResponse {
 
 /**
  * POST to a resolved target, connected to the vetted addresses only, with no
- * redirect followed. The response body is read here, before the agent that
+ * redirect followed and no decoder run. The response body is read here, before the agent that
  * carried it is closed.
  */
 export async function callWebhook(
@@ -145,20 +148,22 @@ export async function callWebhook(
     },
   });
   try {
-    const res = await pinnedFetch(target.url, {
+    const res = await request(target.url, {
       method: 'POST',
-      headers: init.headers,
+      headers: { ...OUTBOUND_HEADERS, ...init.headers },
       body: init.body,
-      redirect: 'manual',
       dispatcher: agent,
       signal: AbortSignal.timeout(init.timeoutMs),
     });
-    if (res.status >= 300 && res.status < 400) {
-      throw new WebhookRedirectError(label, res.status, res.headers.get('location'));
+    const status = res.statusCode;
+    if (status >= 300 && status < 400) {
+      throw new WebhookRedirectError(label, status, [res.headers.location ?? null].flat()[0]);
     }
-    const body = await res.text();
-    return { status: res.status, ok: res.ok, body };
+    refuseEncoded(label, res.headers, 'GDPR_WEBHOOK_ENCODED');
+    const body = await res.body.text();
+    return { status, ok: status >= 200 && status < 300, body };
   } finally {
-    await agent.close();
+    // Not close(): that waits for the end of an answer refused halfway.
+    await agent.destroy();
   }
 }

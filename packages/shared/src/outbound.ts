@@ -1,6 +1,6 @@
 import { lookup } from 'node:dns/promises';
 import { isIP } from 'node:net';
-import { Agent, fetch as pinnedFetch } from 'undici';
+import { Agent, request, type Dispatcher } from 'undici';
 import { AppError, ValidationError } from './errors.js';
 
 /**
@@ -17,7 +17,10 @@ import { AppError, ValidationError } from './errors.js';
  *      ULA, multicast and every IPv6 spelling of an IPv4 one are refused;
  *   2. the socket goes to the ADDRESS that was checked (no second lookup that
  *      DNS rebinding could answer differently); TLS still verifies the name;
- *   3. a redirect is never followed.
+ *   3. a redirect is never followed;
+ *   4. the answer is read as it was sent. `fetch` runs the decoders the answer's
+ *      own Content-Encoding names; `request` runs none, and a compressed answer
+ *      is refused (`refuseEncoded`).
  *
  * `allowPrivate` is the laptop stack's escape hatch only.
  */
@@ -37,6 +40,28 @@ export class OutboundRedirectError extends AppError {
     );
     this.name = 'OutboundRedirectError';
   }
+}
+
+/** The answer came compressed, although the request asked for `identity`. */
+export class OutboundEncodedError extends AppError {
+  constructor(label: string, encoding: string, code = 'OUTBOUND_ENCODED') {
+    super(
+      `${label} answered with a compressed body (Content-Encoding: ${encoding.slice(0, 40)}) although the request says ` +
+        'Accept-Encoding: identity. Send the answer uncompressed.',
+      502,
+      code,
+    );
+    this.name = 'OutboundEncodedError';
+  }
+}
+
+/** The headers every outbound request carries unless the caller sets its own. */
+export const OUTBOUND_HEADERS = { accept: '*/*', 'accept-encoding': 'identity', 'user-agent': 'undici' } as const;
+
+/** Throws when the answer's headers say that its body is encoded in any way. */
+export function refuseEncoded(label: string, headers: Dispatcher.ResponseData['headers'], code?: string): void {
+  const encoding = String(headers['content-encoding'] ?? '').trim();
+  if (encoding && encoding.toLowerCase() !== 'identity') throw new OutboundEncodedError(label, encoding, code);
 }
 
 function isPrivateIPv4(ip: string): boolean {
@@ -157,14 +182,21 @@ export interface OutboundResponse {
   body: Buffer;
 }
 
+/** The first value of a response header, or null. */
+function header(headers: Dispatcher.ResponseData['headers'], name: string): string | null {
+  const value = headers[name];
+  return (Array.isArray(value) ? value[0] : value) ?? null;
+}
+
 /**
  * One request to a resolved target, connected to the vetted addresses only,
- * no redirect followed, the body read up to `maxBytes` (a larger one fails).
+ * no redirect followed, no decoder run, the body read up to `maxBytes` (a
+ * larger one fails).
  */
 export async function outboundRequest(
   target: OutboundTarget,
   label: string,
-  init: { method?: string; headers?: Record<string, string>; body?: string; timeoutMs: number; maxBytes?: number },
+  init: { method?: Dispatcher.HttpMethod; headers?: Record<string, string>; body?: string; timeoutMs: number; maxBytes?: number },
 ): Promise<OutboundResponse> {
   const vetted = target.addresses;
   const lookupPinned = (
@@ -181,31 +213,31 @@ export async function outboundRequest(
     connect: { lookup: lookupPinned as unknown as import('node:net').LookupFunction, timeout: init.timeoutMs },
   });
   try {
-    const res = await pinnedFetch(target.url, {
+    const res = await request(target.url, {
       method: init.method ?? 'GET',
-      headers: init.headers,
+      headers: { ...OUTBOUND_HEADERS, ...init.headers },
       body: init.body,
-      redirect: 'manual',
       dispatcher: agent,
       signal: AbortSignal.timeout(init.timeoutMs),
     });
-    if (res.status >= 300 && res.status < 400) {
-      throw new OutboundRedirectError(label, res.status, res.headers.get('location'));
+    const status = res.statusCode;
+    if (status >= 300 && status < 400) {
+      throw new OutboundRedirectError(label, status, header(res.headers, 'location'));
     }
+    refuseEncoded(label, res.headers);
     const max = init.maxBytes ?? 10 * 1024 * 1024;
-    const declared = Number(res.headers.get('content-length') ?? '0');
+    const declared = Number(header(res.headers, 'content-length') ?? '0');
     if (declared > max) throw new AppError(`${label} is larger than ${max} bytes`, 502, 'OUTBOUND_TOO_LARGE');
     const chunks: Buffer[] = [];
     let size = 0;
-    if (res.body) {
-      for await (const chunk of res.body as AsyncIterable<Uint8Array>) {
-        size += chunk.byteLength;
-        if (size > max) throw new AppError(`${label} is larger than ${max} bytes`, 502, 'OUTBOUND_TOO_LARGE');
-        chunks.push(Buffer.from(chunk));
-      }
+    for await (const chunk of res.body as AsyncIterable<Buffer>) {
+      size += chunk.byteLength;
+      if (size > max) throw new AppError(`${label} is larger than ${max} bytes`, 502, 'OUTBOUND_TOO_LARGE');
+      chunks.push(chunk);
     }
-    return { status: res.status, ok: res.ok, contentType: res.headers.get('content-type'), body: Buffer.concat(chunks) };
+    return { status, ok: status >= 200 && status < 300, contentType: header(res.headers, 'content-type'), body: Buffer.concat(chunks) };
   } finally {
-    await agent.close();
+    // Not close(): that waits for the end of an answer refused halfway.
+    await agent.destroy();
   }
 }
