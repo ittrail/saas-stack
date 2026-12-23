@@ -30,7 +30,7 @@ nav_order: 3
   new example names that your `.env` does not set:
 
   ```sh
-  TAG=v1.2.1
+  TAG=v1.2.2
   curl -fLo env.example "https://github.com/ittrail/saas-stack/releases/download/$TAG/env.example"
   comm -13 <(grep -oE '^[A-Z0-9_]+' .env | sort -u) \
            <(grep -oE '^#?[A-Z0-9_]+=' env.example | tr -d '#=' | sort -u)
@@ -42,7 +42,7 @@ nav_order: 3
 
 ```sh
 cd /path/to/the/installation      # the folder with compose.yaml and .env
-TAG=v1.2.1
+TAG=v1.2.2
 
 # 1. dump the databases; --clean makes the dump restorable over an existing cluster
 docker compose exec -T postgres pg_dumpall -U saasstack --clean --if-exists \

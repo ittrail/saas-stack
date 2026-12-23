@@ -5,6 +5,41 @@ setting, whether the release brings a database migration, and the Keycloak it pi
 images of a release are published under its tag only; the release notes list them with
 their digests, and the release's `compose.yaml` names them by those digests.
 
+## 1.2.2
+
+A security release. Update every installation at once: the Node.js flaw below is being
+exploited, and how to exploit Keycloak's is public.
+
+- **Keycloak 26.8.4** (was 26.8.2). Before 26.8.3, somebody with an account at an identity
+  provider the realm offers could take over another person's account (CVE-2026-127227). Keycloak
+  26.8.3 and 26.8.4 fix this and a number of other vulnerabilities.
+- **Node.js 24.24.0** (was 24.20) in all four images. Before 24.22.1, the Brotli decoder could
+  write outside its memory (CVE-2026-111497), and the admin portal ran it on what a visitor sent
+  before any sign-in. The two security releases after it are in as well.
+- **Caddy 2.11.9** (was 2.11.4) at the gate, for flaws in its HTTP/2 server that let anybody
+  stop it (CVE-2026-78659, CVE-2026-97032, CVE-2026-78669).
+- **Compressed request bodies are refused with `415`**, at the gate and in the admin portal.
+  Nothing on the stack reads one. If TLS ends at a proxy of your own, let it refuse requests with a
+  `Content-Encoding` header too.
+- **Calls to an app's own addresses no longer decode the answer.** The GDPR, suspension and
+  entitlement webhooks and the documents an app declares by URL are asked for with
+  `Accept-Encoding: identity`, and a compressed answer is an error that says so. A server that
+  honours `Accept-Encoding` needs no change.
+- **ChatGPT can still register as an MCP client.** Keycloak now checks every URL a registration
+  names, the logo included, so `persistent.oaistatic.com` is on the list of trusted hosts. The
+  auth-gateway adds the hosts of a release, and those in `MCP_DCR_TRUSTED_HOSTS`, to the realm when
+  it starts; before, that waited until an app registered again. Any other MCP client needs its
+  logo, terms and key URLs on a trusted host as well.
+
+Two changes in the new versions can be noticed: Keycloak sends a person at most one password-reset
+mail every 30 seconds, and Caddy refuses request headers of more than 16 KB.
+
+If `KEYCLOAK_IMAGE` is set in your `.env` for an earlier security release, remove the line. While
+Keycloak starts, sign-ins are not possible for about a minute.
+
+No new settings and no database migration of the stack's own. Keycloak 26.8.4 migrates its database
+on its first start, and that is one-way: dump the databases first (docs/upgrading.md).
+
 ## 1.2.1
 
 A security release. Update every installation.
