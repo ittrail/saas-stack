@@ -71,11 +71,11 @@ const authGatewayConfigSchema = z.object({
   APP_TERMS_DEFAULT_TITLE: z.string().default(''),
   // ── MCP dynamic client registration ──────────────────────────────────────
   // Comma-separated hostnames a dynamically registered MCP client's redirect
-  // and other URIs may name, ADDED to the stack's own list (loopback and the
-  // MCP client vendors, MCP_DCR_DEFAULT_TRUSTED_HOSTS in the Keycloak
-  // adapter). Written to the realm's Trusted Hosts policy whenever an app
-  // with `mcp.dcr.enabled` registers. A `*.example.com` entry trusts the
-  // whole domain, as Keycloak reads it.
+  // and other URIs (logo, terms, keys) may name, ADDED to the stack's own list
+  // (loopback and the MCP client vendors, MCP_DCR_DEFAULT_TRUSTED_HOSTS in the
+  // Keycloak adapter). Written to the realm's Trusted Hosts policy whenever an
+  // app with `mcp.dcr.enabled` registers, and at every start once one has. A
+  // `*.example.com` entry trusts the whole domain, as Keycloak reads it.
   MCP_DCR_TRUSTED_HOSTS: z
     .string()
     .default('')

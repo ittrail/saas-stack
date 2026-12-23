@@ -367,7 +367,8 @@ services:
       APP_TERMS_DEFAULT_TITLE: ${APP_TERMS_DEFAULT_TITLE:-}
       # Hostnames a dynamically registered MCP client's URIs may name, added to
       # the stack's own list (loopback and the MCP client vendors). Written to
-      # the realm's Trusted Hosts policy when an app enables `mcp.dcr`.
+      # the realm's Trusted Hosts policy when an app enables `mcp.dcr`, and at
+      # every start after that.
       MCP_DCR_TRUSTED_HOSTS: ${MCP_DCR_TRUSTED_HOSTS:-}
       # How many clients the realm may hold before every new MCP registration
       # is refused, for all apps at once. The operator's number; an app's

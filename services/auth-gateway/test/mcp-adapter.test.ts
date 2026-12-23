@@ -14,13 +14,13 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import type { McpConfig } from '@saas-stack/shared';
-import { KeycloakAdapter } from '../src/adapters/keycloak/index.js';
+import { KeycloakAdapter, MCP_DCR_DEFAULT_TRUSTED_HOSTS } from '../src/adapters/keycloak/index.js';
 import { KeycloakStub } from './keycloak-stub.js';
 import { silentLogger } from './harness.js';
 
 const DEFAULT_HOSTS = [
   'localhost', '127.0.0.1', 'claude.ai', 'claude.com', 'anthropic.com',
-  'chatgpt.com', 'openai.com', 'vscode.dev', 'insiders.vscode.dev',
+  'chatgpt.com', 'openai.com', 'persistent.oaistatic.com', 'vscode.dev', 'insiders.vscode.dev',
 ];
 
 function adapter(
@@ -488,6 +488,68 @@ describe("the client cap is the operator's", () => {
       await adapter(stub, [], { mcpMaxClients: 5000 }).ensureMcpClientCap();
       assert.equal(stub.anonymousPolicy('max-clients'), undefined);
       assert.equal(stub.callsTo('POST', /\/components$/).length, 0);
+    });
+  });
+});
+
+describe('the hosts a registered client may name', () => {
+  // From Keycloak 26.8.3 on, one URI on a host that is not trusted fails the
+  // whole registration, and the logo, the terms and the keys count too.
+  it('every URI Claude and ChatGPT name is on a host trusted by default', () => {
+    const vendors: Record<string, string[]> = {
+      Claude: ['https://claude.ai', 'https://claude.ai/api/mcp/auth_callback', 'https://claude.com/api/mcp/auth_callback', 'https://claude.ai/v1/mcp/jwks'],
+      ChatGPT: [
+        'https://chatgpt.com', 'https://chatgpt.com/connector_platform_oauth_redirect', 'https://chatgpt.com/connector/oauth/x1',
+        'https://chatgpt.com/oauth/jwks.json', 'https://persistent.oaistatic.com/sonic/misc/openai-logo.png',
+      ],
+    };
+    for (const [vendor, uris] of Object.entries(vendors)) {
+      assert.deepEqual(uris.filter((uri) => !MCP_DCR_DEFAULT_TRUSTED_HOSTS.includes(new URL(uri).hostname)), [], vendor);
+    }
+    assert.deepEqual(MCP_DCR_DEFAULT_TRUSTED_HOSTS.filter((host) => host.includes('*')), [], 'exact hosts only');
+  });
+
+  describe('ensureMcpTrustedHosts (at boot)', () => {
+    const hosts = (stub: KeycloakStub) => stub.anonymousPolicy('trusted-hosts')!;
+    const written = (stub: KeycloakStub) => stub.calls.filter((c) => ['POST', 'PUT'].includes(c.method) && /\/components/.test(c.path)).length;
+    const opened = (list: string[]) => {
+      const stub = realmWithApps('example');
+      stub.addComponent({ name: 'Trusted Hosts', providerId: 'trusted-hosts', subType: 'anonymous', config: {
+        'trusted-hosts': list, 'host-sending-registration-request-must-match': ['false'], 'client-uris-must-match': ['true'],
+      } });
+      return stub;
+    };
+
+    it('brings the hosts of a new release and the operator\'s into a realm that takes registrations', async () => {
+      const stub = opened(['localhost', 'claude.ai', 'agent.other.test']);
+      const before = hosts(stub).id;
+      await adapter(stub, ['mcp.partner.test']).ensureMcpTrustedHosts();
+      assert.equal(hosts(stub).id, before, 'the same component, updated in place');
+      assert.deepEqual([...hosts(stub).config['trusted-hosts']].sort(), [...DEFAULT_HOSTS, 'agent.other.test', 'mcp.partner.test'].sort());
+      assert.deepEqual(hosts(stub).config['host-sending-registration-request-must-match'], ['false']);
+      assert.deepEqual(hosts(stub).config['client-uris-must-match'], ['true']);
+    });
+
+    it('writes nothing when nothing is missing', async () => {
+      const stub = opened([...DEFAULT_HOSTS, 'agent.other.test']);
+      await adapter(stub).ensureMcpTrustedHosts();
+      assert.equal(written(stub), 0);
+    });
+
+    it('opens nothing: a realm that takes no registrations stays as it is', async () => {
+      // As Keycloak ships it, as revoking the last app leaves it, and without the policy.
+      const shipped = withKeycloakDefaults(realmWithApps('example'));
+      const revoked = withKeycloakDefaults(realmWithApps('example'));
+      await adapter(revoked).configureMcp('example', example);
+      await adapter(revoked).revokeMcp('example', example);
+      const none = realmWithApps('example');
+      for (const stub of [shipped, revoked, none]) {
+        stub.calls.length = 0;
+        const before = JSON.stringify(stub.components);
+        await adapter(stub, ['mcp.partner.test']).ensureMcpTrustedHosts();
+        assert.equal(written(stub), 0);
+        assert.equal(JSON.stringify(stub.components), before);
+      }
     });
   });
 });

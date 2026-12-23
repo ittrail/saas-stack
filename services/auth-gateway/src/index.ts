@@ -136,10 +136,16 @@ async function main() {
         logger.warn({ err }, 'Could not converge the shared realm at startup');
       }
 
-      // The operator's client cap reaches the realm here too, not only when an
-      // app with MCP registers: raising MCP_DCR_MAX_CLIENTS because the realm
-      // is filling up must not also need an app redeploy. Raise-only, and not
-      // fatal, for the same reason as the convergence above.
+      // The hosts a registered MCP client may name and the operator's client cap
+      // reach the realm here too, not only when an app with MCP registers: a new
+      // release, or raising MCP_DCR_MAX_CLIENTS because the realm is filling up,
+      // must not also need an app redeploy. Both only add, and neither is fatal,
+      // for the same reason as the convergence above.
+      try {
+        await keycloak.ensureMcpTrustedHosts();
+      } catch (err) {
+        logger.warn({ err }, 'Could not add the hosts a registered MCP client may name at startup');
+      }
       try {
         await keycloak.ensureMcpClientCap();
       } catch (err) {

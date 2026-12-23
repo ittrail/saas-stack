@@ -508,26 +508,33 @@ async function main(): Promise<void> {
       );
     }
 
-    const evil = await call('POST', String(as.body.registration_endpoint), {
-      body: {
-        client_name: `MCP e2e evil ${stamp}`,
-        redirect_uris: ['https://evil.example/cb'],
-        token_endpoint_auth_method: 'none',
-        scope,
-      },
-    });
-    if (typeof evil.body.client_id === 'string') {
-      clients.push({
-        clientId: evil.body.client_id,
-        registrationAccessToken: evil.body.registration_access_token as string | undefined,
-        registrationClientUri: evil.body.registration_client_uri as string | undefined,
+    const register = async (name: string, uris: Record<string, unknown>) => {
+      const res = await call('POST', String(as.body.registration_endpoint), {
+        body: { client_name: `MCP e2e ${name} ${stamp}`, token_endpoint_auth_method: 'none', scope, ...uris },
       });
-    }
+      if (typeof res.body.client_id === 'string') {
+        clients.push({
+          clientId: res.body.client_id,
+          registrationAccessToken: res.body.registration_access_token as string | undefined,
+          registrationClientUri: res.body.registration_client_uri as string | undefined,
+        });
+      }
+      return { status: res.status, body: res.body };
+    };
+    const evil = await register('evil', { redirect_uris: ['https://evil.example/cb'] });
     check(
       evil.status >= 400 && evil.body.client_id === undefined,
       'a client whose redirect URI is on an untrusted host is REFUSED — Trusted Hosts was narrowed, not deleted',
-      { status: evil.status, body: evil.body },
+      evil,
     );
+    const evilLogo = await register('evil logo', { redirect_uris: [CALLBACK], logo_uri: 'https://evil.example/logo.png' });
+    check(evilLogo.status >= 400 && evilLogo.body.client_id === undefined, 'and so is one whose logo is', evilLogo);
+    const chatgpt = await register('chatgpt', {
+      redirect_uris: ['https://chatgpt.com/connector_platform_oauth_redirect'],
+      client_uri: 'https://chatgpt.com',
+      logo_uri: 'https://persistent.oaistatic.com/sonic/misc/openai-logo.png',
+    });
+    check(chatgpt.status === 201, 'one that names the hosts ChatGPT names registers', chatgpt);
 
     const noPkce = await fetch(
       `${issuer}/protocol/openid-connect/auth?${new URLSearchParams({

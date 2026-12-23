@@ -169,6 +169,13 @@ const CLIENT_LIST_MAX_PAGES = 200;
  * port, and the vendors whose hosted clients register from their own clouds.
  * The operator adds to it (`MCP_DCR_TRUSTED_HOSTS`), an app adds to it
  * (`mcp.dcr.trustedHosts`); nothing takes from it.
+ *
+ * ONE URI ON ANOTHER HOST FAILS THE WHOLE REGISTRATION, and from Keycloak
+ * 26.8.3 on the logo, the terms and the keys count as well as the home page
+ * and the redirects. ChatGPT has its logo on persistent.oaistatic.com.
+ *
+ * Exact hosts, never a whole domain, because the policy has one list for
+ * everything and a redirect may go to any of them.
  */
 export const MCP_DCR_DEFAULT_TRUSTED_HOSTS = [
   'localhost',
@@ -178,6 +185,7 @@ export const MCP_DCR_DEFAULT_TRUSTED_HOSTS = [
   'anthropic.com',
   'chatgpt.com',
   'openai.com',
+  'persistent.oaistatic.com',
   'vscode.dev',
   'insiders.vscode.dev',
 ];
@@ -2781,6 +2789,33 @@ export class KeycloakAdapter implements AuthProvider {
     });
 
     await this.ensureMcpPkcePolicy(realm);
+  }
+
+  /**
+   * Bring the trusted hosts of this release, and the operator's, into a realm
+   * that takes registrations already, at boot.
+   *
+   * The list is otherwise written only when an app with `mcp.dcr` registers.
+   * A Keycloak that checks more URIs than the one before it comes with the
+   * same update as the longer list, and until some app registered again it
+   * would refuse clients the old one took. Hosts are only added.
+   *
+   * It opens nothing: a policy that still asks where a registration comes
+   * from, as Keycloak ships it and as revoking the last app leaves it, takes
+   * none, and opening it is `openAnonymousRegistration`'s business.
+   */
+  async ensureMcpTrustedHosts(): Promise<void> {
+    if (!this.sharedRealmName) return;
+    const realm = this.sharedRealmName;
+    const anonymous = await this.anonymousPolicies(realm);
+    const policy = anonymous.find((c) => c.providerId === 'trusted-hosts');
+    if (policy?.config?.['host-sending-registration-request-must-match']?.[0] !== 'false') return;
+    const now = policy.config['trusted-hosts'] ?? [];
+    const wanted = union(now, MCP_DCR_DEFAULT_TRUSTED_HOSTS, this.mcpTrustedHosts);
+    const added = wanted.filter((host) => !now.includes(host));
+    if (added.length === 0) return;
+    await this.setAnonymousPolicy(realm, anonymous, 'trusted-hosts', { ...policy.config, 'trusted-hosts': wanted });
+    this.logger.info({ realm, added }, 'Added hosts that a registered MCP client may name');
   }
 
   /**

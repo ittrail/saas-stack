@@ -187,14 +187,20 @@ removing it, and bounds registration with the rest:
 
 | Policy | Effect |
 |---|---|
-| Trusted Hosts | the *sender* of a registration is not checked (registrations come from users' machines and the vendors' clouds), but every URI the client registers must be on a trusted host: `localhost`, `127.0.0.1`, `claude.ai`, `claude.com`, `anthropic.com`, `chatgpt.com`, `openai.com`, `vscode.dev`, `insiders.vscode.dev`, plus the operator's `MCP_DCR_TRUSTED_HOSTS` (auth-gateway env, comma-separated) and every app's `dcr.trustedHosts`. `https://evil.example/cb` is refused. |
+| Trusted Hosts | the *sender* of a registration is not checked (registrations come from users' machines and the vendors' clouds), but every URI the client registers, its logo, terms and keys included, must be on a trusted host: `localhost`, `127.0.0.1`, `claude.ai`, `claude.com`, `anthropic.com`, `chatgpt.com`, `openai.com`, `persistent.oaistatic.com` (ChatGPT's logo), `vscode.dev`, `insiders.vscode.dev`, plus the operator's `MCP_DCR_TRUSTED_HOSTS` (auth-gateway env, comma-separated) and every app's `dcr.trustedHosts`. `https://evil.example/cb` is refused. |
 | Max Clients | caps the realm at `max(MCP_DCR_MAX_CLIENTS, dcr.maxClients)` clients — the operator's number (auth-gateway env, default 5000), which an app can raise and never lower. It counts **every** client in the realm, and at the cap every new registration fails for all apps; see *Keeping the client register bounded* below |
 | Consent Required | a registered client can never skip the user |
 | Allowed Client Scopes | a registered client may only ask for `openid`, `profile`, `email`, `offline_access` and the declared MCP scopes of the apps on the stack — the union, so a second app never removes the first one's |
 | PKCE (client policy `mcp-dcr-pkce`) | every anonymously registered client is configured for PKCE S256, and Keycloak refuses its authorization requests without it |
 
 The realm is shared, so every list is merged with what is there: an operator's
-own trusted hosts and client policies survive every registration.
+own trusted hosts and client policies survive every registration. The hosts of a new
+release and of `MCP_DCR_TRUSTED_HOSTS` reach the realm when the auth-gateway starts.
+
+**A client that names another host** gets `403` when it registers, and the answer says
+that the policy *Trusted Hosts* refused it, but not which host it was: that is in what the
+client says about itself. A sign-in may end on a host you add, so look at it first. Then
+name it in `MCP_DCR_TRUSTED_HOSTS` and run `docker compose up -d auth-gateway`.
 
 A registered client can do exactly one thing: ask a user to log in and consent.
 It cannot read other clients or administer anything. Confusable client names on
