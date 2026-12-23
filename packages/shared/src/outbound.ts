@@ -57,7 +57,13 @@ export class OutboundEncodedError extends AppError {
 }
 
 /** The headers every outbound request carries unless the caller sets its own. */
-export const OUTBOUND_HEADERS = { accept: '*/*', 'accept-encoding': 'identity', 'user-agent': 'undici' } as const;
+const OUTBOUND_HEADERS = { accept: '*/*', 'accept-encoding': 'identity', 'user-agent': 'undici' };
+
+/** The caller's headers as they are spelled, and the defaults it does not name in any spelling. */
+export function outboundHeaders(own: Record<string, string> = {}): Record<string, string> {
+  const named = new Set(Object.keys(own).map((name) => name.toLowerCase()));
+  return { ...Object.fromEntries(Object.entries(OUTBOUND_HEADERS).filter(([name]) => !named.has(name))), ...own };
+}
 
 /** Throws when the answer's headers say that its body is encoded in any way. */
 export function refuseEncoded(label: string, headers: Dispatcher.ResponseData['headers'], code?: string): void {
@@ -236,7 +242,7 @@ export async function outboundRequest(
   try {
     const res = await request(target.url, {
       method: init.method ?? 'GET',
-      headers: { ...OUTBOUND_HEADERS, ...init.headers },
+      headers: outboundHeaders(init.headers),
       body: init.body,
       dispatcher: agent,
       signal: AbortSignal.timeout(init.timeoutMs),

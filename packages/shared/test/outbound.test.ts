@@ -48,6 +48,14 @@ describe('an outbound request', () => {
     assert.equal(seen?.headers['content-length'], '2');
   });
 
+  it('sends a header of the caller in place of the default, in any spelling', async () => {
+    answer = (_req, res) => { res.end(); };
+    await send({ headers: { Accept: 'text/markdown', 'USER-AGENT': 'stack' } });
+    const names = (seen?.rawHeaders ?? []).filter((_, i) => i % 2 === 0);
+    assert.deepEqual(names.filter((n) => /^(accept|user-agent)$/i.test(n)).sort(), ['Accept', 'USER-AGENT']);
+    assert.deepEqual([seen?.headers.accept, seen?.headers['user-agent'], seen?.headers['accept-encoding']], ['text/markdown', 'stack', 'identity']);
+  });
+
   it('hands over an error status as it is', async () => {
     answer = (_req, res) => { res.writeHead(503); res.end('later'); };
     const res = await send();

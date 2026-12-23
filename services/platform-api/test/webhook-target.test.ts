@@ -9,7 +9,7 @@ import type { AddressInfo } from 'node:net';
 import { after, before, describe, it } from 'node:test';
 import zlib from 'node:zlib';
 import { postSignedWebhook } from '../src/services/app-webhook.js';
-import { resolveWebhookTarget } from '../src/services/webhook-target.js';
+import { callWebhook, resolveWebhookTarget } from '../src/services/webhook-target.js';
 
 describe('a call to an app\'s webhook', () => {
   let answer: (res: http.ServerResponse) => void = (res) => { res.end(); };
@@ -39,6 +39,14 @@ describe('a call to an app\'s webhook', () => {
     assert.match(String(headers['x-signature']), /^sha256=[0-9a-f]{64}$/);
     answer = (res) => { res.writeHead(204); res.end(); };
     assert.deepEqual(await send(), { status: 204, ok: true, body: '' });
+  });
+
+  it('sends a header of the caller in place of the default, in any spelling', async () => {
+    answer = (res) => { res.end(); };
+    const target = await resolveWebhookTarget(url, 'exportUserDataUrl', { allowPrivate: true });
+    await callWebhook(target, 'exportUserDataUrl', { headers: { Accept: 'application/json' }, body: '{}', timeoutMs: 5_000 });
+    assert.equal(headers.accept, 'application/json');
+    assert.equal(headers['accept-encoding'], 'identity');
   });
 
   it('refuses a compressed answer', async () => {

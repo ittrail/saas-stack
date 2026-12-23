@@ -1,7 +1,7 @@
 import { lookup } from 'node:dns/promises';
 import { isIP } from 'node:net';
 import { Agent, request } from 'undici';
-import { AppError, OUTBOUND_HEADERS, ValidationError, refuseBlockedPort, refuseEncoded } from '@saas-stack/shared';
+import { AppError, ValidationError, outboundHeaders, refuseBlockedPort, refuseEncoded } from '@saas-stack/shared';
 
 /**
  * Where an app's GDPR webhook may be sent, and how it is reached.
@@ -152,7 +152,7 @@ export async function callWebhook(
   try {
     const res = await request(target.url, {
       method: 'POST',
-      headers: { ...OUTBOUND_HEADERS, ...init.headers },
+      headers: outboundHeaders(init.headers),
       body: init.body,
       dispatcher: agent,
       signal: AbortSignal.timeout(init.timeoutMs),
