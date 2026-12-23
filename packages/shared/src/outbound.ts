@@ -18,7 +18,8 @@ import { AppError, ValidationError } from './errors.js';
  *   2. the socket goes to the ADDRESS that was checked (no second lookup that
  *      DNS rebinding could answer differently); TLS still verifies the name;
  *   3. a redirect is never followed;
- *   4. the answer is read as it was sent. `fetch` runs the decoders the answer's
+ *   4. the port is not one that belongs to another protocol (`refuseBlockedPort`);
+ *   5. the answer is read as it was sent. `fetch` runs the decoders the answer's
  *      own Content-Encoding names; `request` runs none, and a compressed answer
  *      is refused (`refuseEncoded`).
  *
@@ -128,6 +129,25 @@ export function isPrivateAddress(ip: string): boolean {
   return false;
 }
 
+/**
+ * The ports `fetch` never connects to: mail, shells, chat and the like, where an
+ * HTTP request would be read as something else (https://fetch.spec.whatwg.org/#port-blocking).
+ * `request` has no such list, so the stack brings the same one.
+ */
+const BLOCKED_PORTS = new Set([
+  1, 7, 9, 11, 13, 15, 17, 19, 20, 21, 22, 23, 25, 37, 42, 43, 53, 69, 77, 79, 87, 95, 101, 102, 103, 104, 109, 110, 111,
+  113, 115, 117, 119, 123, 135, 137, 139, 143, 161, 179, 389, 427, 465, 512, 513, 514, 515, 526, 530, 531, 532, 540, 548,
+  554, 556, 563, 587, 601, 636, 989, 990, 993, 995, 1719, 1720, 1723, 2049, 3659, 4045, 4190, 5060, 5061, 6000, 6566, 6665,
+  6666, 6667, 6668, 6669, 6679, 6697, 10080,
+]);
+
+/** Throws when the URL names a port that is no web server's. */
+export function refuseBlockedPort(url: URL, label: string): void {
+  if (BLOCKED_PORTS.has(Number(url.port))) {
+    throw new ValidationError(`${label} uses port ${url.port}, which belongs to another protocol than HTTP`);
+  }
+}
+
 /** Validate a URL and resolve it ONCE; the addresses come back so the connection can be pinned to them. */
 export async function resolveOutboundTarget(
   rawUrl: string,
@@ -146,6 +166,7 @@ export async function resolveOutboundTarget(
   if (url.username || url.password) {
     throw new ValidationError(`${label} must not carry credentials`);
   }
+  refuseBlockedPort(url, label);
   const host = url.hostname.replace(/^\[|\]$/g, '').toLowerCase();
   if (!options.allowPrivate) {
     if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.internal') || host.endsWith('.arpa')) {

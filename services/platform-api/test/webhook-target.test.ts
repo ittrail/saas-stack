@@ -58,3 +58,18 @@ describe('a call to an app\'s webhook', () => {
     await assert.rejects(send(300), /timeout/i);
   });
 });
+
+describe('the port of an app\'s webhook', () => {
+  const resolve = (url: string, allowPrivate = false) => resolveWebhookTarget(url, 'exportUserDataUrl', { allowPrivate });
+
+  it('is one a web server uses', async () => {
+    for (const url of ['http://192.0.2.1/', 'https://192.0.2.1/', 'http://192.0.2.1:80/', 'https://192.0.2.1:443/', 'https://192.0.2.1:8443/', 'http://[2001:db8::1]:3000/']) {
+      assert.equal((await resolve(url)).url.href, new URL(url).href);
+    }
+    for (const port of [22, 25, 465, 587, 6667]) {
+      for (const allowPrivate of [false, true]) {
+        await assert.rejects(resolve(`http://192.0.2.1:${port}/`, allowPrivate), { statusCode: 400, message: new RegExp(`exportUserDataUrl uses port ${port}`) });
+      }
+    }
+  });
+});

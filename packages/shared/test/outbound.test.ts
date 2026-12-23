@@ -5,6 +5,7 @@
  */
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import { createRequire } from 'node:module';
 import type { AddressInfo } from 'node:net';
 import { after, before, beforeEach, describe, it } from 'node:test';
 import zlib from 'node:zlib';
@@ -84,5 +85,27 @@ describe('an outbound request', () => {
     await assert.rejects(send({ timeoutMs: 300 }), /timeout/i);
     answer = (_req, res) => { res.writeHead(200); res.write('part'); };
     await assert.rejects(send({ timeoutMs: 300 }), /timeout/i);
+  });
+});
+
+describe('the port of an outbound address', () => {
+  const resolve = (url: string, allowPrivate = false) => resolveOutboundTarget(url, 'documentUrl', { allowPrivate });
+
+  it('is refused exactly where fetch refuses it', async () => {
+    const { badPortsSet } = createRequire(import.meta.url)('undici/lib/web/fetch/constants.js') as { badPortsSet: Set<string> };
+    const refused: string[] = [];
+    for (let port = 1; port <= 65_535; port += 1) {
+      await resolve(`https://192.0.2.1:${port}/doc`).catch(() => refused.push(String(port)));
+    }
+    assert.deepEqual(refused, [...badPortsSet]);
+  });
+
+  it('is one a web server uses', async () => {
+    for (const url of ['http://192.0.2.1/', 'https://192.0.2.1/', 'http://192.0.2.1:80/', 'https://192.0.2.1:443/', 'https://192.0.2.1:8443/', 'http://[2001:db8::1]:3000/']) {
+      assert.equal((await resolve(url)).url.href, new URL(url).href);
+    }
+    for (const allowPrivate of [false, true]) {
+      await assert.rejects(resolve('http://192.0.2.1:25/', allowPrivate), { statusCode: 400, message: /documentUrl uses port 25/ });
+    }
   });
 });

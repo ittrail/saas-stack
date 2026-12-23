@@ -1,7 +1,7 @@
 import { lookup } from 'node:dns/promises';
 import { isIP } from 'node:net';
 import { Agent, request } from 'undici';
-import { AppError, OUTBOUND_HEADERS, ValidationError, refuseEncoded } from '@saas-stack/shared';
+import { AppError, OUTBOUND_HEADERS, ValidationError, refuseBlockedPort, refuseEncoded } from '@saas-stack/shared';
 
 /**
  * Where an app's GDPR webhook may be sent, and how it is reached.
@@ -9,7 +9,7 @@ import { AppError, OUTBOUND_HEADERS, ValidationError, refuseEncoded } from '@saa
  * The URLs are written by whoever holds an app's key, and the platform calls
  * them from INSIDE the stack's network with a signed body — which makes them
  * the one place an outsider can make the platform connect somewhere of their
- * choosing (SSRF, audit F-06). Three things close that, and a fourth
+ * choosing (SSRF, audit F-06). Four things close that, and a fifth
  * bounds what its answer can do:
  *
  *   1. The hostname must not be internal by name, and every address it
@@ -25,7 +25,8 @@ import { AppError, OUTBOUND_HEADERS, ValidationError, refuseEncoded } from '@saa
  *   3. Redirects are not followed. A 307 from the app's URL to
  *      http://auth-gateway:3000/ would otherwise be followed with the signed
  *      body, and the export path would return what came back.
- *   4. The answer is read as it was sent: no decoder runs over it, and a
+ *   4. The port is not one that belongs to another protocol, such as mail.
+ *   5. The answer is read as it was sent: no decoder runs over it, and a
  *      compressed one is refused.
  *
  * `allowPrivate` is the local testbed's escape hatch (GDPR_WEBHOOK_ALLOW_PRIVATE):
@@ -77,6 +78,7 @@ export async function resolveWebhookTarget(
   if (url.username || url.password) {
     throw new ValidationError(`${label} must not carry credentials`);
   }
+  refuseBlockedPort(url, label);
 
   const host = url.hostname.replace(/^\[|\]$/g, '').toLowerCase();
   if (!options.allowPrivate) {
