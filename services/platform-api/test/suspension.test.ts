@@ -117,8 +117,8 @@ describe('suspending a user across the stack', () => {
       // Declares GDPR, but not the suspension webhook: simply not told.
       'app-quiet': { gdpr: { deleteUserUrl: `${appA.url}/gdpr/delete`, exportUserDataUrl: `${appA.url}/gdpr/export`, webhookSecret: SECRET_A } },
       'app-r': { gdpr: { deleteUserUrl: `${redirecting.url}/x`, exportUserDataUrl: `${redirecting.url}/x`, suspendUserUrl: `${redirecting.url}/hook`, webhookSecret: SECRET_A } },
-      // Nothing listens on port 9 of loopback.
-      'app-down': { gdpr: { deleteUserUrl: 'http://127.0.0.1:9/x', exportUserDataUrl: 'http://127.0.0.1:9/x', suspendUserUrl: 'http://127.0.0.1:9/suspend', webhookSecret: SECRET_A } },
+      // Nothing listens on port 2 of loopback, and it is a port that may be called.
+      'app-down': { gdpr: { deleteUserUrl: 'http://127.0.0.1:2/x', exportUserDataUrl: 'http://127.0.0.1:2/x', suspendUserUrl: 'http://127.0.0.1:2/suspend', webhookSecret: SECRET_A } },
     };
     const orchestrator = {
       getAppSecrets: async (id: string) => {
