@@ -21,6 +21,9 @@ exploited, and how to exploit Keycloak's is public.
 - **Compressed request bodies are refused with `415`**, at the gate and in the admin portal.
   Nothing on the stack reads one. If TLS ends at a proxy of your own, let it refuse requests with a
   `Content-Encoding` header too.
+- **The portal's error pages no longer show where in the code an error happened.** It runs with
+  `NODE_ENV: production` now. Its log then names the `MemoryStore` of its sessions as not meant for
+  production, once at each start: that is known and changes nothing.
 - **Calls to an app's own addresses no longer decode the answer.** The GDPR, suspension and
   entitlement webhooks and the documents an app declares by URL are asked for with
   `Accept-Encoding: identity`, and a compressed answer is an error that says so. A server that

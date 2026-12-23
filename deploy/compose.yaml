@@ -689,6 +689,8 @@ services:
   admin-portal:
     image: ghcr.io/ittrail/saas-stack/admin-portal:v1.2.2
     environment:
+      # Express says on an error page what went wrong, and not where in the code.
+      NODE_ENV: production
       PORTAL_URL: https://auth.${BASE_DOMAIN}
       PLATFORM_API_URL: http://platform-api:3002
       PLATFORM_ADMIN_KEY: ${PLATFORM_ADMIN_KEY}
