@@ -48,8 +48,8 @@ an attacker's key of exactly the realm key's shape.
 
 `packages/oidc` is `"private": true` and is **not published to npm**, so
 `npm install @saas-stack/oidc` does not work and will not start working on its
-own. Requires **Node 24+** (the repo's engine floor; `AbortSignal.timeout` and
-`node:test` are both used).
+own. Requires **Node 24.22.1+** (the repo's engine floor: older versions have a flaw in
+the Brotli decoder that `fetch` uses).
 
 - **In this repo**: it is an npm workspace. `npm install` at the root links it
   and `import { OidcClient } from '@saas-stack/oidc'` resolves.

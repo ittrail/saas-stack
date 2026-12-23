@@ -5,7 +5,7 @@ the repository, local stack, test suites, documentation and screenshot workflow.
 
 ## Set up
 
-You need Node.js 24 and Docker with Compose 2.24.6+. SDK development additionally uses Go
+You need Node.js 24 (24.22.1 or newer) and Docker with Compose 2.24.6+. SDK development additionally uses Go
 1.25.13+, Python 3.10+ and .NET 9.
 
 ```sh

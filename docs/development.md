@@ -27,7 +27,7 @@ nav_order: 19
 
 ## Requirements
 
-- Node.js 24+ and npm
+- Node.js 24.22.1+ and npm
 - Docker with Compose 2.24.6+ for the real services and integration suites
 - Go 1.25.13+, Python 3.10+ and .NET 9 for the corresponding SDKs
 - Playwright Chromium for browser suites: `npx playwright install chromium`
