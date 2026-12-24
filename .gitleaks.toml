@@ -1,4 +1,4 @@
-# gitleaks configuration of this repository: the default rules and two exceptions.
+# gitleaks configuration of this repository: the default rules and three exceptions.
 title = "saas-stack"
 
 [extend]
@@ -32,4 +32,18 @@ description = "throwaway key of the store test chain"
 targetRules = ["private-key"]
 paths = [
   '''(^|/)services/paygate/test/fixtures/stores/leaf\.key$''',
+]
+
+# The invented client secret with which admin-portal/test/logs.test.js shows that no part of
+# a secret reaches the log. Only this value, and only in that file.
+[[allowlists]]
+description = "invented secret of the portal's log test"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = [
+  '''(^|/)admin-portal/test/logs\.test\.js$''',
+]
+regexTarget = "match"
+regexes = [
+  '''Zq7Wm2Xc9Vb4Nk1L''',
 ]
