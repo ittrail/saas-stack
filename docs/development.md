@@ -87,7 +87,8 @@ npm run build --workspace=packages/widgets
 ```
 
 `test:unit` builds the shared packages first and runs the suites that need no running
-stack, including the admin portal tests. The Compose CI job parses all deployment files
+stack, including the admin portal tests, which need the portal's own packages: run `npm ci`
+in `admin-portal` once. The Compose CI job parses all deployment files
 with their example environment; the release dry run builds the four images, starts each
 one and pushes them to a registry on the CI runner, as a release would.
 

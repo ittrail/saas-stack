@@ -36,6 +36,9 @@ jobs:
           node-version: 24.24.0
           cache: npm
       - run: npm ci
+      # The portal is no workspace; its tests load its server.
+      - run: npm ci --ignore-scripts
+        working-directory: admin-portal
       - run: npm run lint
       - run: npm run typecheck
       # packages/oidc, services/paygate, services/platform-api — the suites
