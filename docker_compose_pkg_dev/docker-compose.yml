@@ -21,10 +21,12 @@ services:
     # Its own log line per message is noise once it works.
     command: ["-invite-jim=false"]
     ports:
-      # The UI, for looking at what the stack sent. The SMTP port stays
+      # The UI, for looking at what the stack sent, password-reset links
+      # included, and it has no login: on this machine only. From elsewhere,
+      # through an SSH tunnel (docs/install.md). The SMTP port stays
       # unpublished: nothing outside the compose network should be able to
       # inject mail into the sink.
-      - "8025:8025"
+      - "127.0.0.1:8025:8025"
     networks:
       # `data` reaches paygate and Keycloak; `default` carries nothing here but
       # keeps the container inspectable alongside the rest of the stack.

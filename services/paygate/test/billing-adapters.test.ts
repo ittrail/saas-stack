@@ -309,10 +309,11 @@ describe('a refund or a chargeback finds its owner', () => {
     id: 'in_ref', object: 'invoice', customer: 'cus_ref', metadata: {},
     parent: { type: 'subscription_details', subscription_details: { subscription: 'sub_ref', metadata: { app_id: 'test-app', user_id: 'u-ref', checkout_type: 'subscription', tier_key: 'pro' } } },
   };
-  const charge = { id: 'ch_ref', object: 'charge', amount: 2000, amount_refunded: 2000, refunded: true, currency: 'eur', customer: 'cus_ref', invoice: 'in_ref', metadata: {} };
+  const charge = { id: 'ch_ref', object: 'charge', amount: 2000, amount_refunded: 2000, refunded: true, currency: 'eur', customer: 'cus_ref', payment_intent: 'pi_ref', metadata: {} };
+  const stripeAnswers = (path: string) => (path.includes('/invoice_payments') ? { data: [{ invoice: 'in_ref' }] } : path.endsWith('/charges/ch_ref') ? charge : path.endsWith('/invoices/in_ref') ? invoice : {});
 
   it('a fully refunded subscription charge resolves through its invoice', async () => {
-    const captured = captureFetch((path) => (path.endsWith('/invoices/in_ref') ? invoice : {}));
+    const captured = captureFetch(stripeAnswers);
     try {
       const body = JSON.stringify({ id: 'evt_r', type: 'charge.refunded', created: Math.floor(Date.now() / 1000), data: { object: charge } });
       const parsed = await stripe.parseWebhook(signed(body), body);
@@ -334,21 +335,21 @@ describe('a refund or a chargeback finds its owner', () => {
   it('a partial refund of a credit pack keeps the charge metadata and says it is partial', async () => {
     const captured = captureFetch(() => ({}));
     try {
-      const packCharge = { ...charge, invoice: null, amount_refunded: 500, refunded: false, metadata: { app_id: 'test-app', user_id: 'u-pack', checkout_type: 'credits', credits: '[{"id":"render","amount":100}]' } };
+      const packCharge = { ...charge, amount_refunded: 500, refunded: false, metadata: { app_id: 'test-app', user_id: 'u-pack', checkout_type: 'credits', credits: '[{"id":"render","amount":100}]' } };
       const body = JSON.stringify({ id: 'evt_p', type: 'charge.refunded', created: Math.floor(Date.now() / 1000), data: { object: packCharge } });
       const pmt = (await stripe.parseWebhook(signed(body), body)).normalized as NormalizedPaymentData;
       assert.equal(pmt.transactionId, 'ch_ref');
       assert.equal(pmt.metadata?.user_id, 'u-pack');
       assert.equal(pmt.checkoutType, 'credits');
       assert.equal(pmt.refundedInFull, false);
-      assert.equal(captured.calls.length, 0, 'nothing to fetch without an invoice');
+      assert.equal(captured.calls.length, 0, 'the checkout metadata on the charge says all there is to know');
     } finally {
       captured.restore();
     }
   });
 
   it('a chargeback fetches its charge, then the invoice, and says whether the bank took the money', async () => {
-    const captured = captureFetch((path) => (path.endsWith('/charges/ch_ref') ? charge : path.endsWith('/invoices/in_ref') ? invoice : {}));
+    const captured = captureFetch(stripeAnswers);
     try {
       const dispute = { id: 'dp_1', object: 'dispute', charge: 'ch_ref', amount: 2000, currency: 'eur', status: 'needs_response' };
       const body = JSON.stringify({ id: 'evt_d', type: 'charge.dispute.created', created: Math.floor(Date.now() / 1000), data: { object: dispute } });

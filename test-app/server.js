@@ -104,9 +104,10 @@ async function ensureFreshToken(req, res, next) {
     if (tokens.id_token) req.session.idToken = tokens.id_token;
     console.log('[auth] Refreshed access token');
   } catch (err) {
-    // The realm answered and refused: the session is over. No answer at all is
-    // a transport problem — keep the token we have and carry on.
-    if (err.status !== undefined) {
+    // `invalid_grant`: the session is over at the realm. Any other answer (a rate
+    // limit, an error, none at all) says nothing about the person, so the
+    // session goes on and the next request asks again.
+    if (err.oauthError === 'invalid_grant') {
       console.error('[auth] Token refresh failed, forcing re-login:', err.oauthError || err.message);
       req.session.destroy(() => {});
       return res.redirect('/auth/login');
@@ -751,10 +752,10 @@ app.post('/billing/use-credits', requireAuth, async (req, res) => {
     const creditTypes = result.data?.data?.creditTypes || [];
     const deducted = creditTypes.find(ct => ct.creditTypeId === creditType);
     const remaining = deducted ? deducted.totalBalance : '?';
-    req.session.flash = { type: 'success', message: `${amount} ${creditType} deducted. Remaining ${creditType}: ${remaining}` };
+    req.session.flash = { type: 'success', message: escapeHtml(`${amount} ${creditType} deducted. Remaining ${creditType}: ${remaining}`) };
   } else {
     const msg = result.data?.message || result.data?.error || 'Unknown error';
-    req.session.flash = { type: 'warning', message: `Failed to deduct credits: ${msg}. <a href="/credits">Buy more credits</a>` };
+    req.session.flash = { type: 'warning', message: `Failed to deduct credits: ${escapeHtml(msg)}. <a href="/credits">Buy more credits</a>` };
   }
   res.redirect('/dashboard');
 });
@@ -775,6 +776,8 @@ app.get('/auth/callback', async (req, res) => {
   try {
     const { tokens, user } = await oidc.handleCallback(objectStore(req.session), req.query);
 
+    // A new session, with a new id, for the person who has just signed in.
+    await new Promise((done, failed) => req.session.regenerate((err) => (err ? failed(err) : done())));
     req.session.user = {
       sub: user.sub,
       email: user.email,
@@ -799,12 +802,12 @@ app.get('/auth/callback', async (req, res) => {
       // `acceptNewUsers` is false and the user has no `app_access_test-app`.
       // Its own wording is the useful one, so it is shown.
       const errorMsg = err.oauthError === 'access_denied'
-        ? `<div class="alert alert-warning">${err.oauthErrorDescription || 'Access denied'}. <a href="/">Go back</a></div>`
+        ? `<div class="alert alert-warning">${escapeHtml(err.oauthErrorDescription) || 'Access denied'}. <a href="/">Go back</a></div>`
         : '<div class="alert alert-warning">Authentication failed. <a href="/">Try again</a></div>';
       return res.status(err.status === 403 ? 403 : 500).send(layout('Error', errorMsg, null, null));
     }
     console.error('Auth callback error:', err);
-    res.status(500).send(layout('Error', `<div class="alert alert-warning">Authentication error: ${err.message}. <a href="/">Try again</a></div>`, null, null));
+    res.status(500).send(layout('Error', `<div class="alert alert-warning">Authentication error: ${escapeHtml(err.message)}. <a href="/">Try again</a></div>`, null, null));
   }
 });
 

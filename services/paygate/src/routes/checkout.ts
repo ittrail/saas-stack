@@ -7,6 +7,7 @@ import type { CustomerSettingsService } from '../services/customer-settings.js';
 import type { CheckoutOrderService } from '../services/checkout-orders.js';
 import { sanitizeCheckoutMetadata, resolveGrantedCredits, type CreditPackResolver } from './checkout-utils.js';
 import { isListedTier, tierForPrice } from '../services/tier-pricing.js';
+import { pageUrl } from './return-url.js';
 import { AlreadySubscribedError, changeUrl, hasLiveProviderSubscription, planPageUrl } from '../services/purchase-guard.js';
 import type { EntitlementService } from '../services/entitlement-service.js';
 import { storeDisplayName } from '../services/store-links.js';
@@ -176,8 +177,8 @@ const checkoutSchema = z.object({
   // provider customer is always the caller's own (see the route).
   customer_id: z.string().optional(),
   customer_email: z.string().email().optional(),
-  success_url: z.string().url(),
-  cancel_url: z.string().url().optional(),
+  success_url: pageUrl,
+  cancel_url: pageUrl.optional(),
   locale: checkoutLocaleSchema,
   metadata: z.record(z.string(), z.string()).optional(),
   credits: z.array(z.object({

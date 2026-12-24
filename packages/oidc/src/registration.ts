@@ -214,13 +214,15 @@ export interface McpDeclaration {
   /**
    * A static public client for a command-line tool of this app (the Git
    * Credential Manager, say): authorization code + PKCE on a loopback
-   * redirect, or the device flow, with tokens carrying this app's MCP
-   * scopes. `clientId` is lowercase letters, digits and "-", 3 to 64 long,
+   * redirect, with tokens carrying this app's MCP scopes. `deviceFlow: true`
+   * adds the device flow for machines without a browser; whoever gets a person
+   * to confirm a code there is signed in as them, so leave it out unless you
+   * need it. `clientId` is lowercase letters, digits and "-", 3 to 64 long,
    * and never `<appId>-app`. A later registration without the field only
    * DISABLES the client (declaring it again re-enables it); a changed
    * `clientId` deletes the old client.
    */
-  cliClient?: { clientId: string; displayName: string };
+  cliClient?: { clientId: string; displayName: string; deviceFlow?: boolean };
 }
 
 /**
@@ -351,6 +353,11 @@ export interface ThemeDeclaration {
  * Where the stack calls this app to delete or export a user's data
  * (`docs/gdpr.md`).
  *
+ * `suspendUserUrl` is where it tells the app that the operator has suspended or
+ * reinstated a user. Declare it if the app keeps sessions, tokens or public
+ * content of its own: the stack ends only the realm's sessions. The block is
+ * stored as declared, so an address that is left out is gone.
+ *
  * `webhookSecret` signs every call (HMAC-SHA256 over `${timestamp}.${body}`)
  * and is at least 32 characters. OMIT it when re-declaring to keep the one
  * already stored — the stack never returns it, and a converging boot has no
@@ -359,6 +366,7 @@ export interface ThemeDeclaration {
 export interface GdprDeclaration {
   deleteUserUrl: string;
   exportUserDataUrl: string;
+  suspendUserUrl?: string;
   webhookSecret?: string;
 }
 
@@ -652,7 +660,11 @@ function mcpPayload(mcp: McpDeclaration): Record<string, unknown> {
     }),
     dcr: mcp.dcr ? omitUnset({ ...mcp.dcr }) : undefined,
     cliClient: mcp.cliClient
-      ? { clientId: mcp.cliClient.clientId, displayName: mcp.cliClient.displayName }
+      ? omitUnset({
+          clientId: mcp.cliClient.clientId,
+          displayName: mcp.cliClient.displayName,
+          deviceFlow: mcp.cliClient.deviceFlow,
+        })
       : undefined,
   });
 }
@@ -668,6 +680,7 @@ function themePayload(theme: ThemeDeclaration): Record<string, unknown> {
 function gdprPayload(gdpr: GdprDeclaration): Record<string, unknown> {
   absoluteUrl(gdpr.deleteUserUrl, 'gdpr.deleteUserUrl');
   absoluteUrl(gdpr.exportUserDataUrl, 'gdpr.exportUserDataUrl');
+  if (gdpr.suspendUserUrl !== undefined) absoluteUrl(gdpr.suspendUserUrl, 'gdpr.suspendUserUrl');
   if (gdpr.webhookSecret !== undefined) {
     require_(gdpr.webhookSecret.length >= 32, 'gdpr.webhookSecret must be at least 32 characters');
   }
@@ -938,6 +951,11 @@ export class Registrar {
     require_(
       !!appKey || !!adminKey,
       'RegistrarConfig needs appKey (the app\'s own key from its first registration) or adminKey (PLATFORM_ADMIN_KEY, for the first registration)',
+    );
+    // Checked here, because fetch repeats a header value it refuses.
+    require_(
+      /^[!-~]+$/.test(appKey || adminKey!),
+      'RegistrarConfig: the key contains a space, a line break or another character that no key has',
     );
     this.#platformUrl = config.platformUrl.trim().replace(/\/$/, '');
     // The app's own key whenever there is one: it reaches this app and

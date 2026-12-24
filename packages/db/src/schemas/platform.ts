@@ -248,3 +248,24 @@ export const consentErasures = pgTable('consent_erasures', {
   acceptedOn: date('accepted_on').notNull(),
   erasedAt: timestamp('erased_at', { withTimezone: true }).notNull().defaultNow(),
 });
+
+/**
+ * The apps that were asked to delete a person and have not confirmed it.
+ *
+ * An app the account carries no membership of does not hold up an erasure, and
+ * with the identity the way to ask about the person is gone. This list is what
+ * the order can be given again from. It holds the user id and nothing else
+ * about the person; a row goes when its app confirms, or with the app itself.
+ */
+export const openErasures = pgTable(
+  'open_erasures',
+  {
+    userId: uuid('user_id').notNull(),
+    appId: varchar('app_id', { length: 50 })
+      .notNull()
+      .references(() => apps.appId, { onDelete: 'cascade' }),
+    /** When the app was first asked. */
+    since: timestamp('since', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [primaryKey({ columns: [table.userId, table.appId] })],
+);

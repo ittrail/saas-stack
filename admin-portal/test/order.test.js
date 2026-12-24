@@ -17,7 +17,7 @@ const ORDER = {
   waiver: 'Mit dem Abschluss stimmen Sie zu, dass die Leistung sofort beginnt.', expired: false, confirmedAt: null,
 };
 
-function harness({ order = ORDER, confirm = { ok: true, data: { data: { url: 'https://checkout.stripe.com/c/pay/cs_1' } } } } = {}) {
+function harness({ order = ORDER, dressed = true, confirm = { ok: true, data: { data: { url: 'https://checkout.stripe.com/c/pay/cs_1' } } } } = {}) {
   const routes = new Map();
   const calls = [];
   registerOrderRoutes({ get: (p, h) => routes.set(`GET ${p}`, h), post: (p, h) => routes.set(`POST ${p}`, h) }, {
@@ -26,8 +26,8 @@ function harness({ order = ORDER, confirm = { ok: true, data: { data: { url: 'ht
       if (method === 'GET') return order ? { ok: true, data: { data: { ...order } } } : { ok: false, status: 404 };
       return confirm;
     },
-    authGatewayApi: async () => ({ ok: true, data: { data: { displayName: 'Demo App' } } }),
-    platformApi: async () => ({ ok: true, data: { displayName: 'Demo App' } }),
+    authGatewayApi: async () => (dressed ? { ok: true, data: { data: { displayName: 'Demo App' } } } : Promise.reject(new Error('fetch failed'))),
+    platformApi: async () => (dressed ? { ok: true, data: { displayName: 'Demo App' } } : Promise.reject(new Error('fetch failed'))),
     brandName: 'Stack', legalName: 'Example Operator GmbH', legalUrls: { imprint: 'https://auth.example/legal/imprint' },
   });
   async function call(method, path, { query = {}, body = {}, headers = {} } = {}) {
@@ -46,6 +46,14 @@ function harness({ order = ORDER, confirm = { ok: true, data: { data: { url: 'ht
 }
 
 describe('the order page', () => {
+  it('takes the order while the services that only dress the page are away', async () => {
+    const { call } = harness({ dressed: false });
+    const out = await call('GET', '/order/:orderId');
+    assert.equal(out.status, 200);
+    assert.match(out.body, /demoapp/);
+    assert.equal((await call('POST', '/order/:orderId')).status, 303);
+  });
+
   it('states plan, price with tax, term and renewal, terms and withdrawal, in the order\'s language', async () => {
     const out = await harness().call('GET', '/order/:orderId');
     assert.equal(out.status, 200);

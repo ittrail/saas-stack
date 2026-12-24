@@ -102,6 +102,10 @@ const paygateConfigSchema = z.object({
   // here, explicitly, and handed to the transport: the shared mailer no
   // longer consults the environment on paygate's behalf.
   MAIL_SMTP_REQUIRE_TLS: envBoolean.default(true),
+  // The mail servers APPS name are reached at public addresses only. true lets
+  // them stand in the stack's own network, for an operator whose apps share an
+  // internal relay.
+  APP_SMTP_ALLOW_PRIVATE: envBoolean.default(false),
   MAIL_SMTP_USER: z.string().default(''),
   MAIL_SMTP_PASSWORD: z.string().default(''),
   MAIL_FROM: z.string().default(''),

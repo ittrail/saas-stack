@@ -93,7 +93,7 @@ export interface LoginTransaction {
   nonce: string;
   /** PKCE: only its S256 hash went to the IdP. */
   codeVerifier: string;
-  /** Where the app wanted the user after sign-in. The package never redirects. */
+  /** Where the app wanted the user after sign-in: always a path of the app. The package never redirects. */
   returnTo?: string;
   /** Epoch ms, so a store can expire an abandoned login. */
   createdAt: number;
@@ -102,10 +102,16 @@ export interface LoginTransaction {
 /**
  * Where the login transaction lives between the redirect and the callback.
  *
+ * A store holds the logins of ONE browser, the one whose request is being
+ * answered. The callback is a link that anybody can be sent, so a login that
+ * could be finished in another browser would sign its visitor in to somebody
+ * else's account.
+ *
  * Kept to two methods on purpose: an app that already has a session (both of
  * this repo's do) passes {@link objectStore}(req.session) and adds no
- * dependency, and an app with no session at all can back this with a cookie,
- * Redis or a table without the package caring.
+ * dependency, and an app with no session at all passes {@link cookieStore}. A
+ * store of your own over Redis or a table needs a key for the browser as well,
+ * from a cookie, never the `state` alone.
  *
  * `take` MUST be destructive. A transaction that can be read twice is a
  * transaction that can be replayed.

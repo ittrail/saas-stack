@@ -25,6 +25,10 @@ import type { RealmClient } from '../adapters/keycloak/index.js';
  * janitor does not know for certain — a failed Keycloak call, Redis being
  * down, a client it has not seen before — ends in the client being kept.
  *
+ * A client made from a metadata document (`cimd-clients.ts`) is not one per
+ * connector but one per product, so a listed one is never deleted. One that
+ * is not listed is: Keycloak keeps those for good otherwise.
+ *
  * After each run it measures the realm against its cap and mails the operator
  * when the realm is close to it, because what happens AT the cap — every new
  * connector failing to register, for every app — is invisible from the stack
@@ -115,6 +119,8 @@ export interface DcrJanitorSettings {
   environment?: string;
   /** Clients never touched, whatever they look like: the session-check client and the service client. */
   protectedClientIds?: string[];
+  /** The client metadata documents that may sign in; a client made from any other is deleted. */
+  documentIds?: ReadonlySet<string>;
   /** Overrides MAX_DELETIONS_PER_RUN. */
   maxDeletionsPerRun?: number;
 }
@@ -126,9 +132,11 @@ export interface DcrJanitorReport {
   total: number;
   /** Of them, dynamically registered. */
   dcr: number;
+  /** Of them, made by Keycloak from a client metadata document. */
+  documents: number;
   /** Seen for the first time: recorded, never queried or deleted on this run. */
   newlySeen: number;
-  /** Past their window: `keptActive + deleted + wouldDelete + skippedOnError + deferred`. */
+  /** Past their window, or made from a document that is not listed: `keptActive + deleted + wouldDelete + skippedOnError + deferred`. */
   candidates: number;
   deleted: number;
   /** Dry run only: what would have been deleted. */
@@ -320,12 +328,16 @@ export class DcrJanitor {
     // shift the pages under the listing.
     const clients = await this.registry.listRealmClients(realm);
     const dcrClients = clients.filter((c) => isDcrClient(c, this.protectedClientIds));
+    const documentClients = clients.filter((c) => c.fromDocument);
     const register = await this.redis.hgetall(DCR_STATE_KEY);
+    let dcrDeleted = 0;
+    let documentsDeleted = 0;
 
     const report: DcrJanitorReport = {
       realm,
       total: clients.length,
       dcr: dcrClients.length,
+      documents: documentClients.length,
       newlySeen: 0,
       candidates: 0,
       deleted: 0,
@@ -364,59 +376,31 @@ export class DcrJanitor {
       const window = record.lastActive ? inactiveMs : abandonedMs;
       if (nowMs - since < window) continue;
 
-      report.candidates += 1;
-      if (report.deleted + report.wouldDelete >= bound) {
-        report.deferred += 1;
-        continue;
-      }
-
-      let sessions: { online: number; offline: number };
-      try {
-        sessions = await this.registry.clientSessionCounts(realm, client.id);
-      } catch (err) {
-        // Not knowing whether a client is in use is not knowing that it is
-        // not. Kept, and asked again next run.
-        this.logger.warn({ err, clientId: client.clientId }, 'Could not read the sessions of an MCP client; keeping it');
-        report.skippedOnError += 1;
-        continue;
-      }
-
-      if (sessions.online > 0 || sessions.offline > 0) {
+      const outcome = await this.deleteIfIdle(client, { firstSeen: record.firstSeen, lastActive: record.lastActive }, report, bound);
+      if (outcome === 'active') {
         await this.redis.hset(
           DCR_STATE_KEY,
           client.clientId,
           JSON.stringify({ firstSeen: record.firstSeen, lastActive: now.toISOString() } satisfies ClientRecord),
         );
-        report.keptActive += 1;
-        continue;
+      } else if (outcome === 'deleted') {
+        dcrDeleted += 1;
+        try {
+          await this.redis.hdel(DCR_STATE_KEY, [client.clientId]);
+        } catch (err) {
+          // The client is gone; its record is dropped as vanished next run.
+          this.logger.warn({ err, clientId: client.clientId }, 'Could not drop the record of a deleted MCP client');
+        }
       }
+    }
 
-      const idle = {
-        clientId: client.clientId,
-        firstSeen: record.firstSeen,
-        lastActive: record.lastActive,
-      };
-      if (dryRun) {
-        this.logger.info(idle, 'MCP client cleanup (dry run) would delete an unused client');
-        report.wouldDelete += 1;
-        continue;
-      }
-
-      try {
-        await this.registry.deleteClientByInternalId(realm, client.id);
-      } catch (err) {
-        this.logger.warn({ err, clientId: client.clientId }, 'Could not delete an unused MCP client; keeping its record');
-        report.skippedOnError += 1;
-        continue;
-      }
-      report.deleted += 1;
-      this.logger.info(idle, 'Deleted an unused MCP client');
-      try {
-        await this.redis.hdel(DCR_STATE_KEY, [client.clientId]);
-      } catch (err) {
-        // The client is gone; its record is dropped as vanished next run.
-        this.logger.warn({ err, clientId: client.clientId }, 'Could not drop the record of a deleted MCP client');
-      }
+    // Clients made from metadata documents the gateway does not let in: an
+    // entry the operator took off the list, or one that got past the edge.
+    // Nobody can sign in with them, so there is no window to wait for. The
+    // listed ones stay for good: each is one client for everybody.
+    for (const client of documentClients) {
+      if (this.settings.documentIds?.has(client.clientId) || this.protectedClientIds.has(client.clientId)) continue;
+      if ((await this.deleteIfIdle(client, { reason: 'metadata document not listed' }, report, bound)) === 'deleted') documentsDeleted += 1;
     }
 
     // Records of clients the realm no longer has: deleted by this janitor on
@@ -429,7 +413,8 @@ export class DcrJanitor {
     }
 
     report.total = clients.length - report.deleted;
-    report.dcr = dcrClients.length - report.deleted;
+    report.dcr = dcrClients.length - dcrDeleted;
+    report.documents = documentClients.length - documentsDeleted;
 
     try {
       const policyCap = await this.registry.anonymousMaxClients(realm);
@@ -447,6 +432,57 @@ export class DcrJanitor {
       dryRun ? 'MCP client cleanup finished (dry run: nothing deleted)' : 'MCP client cleanup finished',
     );
     return report;
+  }
+
+  /**
+   * Delete one client nobody is signed in with, within the run's bound, and
+   * count what happened. `active`: it holds a session. `kept`: the bound, a dry
+   * run or a failed call; anything not known for certain ends here.
+   */
+  private async deleteIfIdle(
+    client: RealmClient,
+    facts: Record<string, unknown>,
+    report: DcrJanitorReport,
+    bound: number,
+  ): Promise<'deleted' | 'active' | 'kept'> {
+    const { realm, dryRun } = this.settings;
+    report.candidates += 1;
+    if (report.deleted + report.wouldDelete >= bound) {
+      report.deferred += 1;
+      return 'kept';
+    }
+
+    let sessions: { online: number; offline: number };
+    try {
+      sessions = await this.registry.clientSessionCounts(realm, client.id);
+    } catch (err) {
+      // Not knowing whether a client is in use is not knowing that it is
+      // not. Kept, and asked again next run.
+      this.logger.warn({ err, clientId: client.clientId }, 'Could not read the sessions of an MCP client; keeping it');
+      report.skippedOnError += 1;
+      return 'kept';
+    }
+    if (sessions.online > 0 || sessions.offline > 0) {
+      report.keptActive += 1;
+      return 'active';
+    }
+
+    const idle = { clientId: client.clientId, ...facts };
+    if (dryRun) {
+      this.logger.info(idle, 'MCP client cleanup (dry run) would delete an unused client');
+      report.wouldDelete += 1;
+      return 'kept';
+    }
+    try {
+      await this.registry.deleteClientByInternalId(realm, client.id);
+    } catch (err) {
+      this.logger.warn({ err, clientId: client.clientId }, 'Could not delete an unused MCP client; keeping its record');
+      report.skippedOnError += 1;
+      return 'kept';
+    }
+    report.deleted += 1;
+    this.logger.info(idle, 'Deleted an unused MCP client');
+    return 'deleted';
   }
 
   /**
@@ -567,6 +603,7 @@ function capacityAlert(report: DcrJanitorReport, settings: DcrJanitorSettings): 
   facts.push(
     ['Clients in the realm', String(total)],
     ['Registered dynamically (MCP)', String(dcr)],
+    ['Made from a metadata document (MCP)', String(report.documents)],
     ['Cap', `${cap} (${capFrom})`],
     ['Deleted by the last cleanup run', deleted],
   );

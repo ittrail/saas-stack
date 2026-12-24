@@ -2,7 +2,8 @@ import type { FastifyInstance, FastifyRequest, FastifyReply } from 'fastify';
 import { z } from 'zod';
 import type { AuthProvider, UpdateUserInput } from '@saas-stack/shared';
 import { AppError, ValidationError } from '@saas-stack/shared';
-import { UserSuspendedError } from './internal.js';
+import { meansSuspendedToo } from './internal.js';
+import type { MailLimit } from '../middleware/mail-limit.js';
 
 interface RouteParams {
   appId: string;
@@ -20,6 +21,8 @@ export interface UserRouteOptions {
    * app's own and an app key may do all of them.
    */
   sharedRealm: boolean;
+  /** How many mails an app key can have sent. Unset: not counted. */
+  mailLimit?: MailLimit;
 }
 
 const createUserSchema = z.object({
@@ -76,12 +79,18 @@ const setPasswordSchema = z.object({
  * the profile names, its own attributes, its listing, a reset-password mail
  * that only the account's owner can act on — and its DELETE means "leave
  * this app".
+ *
+ * CREATING is the same split. An app key opens an account for an address, and
+ * the address's owner takes it over: it starts unverified, enabled and without
+ * a password, and the reset-password mail lets them choose one. A password the
+ * app chose, or a verified flag it set, would be an identity in every other
+ * product for somebody who never asked for one.
  */
 class SharedIdentityError extends AppError {
-  constructor(what: string) {
+  constructor(what: string, instead = 'Use PLATFORM_ADMIN_KEY, or the operator directory.') {
     super(
       `${what} belongs to the platform, not to an app: in shared-realm mode the user is one ` +
-        'identity for every app on the stack. Use PLATFORM_ADMIN_KEY, or the operator directory.',
+        `identity for every app on the stack. ${instead}`,
       403,
       'SHARED_IDENTITY',
     );
@@ -89,24 +98,15 @@ class SharedIdentityError extends AppError {
   }
 }
 
+const CREATE_INSTEAD =
+  'Leave out `password`, `emailVerified` and `enabled`, then call reset-password: the person chooses a password by mail.';
+
 export function userRoutes(authProvider: AuthProvider, options: UserRouteOptions) {
-  const { sharedRealm } = options;
+  const { sharedRealm, mailLimit } = options;
 
   /** Refuse an app key what the platform alone may do. No-op for the platform key and outside shared-realm mode. */
-  function requirePlatform(request: FastifyRequest, what: string): void {
-    if (sharedRealm && !request.platformAdmin) throw new SharedIdentityError(what);
-  }
-
-  /**
-   * A suspended account comes back only through the platform's unsuspend,
-   * which also removes the record and tells every app
-   * (docs/operations.md). The attributes are not in an app's view, so
-   * they are asked about directly.
-   */
-  async function refuseIfSuspended(request: FastifyRequest<{ Params: UserRouteParams }>): Promise<void> {
-    if (!authProvider.getUserSuspension) return;
-    const suspension = await authProvider.getUserSuspension(request.authTenantId, request.params.userId);
-    if (suspension) throw new UserSuspendedError();
+  function requirePlatform(request: FastifyRequest, what: string, instead?: string): void {
+    if (sharedRealm && !request.platformAdmin) throw new SharedIdentityError(what, instead);
   }
 
   return async function userPlugin(fastify: FastifyInstance): Promise<void> {
@@ -121,6 +121,12 @@ export function userRoutes(authProvider: AuthProvider, options: UserRouteOptions
             errors: parsed.error.issues,
           });
         }
+
+        // What a new account has anyway may be said, as forms do.
+        const { password, emailVerified, enabled } = parsed.data;
+        if (password !== undefined) requirePlatform(request, 'The password', CREATE_INSTEAD);
+        if (emailVerified === true) requirePlatform(request, 'The email-verified flag', CREATE_INSTEAD);
+        if (enabled === false) requirePlatform(request, 'Enabling or disabling the account', CREATE_INSTEAD);
 
         // `attributes` may not carry a membership marker; the provider drops
         // any it is handed and stamps this app's own (audit F-01).
@@ -169,7 +175,6 @@ export function userRoutes(authProvider: AuthProvider, options: UserRouteOptions
         if (update.email !== undefined) requirePlatform(request, 'The email address');
         if (update.emailVerified !== undefined) requirePlatform(request, 'The email-verified flag');
         if (update.enabled !== undefined) requirePlatform(request, 'Enabling or disabling the account');
-        if (update.enabled === true) await refuseIfSuspended(request);
 
         // An administrative address change is no more proof of ownership than
         // a self-service one: the new address starts unverified and gets a
@@ -184,6 +189,7 @@ export function userRoutes(authProvider: AuthProvider, options: UserRouteOptions
             update.emailVerified = false;
           }
         }
+        if (emailChanged && update.emailVerified === false) await mailLimit?.(request);
 
         const user = await authProvider.updateUser(
           request.authTenantId,
@@ -213,7 +219,7 @@ export function userRoutes(authProvider: AuthProvider, options: UserRouteOptions
           reply.status(204).send();
           return;
         }
-        await authProvider.deleteUser(request.authTenantId, request.params.userId);
+        await authProvider.deleteUser(request.authTenantId, request.params.userId, meansSuspendedToo(request.query));
         reply.status(204).send();
       },
     );
@@ -222,6 +228,7 @@ export function userRoutes(authProvider: AuthProvider, options: UserRouteOptions
     fastify.post<{ Params: UserRouteParams }>(
       '/api/v1/:appId/users/:userId/reset-password',
       async (request: FastifyRequest<{ Params: UserRouteParams }>, reply: FastifyReply) => {
+        await mailLimit?.(request);
         await authProvider.resetPassword(request.authTenantId, request.params.userId);
         reply.send({ message: 'Password reset email sent' });
       },
@@ -254,7 +261,6 @@ export function userRoutes(authProvider: AuthProvider, options: UserRouteOptions
       '/api/v1/:appId/users/:userId/enable',
       async (request: FastifyRequest<{ Params: UserRouteParams }>, reply: FastifyReply) => {
         requirePlatform(request, 'Enabling the account');
-        await refuseIfSuspended(request);
         const user = await authProvider.updateUser(
           request.authTenantId,
           request.params.userId,

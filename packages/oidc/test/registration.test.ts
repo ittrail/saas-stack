@@ -460,6 +460,15 @@ test('a 403 on the app key says what the key is missing', async () => {
   assert.match(err.message, /register scope/);
 });
 
+test('a key that is none is refused without repeating it', () => {
+  for (const appKey of ['ssk_test_made\nup', 'ssk_test_made\r\nx: up', 'ssk_test_made up', 'ssk_test_made\u20acup']) {
+    assert.throws(
+      () => new Registrar({ platformUrl: PLATFORM, appKey }),
+      (err: unknown) => isOidcError(err) && err.code === 'invalid_declaration' && !/made/.test(err.message),
+    );
+  }
+});
+
 // ── Theme, GDPR and consents ─────────────────────────────────────────────────
 
 test('the declaration carries the theme, the GDPR endpoints and the consent documents', () => {
@@ -469,6 +478,7 @@ test('the declaration carries the theme, the GDPR endpoints and the consent docu
       gdpr: {
         deleteUserUrl: 'https://myapp.example.com/gdpr/delete',
         exportUserDataUrl: 'https://myapp.example.com/gdpr/export',
+        suspendUserUrl: 'https://myapp.example.com/gdpr/suspend',
         webhookSecret: 's'.repeat(40),
       },
       consents: [
@@ -481,6 +491,7 @@ test('the declaration carries the theme, the GDPR endpoints and the consent docu
   assert.deepEqual(json.gdpr, {
     deleteUserUrl: 'https://myapp.example.com/gdpr/delete',
     exportUserDataUrl: 'https://myapp.example.com/gdpr/export',
+    suspendUserUrl: 'https://myapp.example.com/gdpr/suspend',
     webhookSecret: 's'.repeat(40),
   });
   assert.deepEqual(json.consents, [
@@ -499,6 +510,7 @@ test('a GDPR secret may be omitted on a converging boot, but not be short', () =
   assert.deepEqual(registrationPayload(declaration({ gdpr: urls })).gdpr, urls);
   refuses(() => registrationPayload(declaration({ gdpr: { ...urls, webhookSecret: 'short' } })), 'at least 32');
   refuses(() => registrationPayload(declaration({ gdpr: { ...urls, deleteUserUrl: '/relative' } })), 'absolute');
+  refuses(() => registrationPayload(declaration({ gdpr: { ...urls, suspendUserUrl: '/relative' } })), 'absolute');
 });
 
 test('consent keys are lowercase and unique', () => {

@@ -6,9 +6,9 @@
 #
 # It copies compose.yaml into a temporary folder, writes an .env from env.example with
 # every CHANGE_ME value replaced by a random one, and a compose.override.yaml that points
-# stack-files at the given image, the way an operator would test a build. Then, in the
-# Compose project saas-stack-smoke, it starts stack-files, postgres, db-migrate and
-# keycloak (the services the release images are not needed for) and asserts:
+# stack-files and auth-gateway at the given image, the way an operator would test a build.
+# Then, in the Compose project saas-stack-smoke, it starts stack-files, postgres, db-migrate
+# and keycloak, with the auth-gateway Keycloak depends on, and asserts:
 #
 #   a) the volume keys postgres-data, valkey-data and license_roots, and the networks
 #      default, data and socket-proxy, are what they have always been: a renamed key
@@ -26,10 +26,13 @@
 #      not restart, would meet it on a first install;
 #   g) PayGate and the portal's Paddle.js run in one Paddle environment: ENVIRONMENT, or
 #      PADDLE_ENVIRONMENT when it is set. A production PayGate behind a sandbox checkout
-#      fails every Paddle payment.
+#      fails every Paddle payment;
+#   h) the auth-gateway says whether a sign-in may go on to Keycloak, on the port the
+#      Traefik middleware names, without waiting for Keycloak, and refuses a request whose
+#      client only Keycloak's reading of the query would find.
 #
 # It removes the project and its volumes at the end, whatever happened.
-# Exit 0: all seven hold. Exit 1: one does not.
+# Exit 0: all eight hold. Exit 1: one does not.
 set -euo pipefail
 # Git Bash on Windows would turn container paths into Windows paths before docker sees them.
 export MSYS_NO_PATHCONV=1
@@ -75,6 +78,8 @@ net="${SMOKE_SUBNET:-10.213}"
 cat > "$work/compose.override.yaml" <<EOF
 services:
   stack-files:
+    image: $image
+  auth-gateway:
     image: $image
 networks:
   default:
@@ -126,6 +131,27 @@ done
 column="$(psql -d paygate_db -c "select 1 from information_schema.columns where table_name = 'licenses' and column_name = 'cluster_id'")"
 [ "$column" = 1 ] || fail "b) paygate_db.licenses.cluster_id is missing: migration 006 did not run"
 ok "b) db-migrate exit 0, the four service roles, paygate_db.licenses.cluster_id"
+
+# h) The question Traefik asks before every sign-in to Keycloak, asked from inside the
+#    gateway's container at the address the middleware's label holds.
+edge="$(compose config --format json | node -e '
+  const labels = JSON.parse(require("fs").readFileSync(0, "utf8")).services.keycloak.labels;
+  console.log(labels["traefik.http.middlewares.keycloak-authorize.forwardauth.address"] ?? "");')"
+[ -n "$edge" ] || fail "h) the keycloak-authorize middleware names no address"
+ask='
+  const statuses = [];
+  for (const query of ["client_id=account-console&response_type=code", "=client_id=https%3A%2F%2Fexample.com%2Fc.json"]) {
+    const headers = { "x-forwarded-method": "GET", "x-forwarded-uri": `/realms/saas-stack/protocol/openid-connect/auth?${query}` };
+    statuses.push((await fetch(process.argv[1], { headers })).status);
+  }
+  console.log(statuses.join(" "));'
+waited=0
+until answer="$(compose exec -T auth-gateway node --input-type=module -e "$ask" "$edge" 2> /dev/null)"; do
+  [ "$waited" -lt 60 ] || { compose logs auth-gateway | tail -20 >&2; fail "h) the auth-gateway does not answer at $edge"; }
+  sleep 1; waited=$((waited + 1))
+done
+[ "$answer" = "204 400" ] || fail "h) the auth-gateway answered $answer, not 204 400"
+ok "h) the auth-gateway answers for sign-ins (Keycloak: $(state keycloak Health.Status))"
 
 # c) Keycloak with the stack theme
 waited=0
@@ -193,13 +219,16 @@ ok "e) Caddy accepts the gate's Caddyfile, its CSP lets the portal open Paddle's
 
 # f) The healthcheck as Compose fills it in, run inside a Postgres whose init takes 20 s
 #    longer: while the init scripts run, it must fail; once Postgres is up, it must pass.
+#    SMOKE_INIT_SECONDS makes that longer, for a machine on which one docker command can
+#    take many seconds: the question must reach Postgres before its init is over.
 health="$(compose config --format json | node -e '
   const t = JSON.parse(require("fs").readFileSync(0, "utf8")).services.postgres.healthcheck.test;
   if (t[0] !== "CMD-SHELL") { console.error("unexpected healthcheck form " + t[0]); process.exit(1); }
   console.log(t[1]);')" || fail "f) cannot read the postgres healthcheck"
 pg_image="$(compose config --format json | node -e '
   console.log(JSON.parse(require("fs").readFileSync(0, "utf8")).services.postgres.image)')"
-printf '#!/bin/sh\nsleep 20\n' > "$work/slow-init.sh"
+init_seconds="${SMOKE_INIT_SECONDS:-20}"
+printf '#!/bin/sh\nsleep %s\n' "$init_seconds" > "$work/slow-init.sh"
 chmod 755 "$work/slow-init.sh"
 slow="saas-stack-smoke-slow-postgres-$$"
 docker run -d --name "$slow" --network none -e "POSTGRES_USER=$pg_user" -e POSTGRES_PASSWORD=smoke \
@@ -220,7 +249,7 @@ if docker exec "$slow" sh -c "$health" > /dev/null 2>&1; then
 fi
 waited=0
 until docker exec "$slow" sh -c "$health" > /dev/null 2>&1; do
-  [ "$waited" -lt 90 ] || fail "f) the healthcheck ($health) never passes after the init"
+  [ "$waited" -lt $((init_seconds + 70)) ] || fail "f) the healthcheck ($health) never passes after the init"
   sleep 2; waited=$((waited + 2))
 done
 docker logs "$slow" 2>&1 | grep 'PostgreSQL init process complete' > /dev/null \

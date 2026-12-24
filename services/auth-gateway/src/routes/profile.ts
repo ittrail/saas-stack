@@ -1,7 +1,7 @@
 import type { FastifyInstance, FastifyRequest, FastifyReply } from 'fastify';
 import { z } from 'zod';
 import { createRemoteJWKSet, jwtVerify } from 'jose';
-import type { AuthProvider, UpdateUserInput } from '@saas-stack/shared';
+import type { AuthProvider, UpdateUserInput, UserResult } from '@saas-stack/shared';
 import { AppError, UnauthorizedError, ValidationError } from '@saas-stack/shared';
 
 interface ProfileRouteOptions {
@@ -16,6 +16,18 @@ const updateProfileSchema = z.object({
   firstName: z.string().max(255).optional(),
   lastName: z.string().max(255).optional(),
 });
+
+/**
+ * The person's own profile, without the account's attributes.
+ *
+ * This route addresses the realm and not an app, and any client's access token
+ * opens it. The attribute map is the realm's: every app's private keys, which
+ * products the person uses, and the operator's record of a suspension. An app
+ * reads its own through `/api/v1/:appId/users/:userId/attributes`.
+ */
+function ownProfile({ attributes: _attributes, ...profile }: UserResult): Omit<UserResult, 'attributes'> {
+  return profile;
+}
 
 let jwksFunction: ReturnType<typeof createRemoteJWKSet> | null = null;
 
@@ -73,7 +85,7 @@ export function profileRoutes(options: ProfileRouteOptions) {
       async (request: FastifyRequest, reply: FastifyReply) => {
         const userId = await extractUserId(request);
         const user = await authProvider.getUser(sharedRealmName, userId);
-        reply.send({ data: user });
+        reply.send({ data: ownProfile(user) });
       },
     );
 
@@ -115,7 +127,7 @@ export function profileRoutes(options: ProfileRouteOptions) {
         }
 
         const user = await authProvider.updateUser(sharedRealmName, userId, update);
-        reply.send({ data: user });
+        reply.send({ data: ownProfile(user) });
       },
     );
   };

@@ -1,4 +1,4 @@
-import { eq, and, desc, sql, gte, lte, gt, isNull, or } from 'drizzle-orm';
+import { eq, and, desc, sql, gte, lte, gt, isNotNull, isNull, or } from 'drizzle-orm';
 import { creditBalances, creditTransactions, giftedCredits, billingConfig } from '@saas-stack/db';
 import { InsufficientCreditsError, ConflictError } from '@saas-stack/shared';
 import type { PaygateDb } from '@saas-stack/db';
@@ -43,12 +43,41 @@ export interface CreditHistoryOptions {
   endDate?: string;
 }
 
+/** What a tier declares about one credit type. */
+export interface TierCredit {
+  id: string;
+  addOnSubscription?: number;
+  monthlyReload?: number;
+  monthlyCap?: number;
+  annualReload?: number;
+  annualCap?: number;
+}
+
+/** The part of a span that lies after `at`, 0–1. */
+function shareLeft(at: Date, from: Date, until: Date): number {
+  const span = until.getTime() - from.getTime();
+  if (span <= 0) return 0;
+  return Math.min(1, Math.max(0, (until.getTime() - at.getTime()) / span));
+}
+
 /** Postgres unique-violation (SQLSTATE 23505), possibly wrapped by the driver/ORM. */
 function isUniqueViolation(err: unknown): boolean {
   if (!err || typeof err !== 'object') return false;
   const e = err as { code?: string; cause?: { code?: string } };
   return e.code === '23505' || e.cause?.code === '23505';
 }
+
+/**
+ * The ledger's entries under one idempotency key. A key belongs to one app,
+ * one customer and one kind of entry, so what an app calls its deduction can
+ * never stand for a purchase, or for anybody else's deduction.
+ */
+const underKey = (appId: string, userId: string, type: string, key: string) => and(
+  eq(creditTransactions.appId, appId),
+  eq(creditTransactions.userId, userId),
+  eq(creditTransactions.type, type),
+  eq(creditTransactions.idempotencyKey, key),
+);
 
 export class CreditService {
   constructor(
@@ -135,6 +164,11 @@ export class CreditService {
     return { appId, userId, creditTypes: result };
   }
 
+  /**
+   * With an `idempotencyKey` the credits are taken once per key. The same key
+   * with another amount or credit type is refused: answering it as done would
+   * tell the app that credits were taken which were not.
+   */
   async deductCredits(
     appId: string,
     userId: string,
@@ -149,282 +183,291 @@ export class CreditService {
 
     // The whole read→decide→write→audit sequence runs in ONE transaction so
     // the FOR UPDATE locks are held until commit and balance + audit rows
-    // can never diverge. The idempotency gate lives inside the transaction:
-    // a concurrent request with the same key either sees the committed
-    // transaction row, or conflicts on the unique idempotency-key index and
-    // rolls back its own (duplicate) deduction.
-    try {
-      await this.db.transaction(async (tx) => {
-        if (idempotencyKey) {
-          const existing = await tx
-            .select({ id: creditTransactions.id })
-            .from(creditTransactions)
-            .where(eq(creditTransactions.idempotencyKey, idempotencyKey))
-            .limit(1);
+    // can never diverge. Requests with the same key wait for each other, so
+    // the second one always sees what the first one wrote.
+    await this.db.transaction(async (tx) => {
+      if (idempotencyKey) {
+        await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${JSON.stringify([appId, userId, idempotencyKey])}, 0))`);
+        const existing = await tx
+          .select({ amount: creditTransactions.amount, creditTypeId: creditTransactions.creditTypeId })
+          .from(creditTransactions)
+          .where(underKey(appId, userId, 'deduction', idempotencyKey));
 
-          if (existing.length > 0) {
-            this.logger.info({ idempotencyKey }, 'Idempotent deduction already processed');
-            return;
+        if (existing.length > 0) {
+          const taken = existing.reduce((sum, entry) => sum - entry.amount, 0);
+          if (taken !== amount || existing.some((entry) => entry.creditTypeId !== creditTypeId)) {
+            throw new ConflictError('This idempotency_key was used for a deduction of another amount or credit type');
           }
+          this.logger.info({ idempotencyKey }, 'Idempotent deduction already processed');
+          return;
         }
-
-        // Ensure balance row exists
-        await tx
-          .insert(creditBalances)
-          .values({ appId, userId, creditTypeId, tierBalance: 0, boughtBalance: 0 })
-          .onConflictDoNothing();
-
-        // Lock gifted credits (earliest expiry first) + the balance row, and
-        // compute total availability under those locks.
-        const result = await tx.execute(sql`
-          WITH locked_gifts AS (
-            SELECT id, remaining, expires_at
-            FROM gifted_credits
-            WHERE app_id = ${appId}
-              AND user_id = ${userId}::uuid
-              AND credit_type_id = ${creditTypeId}
-              AND remaining > 0
-              AND (expires_at IS NULL OR expires_at > NOW())
-            ORDER BY expires_at ASC NULLS LAST, created_at ASC
-            FOR UPDATE
-          ),
-          locked_balance AS (
-            SELECT tier_balance, bought_balance
-            FROM credit_balances
-            WHERE app_id = ${appId}
-              AND user_id = ${userId}::uuid
-              AND credit_type_id = ${creditTypeId}
-            FOR UPDATE
-          )
-          SELECT
-            COALESCE((SELECT SUM(remaining) FROM locked_gifts), 0)::int AS gifted_total,
-            COALESCE((SELECT tier_balance FROM locked_balance), 0) AS tier_bal,
-            COALESCE((SELECT bought_balance FROM locked_balance), 0) AS bought_bal
-        `);
-
-        const rows = result as unknown as Array<{
-          gifted_total: number;
-          tier_bal: number;
-          bought_bal: number;
-        }>;
-
-        const { gifted_total, tier_bal, bought_bal } = rows[0];
-        const totalAvailable = gifted_total + tier_bal + bought_bal;
-
-        if (totalAvailable < amount) {
-          // Throwing rolls the transaction back (including the ensure-row insert).
-          throw new InsufficientCreditsError(totalAvailable, amount);
-        }
-
-        // Calculate deduction distribution: gifted → tier → bought
-        let remaining = amount;
-        let fromGifted = 0;
-        let fromTier = 0;
-        let fromBought = 0;
-
-        if (remaining > 0 && gifted_total > 0) {
-          fromGifted = Math.min(remaining, gifted_total);
-          remaining -= fromGifted;
-        }
-
-        if (remaining > 0 && tier_bal > 0) {
-          fromTier = Math.min(remaining, tier_bal);
-          remaining -= fromTier;
-        }
-
-        if (remaining > 0 && bought_bal > 0) {
-          fromBought = Math.min(remaining, bought_bal);
-          // Nothing reads `remaining` after the last bucket, but the three
-          // decrements are deliberately symmetric: dropping this one would make
-          // adding a fourth bucket a silent bug.
-          // eslint-disable-next-line no-useless-assignment
-          remaining -= fromBought;
-        }
-
-        // Apply gifted deductions row by row (earliest expiry first); the rows
-        // are already locked by the CTE above, so this read is stable.
-        if (fromGifted > 0) {
-          let giftedRemaining = fromGifted;
-          const giftRows = await tx
-            .select({ id: giftedCredits.id, remaining: giftedCredits.remaining })
-            .from(giftedCredits)
-            .where(
-              and(
-                eq(giftedCredits.appId, appId),
-                eq(giftedCredits.userId, userId),
-                eq(giftedCredits.creditTypeId, creditTypeId),
-                gt(giftedCredits.remaining, 0),
-                or(
-                  isNull(giftedCredits.expiresAt),
-                  gt(giftedCredits.expiresAt, new Date()),
-                ),
-              ),
-            )
-            .orderBy(sql`expires_at ASC NULLS LAST`, giftedCredits.createdAt);
-
-          for (const gift of giftRows) {
-            if (giftedRemaining <= 0) break;
-            const deductFromThis = Math.min(giftedRemaining, gift.remaining);
-            await tx
-              .update(giftedCredits)
-              .set({ remaining: gift.remaining - deductFromThis })
-              .where(eq(giftedCredits.id, gift.id));
-            giftedRemaining -= deductFromThis;
-          }
-        }
-
-        // Apply tier + bought deductions
-        if (fromTier > 0 || fromBought > 0) {
-          await tx
-            .update(creditBalances)
-            .set({
-              tierBalance: sql`${creditBalances.tierBalance} - ${fromTier}`,
-              boughtBalance: sql`${creditBalances.boughtBalance} - ${fromBought}`,
-              updatedAt: new Date(),
-            })
-            .where(
-              and(
-                eq(creditBalances.appId, appId),
-                eq(creditBalances.userId, userId),
-                eq(creditBalances.creditTypeId, creditTypeId),
-              ),
-            );
-        }
-
-        // Calculate new total balance after deduction
-        const newTotalBalance = (gifted_total - fromGifted) + (tier_bal - fromTier) + (bought_bal - fromBought);
-
-        // Insert transaction records for each category touched
-        const txnValues: Array<{
-          appId: string;
-          userId: string;
-          creditTypeId: string;
-          balanceCategory: string;
-          type: string;
-          amount: number;
-          balanceAfter: number;
-          reason: string;
-          idempotencyKey: string | null;
-        }> = [];
-
-        if (fromGifted > 0) {
-          txnValues.push({
-            appId, userId, creditTypeId,
-            balanceCategory: 'gifted',
-            type: 'deduction',
-            amount: -fromGifted,
-            balanceAfter: newTotalBalance,
-            reason,
-            idempotencyKey: idempotencyKey ? `${idempotencyKey}_gifted` : null,
-          });
-        }
-
-        if (fromTier > 0) {
-          txnValues.push({
-            appId, userId, creditTypeId,
-            balanceCategory: 'tier',
-            type: 'deduction',
-            amount: -fromTier,
-            balanceAfter: newTotalBalance,
-            reason,
-            idempotencyKey: idempotencyKey ? `${idempotencyKey}_tier` : null,
-          });
-        }
-
-        if (fromBought > 0) {
-          txnValues.push({
-            appId, userId, creditTypeId,
-            balanceCategory: 'bought',
-            type: 'deduction',
-            amount: -fromBought,
-            balanceAfter: newTotalBalance,
-            reason,
-            idempotencyKey: idempotencyKey ?? null,
-          });
-        }
-
-        // If only one category was touched, use the raw idempotency key
-        if (txnValues.length === 1 && idempotencyKey) {
-          txnValues[0].idempotencyKey = idempotencyKey;
-        }
-
-        for (const txn of txnValues) {
-          await tx.insert(creditTransactions).values(txn);
-        }
-      });
-    } catch (err) {
-      if (idempotencyKey && isUniqueViolation(err)) {
-        // Lost the race against a concurrent request with the same key; its
-        // deduction committed, ours rolled back — the outcome is identical.
-        this.logger.info({ idempotencyKey }, 'Concurrent idempotent deduction, treating as processed');
-      } else {
-        throw err;
       }
-    }
+
+      // Ensure balance row exists
+      await tx
+        .insert(creditBalances)
+        .values({ appId, userId, creditTypeId, tierBalance: 0, boughtBalance: 0 })
+        .onConflictDoNothing();
+
+      // Lock gifted credits (earliest expiry first) + the balance row, and
+      // compute total availability under those locks.
+      const result = await tx.execute(sql`
+        WITH locked_gifts AS (
+          SELECT id, remaining, expires_at
+          FROM gifted_credits
+          WHERE app_id = ${appId}
+            AND user_id = ${userId}::uuid
+            AND credit_type_id = ${creditTypeId}
+            AND remaining > 0
+            AND (expires_at IS NULL OR expires_at > NOW())
+          ORDER BY expires_at ASC NULLS LAST, created_at ASC
+          FOR UPDATE
+        ),
+        locked_balance AS (
+          SELECT tier_balance, bought_balance
+          FROM credit_balances
+          WHERE app_id = ${appId}
+            AND user_id = ${userId}::uuid
+            AND credit_type_id = ${creditTypeId}
+          FOR UPDATE
+        )
+        SELECT
+          COALESCE((SELECT SUM(remaining) FROM locked_gifts), 0)::int AS gifted_total,
+          COALESCE((SELECT tier_balance FROM locked_balance), 0) AS tier_bal,
+          COALESCE((SELECT bought_balance FROM locked_balance), 0) AS bought_bal
+      `);
+
+      const rows = result as unknown as Array<{
+        gifted_total: number;
+        tier_bal: number;
+        bought_bal: number;
+      }>;
+
+      const { gifted_total, tier_bal, bought_bal } = rows[0];
+      const totalAvailable = gifted_total + tier_bal + bought_bal;
+
+      if (totalAvailable < amount) {
+        // Throwing rolls the transaction back (including the ensure-row insert).
+        throw new InsufficientCreditsError(totalAvailable, amount);
+      }
+
+      // Calculate deduction distribution: gifted → tier → bought
+      let remaining = amount;
+      let fromGifted = 0;
+      let fromTier = 0;
+      let fromBought = 0;
+
+      if (remaining > 0 && gifted_total > 0) {
+        fromGifted = Math.min(remaining, gifted_total);
+        remaining -= fromGifted;
+      }
+
+      if (remaining > 0 && tier_bal > 0) {
+        fromTier = Math.min(remaining, tier_bal);
+        remaining -= fromTier;
+      }
+
+      if (remaining > 0 && bought_bal > 0) {
+        fromBought = Math.min(remaining, bought_bal);
+        // Nothing reads `remaining` after the last bucket, but the three
+        // decrements are deliberately symmetric: dropping this one would make
+        // adding a fourth bucket a silent bug.
+        // eslint-disable-next-line no-useless-assignment
+        remaining -= fromBought;
+      }
+
+      // Apply gifted deductions row by row (earliest expiry first); the rows
+      // are already locked by the CTE above, so this read is stable.
+      if (fromGifted > 0) {
+        let giftedRemaining = fromGifted;
+        const giftRows = await tx
+          .select({ id: giftedCredits.id, remaining: giftedCredits.remaining })
+          .from(giftedCredits)
+          .where(
+            and(
+              eq(giftedCredits.appId, appId),
+              eq(giftedCredits.userId, userId),
+              eq(giftedCredits.creditTypeId, creditTypeId),
+              gt(giftedCredits.remaining, 0),
+              or(
+                isNull(giftedCredits.expiresAt),
+                gt(giftedCredits.expiresAt, new Date()),
+              ),
+            ),
+          )
+          .orderBy(sql`expires_at ASC NULLS LAST`, giftedCredits.createdAt);
+
+        for (const gift of giftRows) {
+          if (giftedRemaining <= 0) break;
+          const deductFromThis = Math.min(giftedRemaining, gift.remaining);
+          await tx
+            .update(giftedCredits)
+            .set({ remaining: gift.remaining - deductFromThis })
+            .where(eq(giftedCredits.id, gift.id));
+          giftedRemaining -= deductFromThis;
+        }
+      }
+
+      // Apply tier + bought deductions
+      if (fromTier > 0 || fromBought > 0) {
+        await tx
+          .update(creditBalances)
+          .set({
+            tierBalance: sql`${creditBalances.tierBalance} - ${fromTier}`,
+            boughtBalance: sql`${creditBalances.boughtBalance} - ${fromBought}`,
+            updatedAt: new Date(),
+          })
+          .where(
+            and(
+              eq(creditBalances.appId, appId),
+              eq(creditBalances.userId, userId),
+              eq(creditBalances.creditTypeId, creditTypeId),
+            ),
+          );
+      }
+
+      // Calculate new total balance after deduction
+      const newTotalBalance = (gifted_total - fromGifted) + (tier_bal - fromTier) + (bought_bal - fromBought);
+
+      // Insert transaction records for each category touched
+      const txnValues: Array<{
+        appId: string;
+        userId: string;
+        creditTypeId: string;
+        balanceCategory: string;
+        type: string;
+        amount: number;
+        balanceAfter: number;
+        reason: string;
+        idempotencyKey: string | null;
+      }> = [];
+
+      if (fromGifted > 0) {
+        txnValues.push({
+          appId, userId, creditTypeId,
+          balanceCategory: 'gifted',
+          type: 'deduction',
+          amount: -fromGifted,
+          balanceAfter: newTotalBalance,
+          reason,
+          idempotencyKey: idempotencyKey ?? null,
+        });
+      }
+
+      if (fromTier > 0) {
+        txnValues.push({
+          appId, userId, creditTypeId,
+          balanceCategory: 'tier',
+          type: 'deduction',
+          amount: -fromTier,
+          balanceAfter: newTotalBalance,
+          reason,
+          idempotencyKey: idempotencyKey ?? null,
+        });
+      }
+
+      if (fromBought > 0) {
+        txnValues.push({
+          appId, userId, creditTypeId,
+          balanceCategory: 'bought',
+          type: 'deduction',
+          amount: -fromBought,
+          balanceAfter: newTotalBalance,
+          reason,
+          idempotencyKey: idempotencyKey ?? null,
+        });
+      }
+
+      for (const txn of txnValues) {
+        await tx.insert(creditTransactions).values(txn);
+      }
+    });
 
     return this.getBalance(appId, userId, creditTypeId);
   }
 
-  async reloadTierCredits(
-    appId: string,
-    userId: string,
-    creditTypeId: string,
-    reloadAmount: number,
-    cap: number,
-  ): Promise<MultiTypeBalance> {
-    // Ensure balance row exists
-    await this.db
-      .insert(creditBalances)
-      .values({ appId, userId, creditTypeId, tierBalance: 0, boughtBalance: 0 })
-      .onConflictDoNothing();
-
-    // Get current tier balance
-    const current = await this.db
-      .select({ tierBalance: creditBalances.tierBalance })
+  /**
+   * THE CREDITS OF A PLAN ARE SETTLED LIKE ITS PRICE.
+   *
+   * A billing period brings the plan's credits once. A plan changed inside
+   * the period is prorated by the provider: the unused part of the old plan is
+   * credited, the new plan is charged for the days left. The credits follow
+   * the same sum, so changing back and forth ends where it began. What the old
+   * plan gives back is taken from the balance; what was already spent of it is
+   * owed and comes off the next credits.
+   *
+   * Every event about the subscription may call this with what it knows; a
+   * period or a plan already settled is left as it is.
+   *
+   * `paid`: the caller holds the payment for this period. Without it a new
+   * period of a known subscription waits: it begins before it is charged.
+   */
+  async settlePlanCredits(appId: string, userId: string, input: {
+    subscriptionId: string;
+    tier: string;
+    billingCycle: 'monthly' | 'yearly';
+    start: Date;
+    end: Date;
+    at: Date;
+    paid: boolean;
+    credits: TierCredit[];
+  }): Promise<void> {
+    const { subscriptionId, tier, billingCycle: cycle, start, end, at, paid, credits } = input;
+    // The old plan may have brought a type the new one does not.
+    const known = await this.db
+      .select({ id: creditBalances.creditTypeId })
       .from(creditBalances)
-      .where(
-        and(
-          eq(creditBalances.appId, appId),
-          eq(creditBalances.userId, userId),
-          eq(creditBalances.creditTypeId, creditTypeId),
-        ),
-      )
-      .limit(1);
+      .where(and(eq(creditBalances.appId, appId), eq(creditBalances.userId, userId), isNotNull(creditBalances.planPeriod)));
+    const types = new Set([...credits.map((c) => c.id), ...known.map((k) => k.id)]);
 
-    const currentTier = current[0]?.tierBalance ?? 0;
-    const newTierBalance = Math.min(currentTier + reloadAmount, cap);
-    const actualAdded = newTierBalance - currentTier;
+    for (const creditTypeId of types) {
+      const plan = credits.find((c) => c.id === creditTypeId);
+      const reload = (cycle === 'yearly' ? plan?.annualReload : plan?.monthlyReload) ?? 0;
+      const cap = cycle === 'yearly' ? plan?.annualCap : plan?.monthlyCap;
 
-    await this.db
-      .update(creditBalances)
-      .set({
-        tierBalance: newTierBalance,
-        lastRefreshAt: new Date(),
-        updatedAt: new Date(),
-      })
-      .where(
-        and(
-          eq(creditBalances.appId, appId),
-          eq(creditBalances.userId, userId),
-          eq(creditBalances.creditTypeId, creditTypeId),
-        ),
-      );
+      await this.db.transaction(async (tx) => {
+        const mine = and(eq(creditBalances.appId, appId), eq(creditBalances.userId, userId), eq(creditBalances.creditTypeId, creditTypeId));
+        await tx.insert(creditBalances).values({ appId, userId, creditTypeId, tierBalance: 0, boughtBalance: 0 }).onConflictDoNothing();
+        const [row] = await tx.select().from(creditBalances).where(mine).for('update');
+        const last = row.planPeriod;
+        const same = last?.subscription === subscriptionId;
+        const opens = !same || start.getTime() > Date.parse(last.start);
+        if (same && opens && !paid) return;
+        if (same && !opens && (start.getTime() < Date.parse(last.start) || (last.tier === tier && last.cycle === cycle))) return;
 
-    // Transaction record
-    if (actualAdded !== 0) {
-      await this.db.insert(creditTransactions).values({
-        appId,
-        userId,
-        creditTypeId,
-        balanceCategory: 'tier',
-        type: 'tier_reload',
-        amount: actualAdded,
-        balanceAfter: newTierBalance,
-        reason: 'Subscription credit reload',
+        const from = opens ? start : new Date(Math.min(Math.max(at.getTime(), Date.parse(last!.from)), end.getTime()));
+        const granted = opens ? reload : Math.floor(reload * shareLeft(from, start, end));
+        const back = same ? Math.ceil(last.granted * shareLeft(from, new Date(last.from), new Date(last.until))) : 0;
+        const settled = row.tierBalance + granted - back - (last?.owed ?? 0);
+        const limit = cap && cap > 0 ? cap : opens && reload > 0 ? reload : Infinity;
+        const tierBalance = Math.min(Math.max(settled, 0), limit);
+
+        await tx
+          .update(creditBalances)
+          .set({
+            tierBalance,
+            planPeriod: {
+              subscription: subscriptionId, tier, cycle, start: start.toISOString(), from: from.toISOString(), until: end.toISOString(),
+              granted, owed: Math.max(0, -settled),
+            },
+            ...(opens && reload > 0 ? { lastRefreshAt: new Date() } : {}),
+            updatedAt: new Date(),
+          })
+          .where(mine);
+
+        if (tierBalance !== row.tierBalance) {
+          await tx.insert(creditTransactions).values({
+            appId, userId, creditTypeId,
+            balanceCategory: 'tier',
+            type: 'tier_reload',
+            amount: tierBalance - row.tierBalance,
+            balanceAfter: tierBalance,
+            reason: opens ? 'Subscription credit reload' : 'Credits settled for a plan change',
+          });
+        }
+        this.logger.info({ appId, userId, creditTypeId, tier, cycle, opens, granted, back, tierBalance }, 'Plan credits settled');
       });
     }
-
-    return this.getBalance(appId, userId, creditTypeId);
   }
 
   async addBoughtCredits(
@@ -450,7 +493,7 @@ export class CreditService {
           const existing = await tx
             .select({ id: creditTransactions.id })
             .from(creditTransactions)
-            .where(eq(creditTransactions.idempotencyKey, idempotencyKey))
+            .where(underKey(appId, userId, 'purchase', idempotencyKey))
             .limit(1);
 
           if (existing.length > 0) {
@@ -528,52 +571,57 @@ export class CreditService {
     return this.getBalance(appId, userId, creditTypeId);
   }
 
+  /** With an `idempotencyKey` the credits are granted once per key. */
   async addTierCredits(
     appId: string,
     userId: string,
     creditTypeId: string,
     amount: number,
     reason: string,
+    idempotencyKey?: string,
   ): Promise<MultiTypeBalance> {
     if (amount <= 0) {
       throw new ConflictError('Credit amount must be positive');
     }
 
-    // Ensure balance row exists
-    await this.db
-      .insert(creditBalances)
-      .values({ appId, userId, creditTypeId, tierBalance: 0, boughtBalance: 0 })
-      .onConflictDoNothing();
+    const before = await this.getBalance(appId, userId, creditTypeId);
+    await this.db.transaction(async (tx) => {
+      // The ledger row first: its key decides whether anything is granted.
+      const [entry] = await tx
+        .insert(creditTransactions)
+        .values({
+          appId,
+          userId,
+          creditTypeId,
+          balanceCategory: 'tier',
+          type: 'subscription_refresh',
+          amount,
+          balanceAfter: (before.creditTypes[0]?.totalBalance ?? 0) + amount,
+          reason,
+          idempotencyKey: idempotencyKey ?? null,
+        })
+        .onConflictDoNothing({
+          target: [creditTransactions.appId, creditTransactions.userId, creditTransactions.type, creditTransactions.idempotencyKey, creditTransactions.balanceCategory],
+        })
+        .returning({ id: creditTransactions.id });
+      if (!entry) return;
 
-    await this.db
-      .update(creditBalances)
-      .set({
-        tierBalance: sql`${creditBalances.tierBalance} + ${amount}`,
-        updatedAt: new Date(),
-      })
-      .where(
-        and(
-          eq(creditBalances.appId, appId),
-          eq(creditBalances.userId, userId),
-          eq(creditBalances.creditTypeId, creditTypeId),
-        ),
-      );
-
-    const updatedBalance = await this.getBalance(appId, userId, creditTypeId);
-    const totalAfter = updatedBalance.creditTypes[0]?.totalBalance ?? 0;
-
-    await this.db.insert(creditTransactions).values({
-      appId,
-      userId,
-      creditTypeId,
-      balanceCategory: 'tier',
-      type: 'subscription_refresh',
-      amount,
-      balanceAfter: totalAfter,
-      reason,
+      await tx
+        .update(creditBalances)
+        .set({
+          tierBalance: sql`${creditBalances.tierBalance} + ${amount}`,
+          updatedAt: new Date(),
+        })
+        .where(
+          and(
+            eq(creditBalances.appId, appId),
+            eq(creditBalances.userId, userId),
+            eq(creditBalances.creditTypeId, creditTypeId),
+          ),
+        );
     });
 
-    return updatedBalance;
+    return this.getBalance(appId, userId, creditTypeId);
   }
 
   async addGiftedCredits(
@@ -622,6 +670,20 @@ export class CreditService {
     return { giftedCredit: { id: inserted.id }, balance };
   }
 
+  /** What one payment granted, from the ledger. */
+  async creditsBoughtWith(appId: string, userId: string, providerReference: string): Promise<Array<{ id: string; amount: number }>> {
+    const rows = await this.db
+      .select({ id: creditTransactions.creditTypeId, amount: creditTransactions.amount })
+      .from(creditTransactions)
+      .where(and(
+        eq(creditTransactions.appId, appId),
+        eq(creditTransactions.userId, userId),
+        eq(creditTransactions.type, 'purchase'),
+        eq(creditTransactions.providerReference, providerReference),
+      ));
+    return rows.flatMap((r) => (r.id ? [{ id: r.id, amount: r.amount }] : []));
+  }
+
   /**
    * Take back credits a refunded or charged-back purchase granted.
    *
@@ -651,7 +713,7 @@ export class CreditService {
           const existing = await tx
             .select({ amount: creditTransactions.amount })
             .from(creditTransactions)
-            .where(eq(creditTransactions.idempotencyKey, idempotencyKey))
+            .where(underKey(appId, userId, 'refund', idempotencyKey))
             .limit(1);
           if (existing.length > 0) {
             this.logger.info({ idempotencyKey }, 'Idempotent credit revocation already processed');
@@ -728,11 +790,16 @@ export class CreditService {
     return withdrawn;
   }
 
+  /**
+   * The credits a tier brings when it starts, and its cap. `startKey` names
+   * the start — the subscription and the tier — which brings them once.
+   */
   async handleTierChange(
     appId: string,
     userId: string,
-    newTierConfig: { credits?: Array<{ id: string; addOnSubscription?: number; monthlyCap?: number; annualCap?: number }> },
+    newTierConfig: { credits?: TierCredit[] },
     billingCycle: 'monthly' | 'yearly',
+    startKey: string,
   ): Promise<void> {
     const credits = newTierConfig.credits ?? [];
 
@@ -742,6 +809,7 @@ export class CreditService {
         await this.addTierCredits(
           appId, userId, credit.id, credit.addOnSubscription,
           'Initial subscription credits',
+          `start_${startKey}_${credit.id}`,
         );
       }
 

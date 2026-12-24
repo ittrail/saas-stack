@@ -19,4 +19,15 @@ function escapeHtml(str) {
   return String(str).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 }
 
-module.exports = { sleep, escapeHtml };
+/**
+ * A link to an address that an app declared. Only a web address becomes a
+ * link: a `javascript:` one would run on this origin when it is clicked.
+ * Anything else is shown as the text it is.
+ */
+function webLink(url, label) {
+  return /^https?:\/\//i.test(String(url))
+    ? `<a href="${escapeHtml(url)}" target="_blank" rel="noopener">${escapeHtml(label)}</a>`
+    : escapeHtml(url);
+}
+
+module.exports = { sleep, escapeHtml, webLink };

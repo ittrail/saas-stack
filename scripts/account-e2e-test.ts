@@ -33,10 +33,9 @@
  *      stack theme's marker property is present, the page is on the
  *      stack's ground colour rather than PatternFly's white, and the type is
  *      the stack's, not Red Hat Text.
- *   6. Self-service account deletion is offered — `deleteAccountAllowed` in
- *      the console's own environment block, which is true only when the realm
- *      required action is enabled AND the user holds the account client's
- *      `delete-account` role.
+ *   6. Keycloak's own account deletion, which takes the identity alone, is
+ *      NOT offered — `deleteAccountAllowed` in the console's own environment
+ *      block. Accounts are deleted on the portal's /account/delete.
  *
  * Needs: the dev stack up (`docker_compose_pkg_dev`) and
  * `npx playwright install chromium` once. The app the user never touches is
@@ -444,11 +443,11 @@ async function main(): Promise<void> {
       { src: logo.slice(0, 120) },
     );
 
-    // ── 5. Self-service deletion is on offer ──────────────────────────────
+    // ── 5. Keycloak's own deletion is not on offer ──────────────────────────────
     console.log('\n5. Checking self-service deletion...');
     check(
-      view.deleteAccountAllowed,
-      'the console offers account deletion (realm action enabled and the role granted)',
+      !view.deleteAccountAllowed,
+      "the console does not offer Keycloak's own account deletion",
       { deleteAccountAllowed: view.deleteAccountAllowed },
     );
   } finally {

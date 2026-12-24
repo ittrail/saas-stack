@@ -77,9 +77,9 @@ function harness(opts: {
     planDisplayName: async (_a: string, tier: string) => tier,
   };
   const creditService = { handleTierChange: async () => undefined };
-  const entitlements = { bestGrantTier: async () => opts.fallback ?? null, liveGrants: async () => opts.storeGrants ?? [] };
+  const entitlements = { lifetimeTier: async () => opts.fallback ?? null, liveGrants: async () => opts.storeGrants ?? [] };
   const run = (event: WebhookEvent) => processWebhookEvent(
-    event, 'demoapp', db as never, creditService as never, subscriptionService as never, {} as never,
+    event, 'demoapp', db as never, creditService as never, subscriptionService as never, { getCurrent: async () => null, withdraw: async () => false } as never,
     notifications as never, silent, billingProvider as never, entitlements as never,
   );
   return { run, grants, money, rows, cancels, refunds, mails, updates, changed };

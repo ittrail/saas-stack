@@ -10,8 +10,9 @@ import type { CreditService } from '../services/credit-service.js';
 import { sanitizeCheckoutMetadata, resolveGrantedCredits, type CreditPackResolver } from './checkout-utils.js';
 import { checkoutLocaleSchema, resolveOneTimePurchase, resolveSubscriptionPurchase } from './checkout.js';
 import type { EntitlementService } from '../services/entitlement-service.js';
+import type { LicenseService } from '../services/license-service.js';
 import { quoteOneTimeSwitch } from '../services/one-time-switch.js';
-import { assertReturnUrlAllowed } from './return-url.js';
+import { assertReturnUrlAllowed, pageUrl } from './return-url.js';
 import type { CustomerSettingsService } from '../services/customer-settings.js';
 import type { CheckoutOrderService } from '../services/checkout-orders.js';
 import { isListedTier } from '../services/tier-pricing.js';
@@ -52,6 +53,8 @@ interface PublicRouteOptions {
   orders: CheckoutOrderService;
   /** Everything a customer has unlocked, from every source (order S8). */
   entitlements: EntitlementService;
+  /** Whether a licence was issued for the running term (one-time-switch.ts). */
+  licences: Pick<LicenseService, 'getCurrent'>;
 }
 
 const checkoutSchema = z.object({
@@ -64,8 +67,8 @@ const checkoutSchema = z.object({
     }),
   ).min(1),
   customer_email: z.string().email().optional(),
-  success_url: z.string().url(),
-  cancel_url: z.string().url().optional(),
+  success_url: pageUrl,
+  cancel_url: pageUrl.optional(),
   locale: checkoutLocaleSchema,
   metadata: z.record(z.string(), z.string()).optional(),
   credits: z.array(z.object({
@@ -79,14 +82,14 @@ const cancelSchema = z.object({
 });
 
 /**
- * Mirrors the admin-side schema in `routes/subscriptions.ts` exactly. A plan
- * swap is the same operation whichever door it comes through; only the auth
- * differs, and the widget must not have to speak a second dialect.
+ * The same plan swap as in `routes/subscriptions.ts`, minus `proration`: how
+ * the difference is settled is what the change costs, and the caller here is
+ * the customer. A change from the browser is always prorated and settled at
+ * once; an app's backend may choose otherwise with its key.
  */
 const changeSchema = z.object({
   tier: z.string().min(1),
   billing_cycle: z.enum(['monthly', 'yearly']),
-  proration: z.enum(['prorated_immediately', 'at_next_billing', 'none']).default('prorated_immediately'),
 });
 
 const paginationSchema = z.object({
@@ -106,7 +109,7 @@ export async function publicRoutes(
     db, subscriptionService, creditService, billingProvider, publicAuth,
     resolveCreditPackByPrice, getBillingConfigRows, resolveAppReturnUrl,
     resolveAppAllowedOrigins, resolveAppTermsUrl, providerName, customerSettings, portalUrl, orders,
-    entitlements,
+    entitlements, licences,
   } = options;
 
   // ── Public (no auth) ──────────────────────────────────────────────────
@@ -176,7 +179,7 @@ export async function publicRoutes(
     { preHandler: authAndEnsureSub },
     async (request, reply) => {
       return reply.send({
-        data: await quoteOneTimeSwitch({ subscriptionService, entitlements, billingProvider }, request.params.appId, request.userId!),
+        data: await quoteOneTimeSwitch({ subscriptionService, entitlements, billingProvider, licences }, request.params.appId, request.userId!),
       });
     },
   );
@@ -219,6 +222,10 @@ export async function publicRoutes(
       }
 
       const { type, items, customer_email, success_url, cancel_url, locale, metadata } = parsed.data;
+
+      const origins = await resolveAppAllowedOrigins(appId);
+      assertReturnUrlAllowed(success_url, origins, 'success_url');
+      if (cancel_url) assertReturnUrlAllowed(cancel_url, origins, 'cancel_url');
 
       // Reserved keys are stripped from client metadata and set server-side.
       const customData: Record<string, string> = {
@@ -357,7 +364,7 @@ export async function publicRoutes(
         userId,
         parsed.data.tier,
         parsed.data.billing_cycle,
-        parsed.data.proration,
+        'prorated_immediately',
         billingProvider,
         configRows,
       );

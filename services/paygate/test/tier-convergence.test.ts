@@ -38,6 +38,7 @@ function fakeProvider() {
   const prices: Array<{ productId: string; type: string; billingPeriod?: string; amount: string }> = [];
   let n = 0;
   const provider = {
+    getProduct: async (productId: string) => ({ productId, metadata: { app_id: 'demoapp' } }),
     createProduct: async () => ({ productId: `prod_${++n}` }),
     createPrice: async (productId: string, input: { type: string; billingPeriod?: string; amount: string }) => {
       prices.push({ productId, ...input });
@@ -111,17 +112,20 @@ describe('tier convergence', () => {
 // statement_descriptor is the WHOLE text of its subscription charges, so the
 // account's prefix is written in front of the app's suffix.
 describe("an app's statement descriptor suffix", () => {
-  function describingProvider(prefix: string | null | Error = 'OPERATOR') {
+  function describingProvider(prefix: string | null | Error = 'OPERATOR', owner: string | null = 'demoapp') {
     const created: Array<Record<string, unknown>> = [];
     const updated: Array<{ productId: string; data: Record<string, unknown> }> = [];
+    const archived: string[] = [];
     let n = 0;
     const provider = {
       createProduct: async (input: Record<string, unknown>) => { created.push(input); return { productId: `prod_${++n}` }; },
+      getProduct: async (productId: string) => ({ productId, metadata: owner ? { app_id: owner } : undefined }),
+      archiveProduct: async (productId: string) => { archived.push(productId); },
       updateProduct: async (productId: string, data: Record<string, unknown>) => { updated.push({ productId, data }); return { productId }; },
       createPrice: async () => ({ priceId: `price_${++n}` }),
       statementDescriptorPrefix: async () => { if (prefix instanceof Error) throw prefix; return prefix; },
     } as unknown as BillingProvider;
-    return { provider, created, updated };
+    return { provider, created, updated, archived };
   }
 
   async function registerWith(db: ReturnType<typeof fakeDb>, provider: BillingProvider, suffix?: string) {
@@ -133,6 +137,13 @@ describe("an app's statement descriptor suffix", () => {
     });
     await app.close();
     return res;
+  }
+
+  async function remove(db: ReturnType<typeof fakeDb>, provider: BillingProvider) {
+    const app = Fastify();
+    await app.register(internalBillingRoutes({ billingProvider: provider, db: db as never, platformAdminKey: 'k', notifications: { invalidateApp() {} } as never, logger: silent }));
+    await app.inject({ method: 'DELETE', url: '/internal/apps/demoapp/billing', headers: { authorization: 'Bearer k' } });
+    await app.close();
   }
 
   it('puts "<prefix>* <suffix>" on a new tier product, and keeps the suffix for one-time checkouts', async () => {
@@ -153,6 +164,23 @@ describe("an app's statement descriptor suffix", () => {
       { productId: 'prod_old', data: { statementDescriptor: 'OPERATOR* DEMOAPP' } },
       { productId: 'prod_old', data: { statementDescriptor: null } },
     ]);
+  });
+
+  it('touches only a product made for this app, whatever the row names', async () => {
+    const row = () => ({ appId: 'demoapp', configType: 'tier', configKey: 'alles', configData: { currency: 'EUR' }, providerProductId: 'prod_old', providerPriceIds: { monthly: 'price_m' } });
+    for (const owner of ['otherapp', null]) {
+      const p = describingProvider('OPERATOR', owner);
+      assert.equal((await registerWith(fakeDb([row()]), p.provider, 'DEMOAPP')).statusCode, 201);
+      await remove(fakeDb([row()]), p.provider);
+      assert.deepEqual([p.updated, p.archived], [[], []]);
+    }
+    const own = describingProvider();
+    await remove(fakeDb([row()]), own.provider);
+    assert.deepEqual(own.archived, ['prod_old']);
+    // A price is not created on another app's product either.
+    const unpriced = { ...row(), providerPriceIds: {} };
+    assert.equal((await registerWith(fakeDb([unpriced]), describingProvider('OPERATOR', 'otherapp').provider)).statusCode, 409);
+    assert.equal((await registerWith(fakeDb([unpriced]), describingProvider('OPERATOR', null).provider)).statusCode, 201, 'the operator may have made the product by hand');
   });
 
   it('leaves the products alone when the prefix cannot be read, or the account has none', async () => {

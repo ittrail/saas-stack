@@ -83,14 +83,18 @@ cached, either — unlike a `sync.Once` around `oidc.NewProvider`, which caches
 the failure for the life of the process.
 
 ```go
+// Where a login waits between the redirect and the callback: a signed cookie of the
+// browser that began it. With a session of your own, see "Where the transaction lives".
+logins, err := stack.NewCookieStore(os.Getenv("SESSION_SECRET")) // 32 characters or more
+
 func login(w http.ResponseWriter, r *http.Request) {
-    req, err := client.CreateAuthorizationRequest(r.Context(), store, &stack.AuthOptions{ReturnTo: "/dashboard"})
+    req, err := client.CreateAuthorizationRequest(r.Context(), logins.For(w, r), &stack.AuthOptions{ReturnTo: "/dashboard"})
     if err != nil { /* … */ }
     http.Redirect(w, r, req.URL, http.StatusFound)
 }
 
 func callback(w http.ResponseWriter, r *http.Request) {
-    result, err := client.HandleCallback(r.Context(), store, r.URL.Query())
+    result, err := client.HandleCallback(r.Context(), logins.For(w, r), r.URL.Query())
     if err != nil {
         switch stack.CodeOf(err) {
         case stack.CodeInvalidState:
@@ -106,10 +110,13 @@ func callback(w http.ResponseWriter, r *http.Request) {
         }
         return
     }
+    session := newSession(w, r)                       // a NEW id: see "The session"
     session.User = result.User                        // sub, email, name, …
     session.AccessToken = result.Tokens.AccessToken   // what PayGate wants
     session.RefreshToken = result.Tokens.RefreshToken
     session.IDToken = result.Tokens.IDToken           // the logout hint
+    session.SignedInAt = time.Now()                   // see "The session"
+    http.Redirect(w, r, result.Transaction.ReturnTo, http.StatusFound) // a path of your app
 }
 
 func logout(w http.ResponseWriter, r *http.Request) {
@@ -126,27 +133,23 @@ func logout(w http.ResponseWriter, r *http.Request) {
 with the PKCE verifier, and validates the ID token: signature against the
 realm's JWKS, the signing-algorithm allow-list, `iss`, `aud`, `azp`, `exp` /
 `nbf`, `nonce` and `sub`. Every one of those is a rejection, not a warning.
-`ReturnTo` comes back on `result.Transaction`; the SDK never redirects to it,
-because only your app knows what a safe destination looks like.
+`ReturnTo` comes back on `result.Transaction`; the SDK never redirects to it
+itself.
 
-Keeping the access token fresh, which is what PayGate calls need:
-
-```go
-payload, _ := stack.DecodeJWTPayload(session.AccessToken) // an UNVERIFIED read of a
-if stack.IsExpiring(payload, 30*time.Second) {            // token you only CARRY
-    t, err := client.Refresh(ctx, session.RefreshToken)
-    session.AccessToken, session.RefreshToken = t.AccessToken, t.RefreshToken // rotated
-}
-```
-
-`DecodeJWTPayload` verifies nothing and must never be used on a token that
-arrived from a user. It exists for the one honest case above.
+`ReturnTo` may come from the request (`/auth/login?next=/invoices`). A link like
+that can be written by anybody, so `CreateAuthorizationRequest` keeps it only when
+it is a path of your app, read the way a browser reads it; an address on your
+redirect URI's origin is taken for its path, and anything else becomes `/`. An app
+that keeps the path somewhere else calls `stack.SafeReturnTo(path)` itself.
 
 ### Where the transaction lives
 
 `state`, `nonce` and the PKCE verifier are one-shot secrets that must survive
-the round trip to the IdP and no longer. `TransactionStore` is two methods, so
-you back it with whatever you already have:
+the round trip to the IdP and no longer. And they belong to **the browser that
+began the login**: the callback is a link, and a link can be sent to somebody
+else. If it finished there, that person would be working in the account of
+whoever began it. `TransactionStore` is two methods, and every store that comes
+with the SDK holds the logins of one browser:
 
 ```go
 // A session you already have — the Go answer to the Node SDK's objectStore(req.session).
@@ -155,14 +158,68 @@ store := stack.FuncStore(
     func(_ context.Context, tx *stack.Transaction) error   { sess.Set(tx); return nil },
 )
 
-// Or, for a single-instance app with no session at all:
-store := stack.NewMemoryStore(0)
+// No session: a signed cookie per login.
+logins, err := stack.NewCookieStore(os.Getenv("SESSION_SECRET")) // the same on every replica
+store := logins.For(w, r)
 ```
 
+`CookieStore` needs no memory and works across replicas. Its cookies are
+`HttpOnly`, `Secure`, `SameSite=Lax`, end with the callback or after ten minutes,
+and carry the `__Host-` prefix, so no other host of your domain can set one. Over
+plain http, in development, set `logins.Insecure = true`. Call `For` at the login
+and at the callback, before anything is written to `w`.
+
+`MemoryStore` is for tests and for an app of one instance. It has to be told which
+browser it is serving: `memory.ForBrowser(sessionID)`.
+
 `Take` is destructive and must stay that way: a transaction that can be read
-twice is a transaction that can be replayed. Both built-in stores consume the
-slot even when the state does not match, so a replayed callback finds nothing
-even if the first attempt failed.
+twice is a transaction that can be replayed. A callback whose `state` is not one of
+this browser's logins is `CodeInvalidState`, whatever else it carries, and leaves the
+logins in flight as they are. A store of your own, over Redis or a table, needs a key
+for the browser from a cookie, never the `state` alone.
+
+### The session
+
+What the callback gives you goes into **your** session, and three rules make it a safe one:
+
+- **A new session id at every sign-in.** An id that was in the browser before may have
+  been put there by somebody who knows it.
+- **Keep the tokens on the server.** A session library that puts the whole session into
+  the cookie hands them to the browser.
+- **Ask the realm again, and have an end.** The stack cannot reach into your session: a
+  person who was suspended or deleted, or who signed out everywhere, stays signed in to
+  your app until it asks. So exchange the refresh token when the access token has ended.
+  The answer `invalid_grant` means the session is over; end yours. A `429`, a timeout or a
+  `5xx` is no answer; keep the session and ask again. And whatever happens, end it after
+  ten hours, which is how long the realm keeps its own.
+
+```go
+// stillSignedIn is asked at the start of every request.
+func stillSignedIn(ctx context.Context, s *Session) bool {
+    if time.Since(s.SignedInAt) > 10*time.Hour {
+        return false
+    }
+    payload, err := stack.DecodeJWTPayload(s.AccessToken) // an UNVERIFIED read of a
+    if err != nil || !stack.IsExpiring(payload, 30*time.Second) { // token you only CARRY
+        return true
+    }
+    t, err := client.Refresh(ctx, s.RefreshToken)
+    if e, _ := stack.AsError(err); e != nil && e.OAuthError == "invalid_grant" {
+        return false
+    }
+    if err != nil {
+        return !stack.IsExpiring(payload, -time.Hour) // no answer, for at most an hour
+    }
+    s.AccessToken, s.RefreshToken = t.AccessToken, t.RefreshToken // rotated
+    return true
+}
+```
+
+This costs one request to the token endpoint per active session and five minutes (the
+realm's default lifetime of an access token), and nothing for a session that is not used.
+
+`DecodeJWTPayload` verifies nothing and must never be used on a token that
+arrived from a user. It exists for the one honest case above.
 
 ## The issuer split
 
@@ -200,8 +257,11 @@ you pass, the `issuer` in the document is still checked against `Config.Issuer`,
 so this cannot be used to trust a different realm by accident — a mismatch is
 `CodeIssuerMismatch` and the client refuses to work.
 
-Leave `DiscoveryURL` empty only when your app reaches Keycloak on the same URL
-the browser does.
+Always set `DiscoveryURL`. Without it the client asks the realm itself, and a sign-in
+that goes straight to the realm passes neither the consent gate nor the app's own
+rules, such as a closed registration; nothing fails, so nobody notices. The code is
+exchanged at the gateway that `DiscoveryURL` names, unless `TokenEndpoint` says
+otherwise.
 
 ## Self-registration
 
@@ -261,14 +321,14 @@ Three properties, all deliberate:
   stack's API accepts those fields — **this SDK gives you nowhere to put
   them**, which is the point.
 
-Two blocks only this SDK models, both app-owned and both accepted by the
-platform API:
+Two more blocks an app may own:
 
 ```go
 Theme: &stack.ThemeDeclaration{PrimaryColor: "#f59e0b", LogoURL: appURL + "/logo.svg"},
 GDPR: &stack.GDPRDeclaration{
     DeleteUserURL:     appURL + "/internal/gdpr/delete",
     ExportUserDataURL: appURL + "/internal/gdpr/export",
+    SuspendUserURL:    appURL + "/internal/gdpr/suspend", // optional
     WebhookSecret:     os.Getenv("GDPR_WEBHOOK_SECRET"), // at least 32 characters
 },
 ```
@@ -276,9 +336,12 @@ GDPR: &stack.GDPRDeclaration{
 `Theme` is per-app, not realm-wide: in shared-realm mode the stack stores it as
 attributes on this app's OWN OIDC client, so one app's colours are not another
 app's. `GDPR` is where the stack calls this app to delete or export a user's
-data. `sdk/dotnet` models a theme too; `packages/oidc` and `sdk/python` model
-neither yet, and an app that sets them through the admin portal keeps them,
-because convergence merges.
+data, and to tell it that the operator has suspended a user
+([docs/gdpr.md](../../docs/gdpr.md#suspend-user-endpoint-optional)). The stack
+ends only the realm's sessions, so set `SuspendUserURL` if the app keeps
+sessions, tokens or public content of its own. A block that is left out stays as
+it is stored; a `GDPR` block that is declared replaces the stored one, so name
+every address the app has.
 
 And the money rule: a tier declares an **amount** (`"9.00"`), never a
 hand-made provider price id. The stack creates the product in whatever
@@ -506,16 +569,15 @@ AUTH_GATEWAY_URL=http://auth-gw.saas-stack.saas.localtest.me:8080 \
 go run .
 ```
 
-Run it **inside** the compose network instead and the issuer split is no longer
-optional — from a container, `auth.saas.localtest.me` resolves to the container
-itself:
+Run it **inside** the compose network instead and the gateway is named by its
+internal address — from a container, `*.saas.localtest.me` resolves to the container
+itself. Discovery and the code exchange both follow `AUTH_GATEWAY_URL`:
 
 ```sh
 docker run --rm --network docker_compose_pkg_dev_default -p 8099:8099 \
   -v "$PWD/..":/src -w /src/example -e HOME=/tmp \
   -e STACK_APP_URL=http://localhost:8099 -e LISTEN=0.0.0.0:8099 \
   -e STACK_ISSUER=http://auth.saas.localtest.me:8080/realms/saas-stack \
-  -e STACK_DISCOVERY_URL=http://keycloak:8080/realms/saas-stack \
   -e PLATFORM_URL=http://platform-api:3002 -e PLATFORM_ADMIN_KEY=… \
   -e AUTH_GATEWAY_URL=http://auth-gateway:3000 \
   golang:1.25-alpine go run .
@@ -550,5 +612,4 @@ What is not:
 | Registration failure | `registration_failed` | `registration_failed` | `RegistrationError`, a separate type | `RegistrationOutcome.Error`, not an exception |
 | Secret from a background registration | `bg.ClientSecret()` returns `""` at once | `clientSecret()` **awaits** the registration | your callable, filled by `on_success` | `StackClientSecretProvider.GetAsync` waits, bounded |
 | Discovery URL | realm base **or** full well-known URL | either (suffix appended) | either (suffix appended) | either (suffix appended) |
-| Theme / GDPR blocks | both | neither | neither | theme only |
 | Back-channel timeout | your `http.Client` (none by default) | `timeoutMs`, 10 s | `timeout_seconds`, 10 s | the handler's `BackchannelTimeout` |

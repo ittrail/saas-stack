@@ -1,3 +1,4 @@
+const querystring = require('node:querystring');
 const express = require('express');
 const session = require('express-session');
 
@@ -52,17 +53,23 @@ const {
   getUserAppAccess,
   keycloakIdpApi,
   keycloakRealmApi,
+  EVERY_APP_MS,
 } = require('./api');
 const {
   ensureFreshToken,
   requireAuth,
   requireSuperAdmin,
+  checkOperator,
   checkSuperAdminStatus,
 } = require('./auth');
 const { oidc, loginStore } = require('./oidc');
 const { callbackFailure } = require('./auth-callback');
 const { referrerFor, createBrandingLookup } = require('./app-referrer');
 const { guardRouteParams } = require('./route-params');
+const { limitVisitors, visitorKey } = require('./visitor-limit');
+const { sameOriginForms } = require('./same-origin');
+const { returnPath } = require('./return-path');
+const { SessionStore } = require('./session-store');
 const { registerWidgetsBundle } = require('./widgets-bundle');
 const { registerOrderStep } = require('./order-step');
 const {
@@ -88,6 +95,8 @@ const {
   statusCell,
   suspensionBanner,
   suspensionCard,
+  deleteSuspendedField,
+  deletionOrder,
   protectedReason,
   registerSuspensionRoutes,
 } = require('./suspension');
@@ -99,7 +108,7 @@ const { registerLicenseRoutes } = require('./license');
 const { legalPage, resolveLanguage, DOCUMENTS: LEGAL_DOCUMENTS } = require('./legal');
 const { bootstrap } = require('./bootstrap');
 const { registerIdentityProviderRoutes } = require('./identity-providers');
-const { registerAppleSignInRoutes } = require('./apple-signin');
+const { registerAppleSignInRoutes, APPLE_CALLBACK_PATH } = require('./apple-signin');
 const {
   addAppCard,
   apiKeysCard,
@@ -223,10 +232,37 @@ const app = express();
 // Behind the Caddy TLS gate + Traefik: trust the proxy so `secure` cookies are
 // sent (Express sees the X-Forwarded-Proto=https from the edge).
 app.set('trust proxy', 1);
+// One visitor's flood must not cost the others anything (visitor-limit.js).
+app.use(limitVisitors());
+// Forms come from the portal's own pages (same-origin.js). Apple's answer to a
+// sign-in is the one post from elsewhere; Keycloak checks the `state` in it.
+app.use(sameOriginForms(PORTAL_URL, [APPLE_CALLBACK_PATH], (req, res) => res.status(403).send(layout(
+  'Not accepted',
+  '<div class="alert alert-error">This form did not come from this site, so nothing was changed. Open the page here and send it again.</div>',
+  null,
+))));
 // A compressed body is refused with 415: no browser sends one, and the parser runs
 // before every sign-in check.
 app.use(express.urlencoded({ extended: false, inflate: false }));
+// A field is one text, and a form without fields is an empty one: only a request
+// that no page of the portal sends is anything else. The scopes of an API key are
+// the one list (app-keys.js).
+const oneTextEach = (fields) => Object.fromEntries(
+  Object.entries(fields || {}).map(([name, value]) => [name, Array.isArray(value) && name !== 'scopes' ? value.at(-1) : value]),
+);
+app.set('query parser', (query) => oneTextEach(querystring.parse(query)));
+app.use((req, _res, next) => {
+  req.body = oneTextEach(req.body);
+  next();
+});
+const SECURE_COOKIE = SESSION_COOKIE_INSECURE !== 'true';
+const sessions = new SessionStore();
 app.use(session({
+  store: sessions,
+  // The prefix makes the browser refuse this cookie from any other host: the
+  // apps on the hosts beside this one could set it for the whole domain. It
+  // needs a Secure cookie, so plain HTTP has the name without it.
+  name: SECURE_COOKIE ? '__Host-portal' : 'portal',
   secret: SESSION_SECRET,
   resave: false,
   saveUninitialized: false,
@@ -236,7 +272,7 @@ app.use(session({
     // signed into at all — which made it impossible to run locally without
     // standing up TLS first. The opt-out is deliberately ugly to type and
     // defaults off, so it cannot be reached by accident in a deployment.
-    secure: SESSION_COOKIE_INSECURE !== 'true',
+    secure: SECURE_COOKIE,
     httpOnly: true,     // not readable from JS
     sameSite: 'lax',    // CSRF hardening while allowing top-level OAuth redirects
     maxAge: 24 * 60 * 60 * 1000,
@@ -253,7 +289,7 @@ guardRouteParams(app, (req, res) => res.status(404).send(layout(
 
 // Flash messages
 app.use((req, res, next) => {
-  res.locals.flash = req.session.flash || null;
+  res.locals.flash = req.session.flash || null; // text; renderFlash escapes it
   delete req.session.flash;
   next();
 });
@@ -284,8 +320,8 @@ app.get('/', async (req, res) => {
 
   const content = `
     <div class="hero">
-      <h1>Welcome to ${BRAND_NAME}${user ? `, ${escapeHtml(user.given_name || user.name || user.preferred_username)}` : ''}</h1>
-      <p>Your hub for ${BRAND_NAME} applications.</p>
+      <h1>Welcome to ${escapeHtml(BRAND_NAME)}${user ? `, ${escapeHtml(user.given_name || user.name || user.preferred_username)}` : ''}</h1>
+      <p>Your hub for ${escapeHtml(BRAND_NAME)} applications.</p>
       ${actionBtn}
     </div>
     ${apps ? appsSection(apps) : ''}`;
@@ -379,11 +415,9 @@ app.get('/branding/:clientId', async (req, res) => {
 app.get('/auth/login', async (req, res) => {
   try {
     // The page the visitor asked for before being sent here (see
-    // auth.js loginUrlFor). A path on this origin, nothing else: an absolute
-    // URL or a protocol-relative one would make the callback an open
-    // redirect, and /auth/* would loop.
-    const next = typeof req.query.next === 'string' ? req.query.next : '';
-    req.session.returnTo = /^\/(?!\/)[^\s]*$/.test(next) && !next.startsWith('/auth/') ? next : undefined;
+    // auth.js loginUrlFor), if it is one of the portal's own (return-path.js).
+    req.session.returnTo = returnPath(req.query.next);
+    req.session.visitor = visitorKey(req); // session-store.js counts by it
     // On the way to an app's plan page, the login page wears that app's look
     // (app-referrer.js).
     const referrer = referrerFor(req.session.returnTo);
@@ -405,6 +439,13 @@ app.get('/auth/callback', async (req, res) => {
     const adminToken = await getKeycloakAdminToken();
     const isSuperAdmin = await checkSuperAdminStatus(user.sub, adminToken, user.email, user.email_verified === true);
 
+    // Signed in means a new session: an id that existed before could be known
+    // to somebody else, and what the last person left in it is not this one's.
+    const { returnTo } = req.session;
+    await new Promise((resolve, reject) => {
+      req.session.regenerate((err) => (err ? reject(err) : resolve()));
+    });
+
     req.session.user = {
       sub: user.sub,
       email: user.email,
@@ -418,11 +459,10 @@ app.get('/auth/callback', async (req, res) => {
     req.session.refreshToken = tokens.refresh_token;
     req.session.idToken = tokens.id_token;
     req.session.isSuperAdmin = isSuperAdmin;
+    if (isSuperAdmin) req.session.operatorSeenAt = Date.now();
 
     // Back to the page that sent them to sign in, when there was one; it was
     // validated as a same-origin path when it was stored.
-    const returnTo = req.session.returnTo;
-    delete req.session.returnTo;
     res.redirect(returnTo || (isSuperAdmin ? '/dashboard' : '/'));
   } catch (err) {
     // A callback that never belonged to a login here is the user's problem to
@@ -460,7 +500,7 @@ app.get('/auth/logout', async (req, res) => {
 // ── Dashboard ───────────────────────────────────────────────────────────────
 require('./account').registerAccountRoutes(app);
 
-app.get('/dashboard', requireAuth, async (req, res) => {
+app.get('/dashboard', requireAuth, checkOperator, async (req, res) => {
   const user = req.session.user;
   const flash = renderFlash(res.locals.flash);
 
@@ -577,6 +617,14 @@ app.get('/apps', requireSuperAdmin, async (req, res) => {
 // page for any app the operator runs — which would create a free subscription
 // row for them there (the endpoints ensure one) and hand out the operator's
 // app inventory besides.
+function appsUnavailable(res, user) {
+  return res.status(503).send(layout(
+    'Plan',
+    planUnavailable('Your applications could not be loaded just now. Try again in a moment.'),
+    user,
+  ));
+}
+
 app.get('/apps/:appId/plan', requireAuth, async (req, res) => {
   const { appId } = req.params;
   const user = req.session.user;
@@ -595,13 +643,7 @@ app.get('/apps/:appId/plan', requireAuth, async (req, res) => {
     }
 
     const access = await getUserAppAccess(user.sub);
-    if (access === null) {
-      return res.status(503).send(layout(
-        'Plan',
-        planUnavailable('Your applications could not be loaded just now. Try again in a moment.'),
-        user,
-      ));
-    }
+    if (access === null) return appsUnavailable(res, user);
     if (!access.has(appId)) {
       // Deliberately the same answer as an app that does not exist. Telling a
       // stranger apart from a non-existent app tells them what the operator
@@ -618,6 +660,7 @@ app.get('/apps/:appId/plan', requireAuth, async (req, res) => {
       authGatewayApi('GET', `/api/v1/${encodeURIComponent(appId)}/theme`),
     ]);
 
+    if (!appRes.ok && appRes.status !== 404) return appsUnavailable(res, user);
     if (!appRes.ok || !appRes.data) {
       return res.status(404).send(layout(
         'Not found',
@@ -697,7 +740,8 @@ app.post('/apps/:appId/billing-portal', requireAuth, async (req, res) => {
 
   try {
     const access = await getUserAppAccess(user.sub);
-    if (access === null || !access.has(appId)) {
+    if (access === null) return appsUnavailable(res, user);
+    if (!access.has(appId)) {
       // The same answer the plan page gives a stranger: nothing to see.
       return res.status(404).send(layout(
         'Not found',
@@ -1038,7 +1082,7 @@ app.get('/apps/:appId/users', requireSuperAdmin, async (req, res) => {
       </tr>
     `).join('');
 
-    const content = `
+    const content = `${renderFlash(res.locals.flash)}
       <div class="section">
         <h1>Users &mdash; ${escapeHtml(appId)}</h1>
         <p class="text-muted">All users in the ${escapeHtml(appId)} realm.</p>
@@ -1131,8 +1175,8 @@ app.get('/apps/:appId/users/:userId', requireSuperAdmin, async (req, res) => {
         <td>${escapeHtml(h.type || h.transaction_type || '\u2014')}</td>
         <td>${escapeHtml(h.credit_type_id || h.creditTypeId || '\u2014')}</td>
         <td>${escapeHtml(h.category || '\u2014')}</td>
-        <td style="color:${amtColor};font-weight:600;">${(h.amount || 0) >= 0 ? '+' : ''}${h.amount || 0}</td>
-        <td>${h.balance_after != null ? h.balance_after : (h.balanceAfter != null ? h.balanceAfter : '\u2014')}</td>
+        <td style="color:${amtColor};font-weight:600;">${(h.amount || 0) >= 0 ? '+' : ''}${escapeHtml(String(h.amount || 0))}</td>
+        <td>${escapeHtml(String(h.balance_after ?? h.balanceAfter ?? '\u2014'))}</td>
         <td class="text-sm text-muted">${escapeHtml(h.reason || '\u2014')}</td>
       </tr>`;
     }).join('');
@@ -1277,6 +1321,7 @@ app.get('/apps/:appId/users/:userId', requireSuperAdmin, async (req, res) => {
             <h3 style="color:#fca5a5;">Delete User Account (Art. 17)</h3>
             <p class="text-muted text-sm">Permanently deletes the user and their data from the SaaS app and Keycloak. This cannot be undone.</p>
             <form method="POST" action="/apps/${escapeHtml(appId)}/users/${escapeHtml(userId)}/gdpr-delete" onsubmit="return confirm('PERMANENTLY DELETE this user and all their data?\\n\\nThis will:\\n- Delete user data from the SaaS application\\n- Delete the user from Keycloak\\n\\nThis action CANNOT be undone.');">
+              ${deleteSuspendedField(accountState)}
               <button type="submit" class="btn btn-danger btn-block btn-sm">Delete User Account</button>
             </form>
           </div>
@@ -1302,16 +1347,21 @@ app.post('/apps/:appId/users/:userId/gift', requireSuperAdmin, async (req, res) 
     gifted_by: req.session.user?.preferred_username || 'admin',
   };
   if (expires_at) {
-    body.expires_at = new Date(expires_at).toISOString();
+    const expires = new Date(expires_at);
+    if (Number.isNaN(expires.getTime())) {
+      req.session.flash = { type: 'warning', message: 'Failed to gift credits: the expiry is not a date.' };
+      return res.redirect(`/apps/${appId}/users/${userId}`);
+    }
+    body.expires_at = expires.toISOString();
   }
 
   const result = await paygateApi('POST', `/api/v1/${encodeURIComponent(appId)}/users/${encodeURIComponent(userId)}/credits/gift`, body);
 
   if (result.ok) {
-    req.session.flash = { type: 'success', message: `Gifted ${amount} ${escapeHtml(credit_type_id)} to user.` };
+    req.session.flash = { type: 'success', message: `Gifted ${amount} ${credit_type_id} to user.` };
   } else {
     const msg = result.data?.message || result.data?.error || 'Unknown error';
-    req.session.flash = { type: 'warning', message: `Failed to gift credits: ${escapeHtml(msg)}` };
+    req.session.flash = { type: 'warning', message: `Failed to gift credits: ${msg}` };
   }
   res.redirect(`/apps/${appId}/users/${userId}`);
 });
@@ -1327,10 +1377,10 @@ app.post('/apps/:appId/users/:userId/add', requireSuperAdmin, async (req, res) =
   });
 
   if (result.ok) {
-    req.session.flash = { type: 'success', message: `Added ${amount} ${escapeHtml(credit_type_id)} (bought) to user.` };
+    req.session.flash = { type: 'success', message: `Added ${amount} ${credit_type_id} (bought) to user.` };
   } else {
     const msg = result.data?.message || result.data?.error || 'Unknown error';
-    req.session.flash = { type: 'warning', message: `Failed to add credits: ${escapeHtml(msg)}` };
+    req.session.flash = { type: 'warning', message: `Failed to add credits: ${msg}` };
   }
   res.redirect(`/apps/${appId}/users/${userId}`);
 });
@@ -1348,10 +1398,10 @@ app.post('/apps/:appId/users/:userId/deduct', requireSuperAdmin, async (req, res
   });
 
   if (result.ok) {
-    req.session.flash = { type: 'success', message: `Deducted ${amount} ${escapeHtml(credit_type_id)} from user.` };
+    req.session.flash = { type: 'success', message: `Deducted ${amount} ${credit_type_id} from user.` };
   } else {
     const msg = result.data?.message || result.data?.error || 'Unknown error';
-    req.session.flash = { type: 'warning', message: `Failed to deduct credits: ${escapeHtml(msg)}` };
+    req.session.flash = { type: 'warning', message: `Failed to deduct credits: ${msg}` };
   }
   res.redirect(`/apps/${appId}/users/${userId}`);
 });
@@ -1360,7 +1410,7 @@ app.post('/apps/:appId/users/:userId/deduct', requireSuperAdmin, async (req, res
 app.post('/apps/:appId/users/:userId/gdpr-export', requireSuperAdmin, async (req, res) => {
   const { appId, userId } = req.params;
   try {
-    const result = await platformApi('POST', `/api/v1/apps/${encodeURIComponent(appId)}/users/${encodeURIComponent(userId)}/export`);
+    const result = await platformApi('POST', `/api/v1/apps/${encodeURIComponent(appId)}/users/${encodeURIComponent(userId)}/export`, undefined, { timeoutMs: EVERY_APP_MS });
     if (result.ok) {
       res.setHeader('Content-Type', 'application/json');
       res.setHeader('Content-Disposition', `attachment; filename="gdpr-export-${userId}.json"`);
@@ -1376,12 +1426,24 @@ app.post('/apps/:appId/users/:userId/gdpr-export', requireSuperAdmin, async (req
   }
 });
 
+/** What an erasure did. An app that has not confirmed may still hold the person's data, and the account's page is gone. */
+function erasedFlash(what, userId, data) {
+  const done = `${what} (App: ${data?.appDeletion || 'n/a'}, Keycloak: ${data?.keycloakDeletion || 'n/a'}).`;
+  const open = Array.isArray(data?.unconfirmed) ? data.unconfirmed : [];
+  if (open.length === 0) return { type: 'success', message: done };
+  return {
+    type: 'warning',
+    message: `${done}\n${open.join(', ')} did NOT confirm and may still hold data under this user id. Give the order again once it answers: `
+      + `POST /api/v1/apps/${open[0]}/users/${userId}/delete on the platform API, with the platform key.`,
+  };
+}
+
 app.post('/apps/:appId/users/:userId/gdpr-delete', requireSuperAdmin, async (req, res) => {
   const { appId, userId } = req.params;
   try {
-    const result = await platformApi('POST', `/api/v1/apps/${encodeURIComponent(appId)}/users/${encodeURIComponent(userId)}/delete`);
+    const result = await platformApi('POST', `/api/v1/apps/${encodeURIComponent(appId)}/users/${encodeURIComponent(userId)}/delete`, deletionOrder(req.body), { timeoutMs: EVERY_APP_MS });
     if (result.ok) {
-      req.session.flash = { type: 'success', message: `User ${userId} has been deleted (App: ${result.data?.appDeletion || 'n/a'}, Keycloak: ${result.data?.keycloakDeletion || 'n/a'}).` };
+      req.session.flash = erasedFlash(`User ${userId} has been deleted`, userId, result.data);
       res.redirect(`/apps/${appId}/users`);
     } else {
       const msg = result.data?.message || result.data?.error || 'Unknown error';
@@ -1451,7 +1513,7 @@ app.get('/users', requireSuperAdmin, async (req, res) => {
       ));
     }
 
-    res.send(layout('Users', userDirectoryPage({
+    res.send(layout('Users', renderFlash(res.locals.flash) + userDirectoryPage({
       users: usersRes.data?.data || [],
       pagination: usersRes.data?.pagination || {},
       apps,
@@ -1473,6 +1535,13 @@ app.get('/users/:userId', requireSuperAdmin, async (req, res) => {
       authGatewayApi('GET', `/internal/users/${encodeURIComponent(userId)}`),
     ]);
 
+    if (!userRes.ok && userRes.status !== 404) {
+      return res.status(503).send(layout(
+        'User',
+        '<div class="alert alert-warning">This user could not be loaded just now. Try again in a moment.</div>',
+        req.session.user,
+      ));
+    }
     if (!userRes.ok) {
       return res.status(404).send(layout(
         'User not found',
@@ -1555,10 +1624,10 @@ function directoryAction(path, describe) {
         req.session.flash = { type: 'success', message: describe(result.data) };
       } else {
         const msg = result.data?.error?.message || result.data?.message || `auth-gateway answered ${result.status}`;
-        req.session.flash = { type: 'warning', message: escapeHtml(msg) };
+        req.session.flash = { type: 'warning', message: msg };
       }
     } catch (err) {
-      req.session.flash = { type: 'warning', message: escapeHtml(err.message) };
+      req.session.flash = { type: 'warning', message: err.message };
     }
     res.redirect(`/users/${encodeURIComponent(userId)}`);
   });
@@ -1607,15 +1676,15 @@ app.post('/users/:userId/tier', requireSuperAdmin, async (req, res) => {
       const sub = result.data?.data || {};
       req.session.flash = {
         type: 'success',
-        message: `Plan changed to ${escapeHtml(String(sub.tier || tier))} in ${escapeHtml(appId)}` +
+        message: `Plan changed to ${sub.tier || tier} in ${appId}` +
           (sub.providerSubscriptionId ? ' (the provider subscription was updated).' : ' (no provider subscription remains).'),
       };
     } else {
       const msg = result.data?.error?.message || result.data?.message || `paygate answered ${result.status}`;
-      req.session.flash = { type: 'warning', message: `Plan not changed: ${escapeHtml(msg)}` };
+      req.session.flash = { type: 'warning', message: `Plan not changed: ${msg}` };
     }
   } catch (err) {
-    req.session.flash = { type: 'warning', message: `Plan not changed: ${escapeHtml(err.message)}` };
+    req.session.flash = { type: 'warning', message: `Plan not changed: ${err.message}` };
   }
   res.redirect(`/users/${encodeURIComponent(userId)}`);
 });
@@ -1663,7 +1732,7 @@ app.get('/users/:userId/subscription/:appId/:action', requireSuperAdmin, async (
   try {
     const loaded = await loadSubscriptionAction(req);
     if (loaded.error) {
-      req.session.flash = { type: 'warning', message: escapeHtml(loaded.error) };
+      req.session.flash = { type: 'warning', message: loaded.error };
       return res.redirect(`/users/${encodeURIComponent(userId)}`);
     }
     res.send(layout(
@@ -1673,7 +1742,7 @@ app.get('/users/:userId/subscription/:appId/:action', requireSuperAdmin, async (
     ));
   } catch (err) {
     console.error('[directory] Subscription action page error:', err);
-    req.session.flash = { type: 'warning', message: escapeHtml(err.message) };
+    req.session.flash = { type: 'warning', message: err.message };
     res.redirect(`/users/${encodeURIComponent(userId)}`);
   }
 });
@@ -1683,7 +1752,7 @@ app.post('/users/:userId/subscription/:appId/:action', requireSuperAdmin, async 
   try {
     const loaded = await loadSubscriptionAction(req);
     if (loaded.error) {
-      req.session.flash = { type: 'warning', message: escapeHtml(loaded.error) };
+      req.session.flash = { type: 'warning', message: loaded.error };
       return res.redirect(`/users/${encodeURIComponent(userId)}`);
     }
     const { appId, appName, action } = loaded;
@@ -1698,11 +1767,11 @@ app.post('/users/:userId/subscription/:appId/:action', requireSuperAdmin, async 
     );
     if (result.ok) {
       const sub = result.data?.data || {};
-      const app = escapeHtml(appName);
+      const app = appName;
       const messages = {
         cancel: effective === 'immediately'
           ? `The ${app} plan has been cancelled; access ended now.`
-          : `The ${app} plan is cancelled at the end of the paid period${sub.currentPeriodEnd ? ` (${escapeHtml(new Date(sub.currentPeriodEnd).toLocaleDateString())})` : ''}. It can be kept until then.`,
+          : `The ${app} plan is cancelled at the end of the paid period${sub.currentPeriodEnd ? ` (${new Date(sub.currentPeriodEnd).toLocaleDateString()})` : ''}. It can be kept until then.`,
         'revert-cancel': `The cancellation of the ${app} plan has been withdrawn; it renews as before.`,
         pause: `The ${app} plan is paused; nothing is collected until it is resumed.`,
         resume: `The ${app} plan has been resumed.`,
@@ -1710,10 +1779,10 @@ app.post('/users/:userId/subscription/:appId/:action', requireSuperAdmin, async 
       req.session.flash = { type: 'success', message: messages[action] };
     } else {
       const msg = result.data?.error?.message || result.data?.message || `paygate answered ${result.status}`;
-      req.session.flash = { type: 'warning', message: `${escapeHtml(SUBSCRIPTION_ACTIONS[action].title)} failed: ${escapeHtml(msg)}` };
+      req.session.flash = { type: 'warning', message: `${SUBSCRIPTION_ACTIONS[action].title} failed: ${msg}` };
     }
   } catch (err) {
-    req.session.flash = { type: 'warning', message: `${escapeHtml(SUBSCRIPTION_ACTIONS[req.params.action] ? SUBSCRIPTION_ACTIONS[req.params.action].title : 'Subscription action')} failed: ${escapeHtml(err.message)}` };
+    req.session.flash = { type: 'warning', message: `${SUBSCRIPTION_ACTIONS[req.params.action] ? SUBSCRIPTION_ACTIONS[req.params.action].title : 'Subscription action'} failed: ${err.message}` };
   }
   res.redirect(`/users/${encodeURIComponent(userId)}`);
 });
@@ -1725,15 +1794,15 @@ app.post('/users/:userId/gdpr-export', requireSuperAdmin, async (req, res) => {
   const { userId } = req.params;
   const appId = (req.body.appId || '').trim();
   try {
-    const result = await platformApi('POST', `/api/v1/apps/${encodeURIComponent(appId)}/users/${encodeURIComponent(userId)}/export`);
+    const result = await platformApi('POST', `/api/v1/apps/${encodeURIComponent(appId)}/users/${encodeURIComponent(userId)}/export`, undefined, { timeoutMs: EVERY_APP_MS });
     if (result.ok) {
       res.setHeader('Content-Type', 'application/json');
       res.setHeader('Content-Disposition', `attachment; filename="gdpr-export-${appId}-${userId}.json"`);
       return res.send(JSON.stringify(result.data, null, 2));
     }
-    req.session.flash = { type: 'warning', message: `Export failed: ${escapeHtml(result.data?.message || result.data?.error || 'unknown error')}` };
+    req.session.flash = { type: 'warning', message: `Export failed: ${result.data?.message || result.data?.error || 'unknown error'}` };
   } catch (err) {
-    req.session.flash = { type: 'warning', message: `Export failed: ${escapeHtml(err.message)}` };
+    req.session.flash = { type: 'warning', message: `Export failed: ${err.message}` };
   }
   res.redirect(`/users/${encodeURIComponent(userId)}`);
 });
@@ -1742,14 +1811,14 @@ app.post('/users/:userId/gdpr-delete', requireSuperAdmin, async (req, res) => {
   const { userId } = req.params;
   const appId = (req.body.appId || '').trim();
   try {
-    const result = await platformApi('POST', `/api/v1/apps/${encodeURIComponent(appId)}/users/${encodeURIComponent(userId)}/delete`);
+    const result = await platformApi('POST', `/api/v1/apps/${encodeURIComponent(appId)}/users/${encodeURIComponent(userId)}/delete`, deletionOrder(req.body), { timeoutMs: EVERY_APP_MS });
     if (result.ok) {
-      req.session.flash = { type: 'success', message: `User erased from ${escapeHtml(appId)} (App: ${escapeHtml(String(result.data?.appDeletion || 'n/a'))}, Keycloak: ${escapeHtml(String(result.data?.keycloakDeletion || 'n/a'))}).` };
+      req.session.flash = erasedFlash(`User erased from ${appId}`, userId, result.data);
       return res.redirect('/users');
     }
-    req.session.flash = { type: 'warning', message: `Erasure failed: ${escapeHtml(result.data?.message || result.data?.error || 'unknown error')}` };
+    req.session.flash = { type: 'warning', message: `Erasure failed: ${result.data?.message || result.data?.error || 'unknown error'}` };
   } catch (err) {
-    req.session.flash = { type: 'warning', message: `Erasure failed: ${escapeHtml(err.message)}` };
+    req.session.flash = { type: 'warning', message: `Erasure failed: ${err.message}` };
   }
   res.redirect(`/users/${encodeURIComponent(userId)}`);
 });
@@ -1889,7 +1958,7 @@ app.get('/apps/:appId/transactions', requireSuperAdmin, async (req, res) => {
         <td class="text-sm">${t.created_at ? new Date(t.created_at).toLocaleString() : '\u2014'}</td>
         <td style="color:#fff;">${escapeHtml(t.type)}</td>
         <td>${escapeHtml(t.description || '\u2014')}</td>
-        <td>${t.amount ? `${t.amount.value} ${escapeHtml(t.amount.currency || '')}` : '\u2014'}</td>
+        <td>${t.amount ? `${escapeHtml(String(t.amount.value))} ${escapeHtml(t.amount.currency || '')}` : '\u2014'}</td>
         <td><span class="badge badge-active">${escapeHtml(t.status)}</span></td>
         <td class="text-sm text-muted">${escapeHtml(t.user_id || '\u2014')}</td>
       </tr>
@@ -2171,7 +2240,7 @@ function licenseRootFlash(req, result, okMessage) {
   }
   const data = result.data || {};
   const message = (data.error && data.error.message) || data.message || data.error || `platform-api returned ${result.status}`;
-  req.session.flash = { type: 'warning', message: escapeHtml(String(message)) };
+  req.session.flash = { type: 'warning', message: String(message) };
 }
 
 // Another root. Deliberately the slow path: no shipped binary trusts it until
@@ -2187,7 +2256,7 @@ app.post('/settings/license-roots', requireSuperAdmin, async (req, res) => {
     );
   } catch (err) {
     console.error('Licence root create error:', err);
-    req.session.flash = { type: 'warning', message: `Error: ${escapeHtml(err.message)}` };
+    req.session.flash = { type: 'warning', message: `Error: ${err.message}` };
   }
   res.redirect('/settings');
 });
@@ -2200,7 +2269,7 @@ app.post('/settings/license-roots/:rootId/activate', requireSuperAdmin, async (r
     licenseRootFlash(req, result, 'Activated. Every licence issued from now on is signed with this root; licences already issued keep working.');
   } catch (err) {
     console.error('Licence root activate error:', err);
-    req.session.flash = { type: 'warning', message: `Error: ${escapeHtml(err.message)}` };
+    req.session.flash = { type: 'warning', message: `Error: ${err.message}` };
   }
   res.redirect('/settings');
 });
@@ -2219,7 +2288,7 @@ app.post('/settings/license-roots/:rootId/revoke', requireSuperAdmin, async (req
     );
   } catch (err) {
     console.error('Licence root revoke error:', err);
-    req.session.flash = { type: 'warning', message: `Error: ${escapeHtml(err.message)}` };
+    req.session.flash = { type: 'warning', message: `Error: ${err.message}` };
   }
   res.redirect('/settings');
 });
@@ -2240,7 +2309,7 @@ app.get('/settings/license-roots/:rootId/export', requireSuperAdmin, async (req,
     res.send(layout('Export licence root', licenseRootExportForm(root, null), req.session.user));
   } catch (err) {
     console.error('Licence root export form error:', err);
-    req.session.flash = { type: 'warning', message: `Error: ${escapeHtml(err.message)}` };
+    req.session.flash = { type: 'warning', message: `Error: ${err.message}` };
     res.redirect('/settings');
   }
 });
@@ -2263,7 +2332,7 @@ app.post('/settings/license-roots/:rootId/export', requireSuperAdmin, async (req
         ? listed.data.roots.find(r => r.root_id === rootId)
         : null;
       if (!root) {
-        req.session.flash = { type: 'warning', message: escapeHtml(String(message)) };
+        req.session.flash = { type: 'warning', message: String(message) };
         return res.redirect('/settings');
       }
       return res.status(403).send(layout('Export licence root', licenseRootExportForm(root, String(message)), req.session.user));
@@ -2292,7 +2361,7 @@ app.post('/settings/license-roots/:rootId/export', requireSuperAdmin, async (req
     res.send(`${body}\n`);
   } catch (err) {
     console.error('Licence root export error:', err);
-    req.session.flash = { type: 'warning', message: `Error: ${escapeHtml(err.message)}` };
+    req.session.flash = { type: 'warning', message: `Error: ${err.message}` };
     res.redirect('/settings');
   }
 });
@@ -2343,7 +2412,7 @@ app.post('/settings', requireSuperAdmin, async (req, res) => {
 app.post('/settings/sign-in-policy', requireSuperAdmin, async (req, res) => {
   const { update, errors } = parsePolicyForm(req.body || {});
   if (errors.length > 0) {
-    req.session.flash = { type: 'warning', message: `Sign-in policy not saved: ${escapeHtml(errors.join('; '))}` };
+    req.session.flash = { type: 'warning', message: `Sign-in policy not saved: ${errors.join('; ')}` };
     return res.redirect('/settings');
   }
   try {
@@ -2353,19 +2422,19 @@ app.post('/settings/sign-in-policy', requireSuperAdmin, async (req, res) => {
       const mfa = { off: 'no second factor', optional: 'second factor optional', required: 'second factor required' }[saved.mfa] || saved.mfa;
       req.session.flash = {
         type: 'success',
-        message: `Sign-in policy saved: ${escapeHtml(mfa)}, ` +
-          `${saved.bruteForce && saved.bruteForce.enabled ? `lockout after ${escapeHtml(String(saved.bruteForce.failureFactor))} failures` : 'no lockout'}, ` +
-          `sessions idle ${escapeHtml(String(Math.round((saved.sessions?.idleSeconds || 0) / 60)))} min / max ${escapeHtml(String(Math.round((saved.sessions?.maxSeconds || 0) / 3600)))} h.`,
+        message: `Sign-in policy saved: ${mfa}, ` +
+          `${saved.bruteForce && saved.bruteForce.enabled ? `lockout after ${saved.bruteForce.failureFactor} failures` : 'no lockout'}, ` +
+          `sessions idle ${Math.round((saved.sessions?.idleSeconds || 0) / 60)} min / max ${Math.round((saved.sessions?.maxSeconds || 0) / 3600)} h.`,
       };
     } else {
       const issues = result.data?.error?.details?.issues;
       const msg = Array.isArray(issues) && issues.length > 0
         ? issues.map((i) => `${(i.path || []).join('.')}: ${i.message}`).join('; ')
         : result.data?.error?.message || result.data?.message || `auth-gateway answered ${result.status}`;
-      req.session.flash = { type: 'warning', message: `Sign-in policy not saved: ${escapeHtml(msg)}` };
+      req.session.flash = { type: 'warning', message: `Sign-in policy not saved: ${msg}` };
     }
   } catch (err) {
-    req.session.flash = { type: 'warning', message: `Sign-in policy not saved: ${escapeHtml(err.message)}` };
+    req.session.flash = { type: 'warning', message: `Sign-in policy not saved: ${err.message}` };
   }
   res.redirect('/settings');
 });
@@ -2512,4 +2581,4 @@ async function main() {
 // Required by a test, the routes are there and nothing starts.
 if (require.main === module) main();
 
-module.exports = { app };
+module.exports = { app, sessions };

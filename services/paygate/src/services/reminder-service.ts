@@ -3,7 +3,7 @@ import { billingConfig, financialTransactions, licenses, subscriptions, webhookE
 import type { PaygateDb } from '@saas-stack/db';
 import type { Logger, MailTemplateKey } from '@saas-stack/shared';
 import type { PaygateConfig } from '../config.js';
-import { dateVars, daysUntil, type NotificationService } from './notification-service.js';
+import { dateVars, daysUntil, type NotificationService, type NotifyInput, type NotifyResult } from './notification-service.js';
 import { cancelPageUrl, planPageUrl } from './purchase-guard.js';
 import { declaredAmounts } from './tier-pricing.js';
 
@@ -69,6 +69,13 @@ export function renewalReminderDue(
 const BATCH_LIMIT = 500;
 
 /**
+ * How long the mails of one app may take in one pass. An app may name its own
+ * mail server, and all apps wait in one line: what is left of a slow one's
+ * comes with the next pass.
+ */
+const APP_TIME_MS = 5 * 60_000;
+
+/**
  * What replaces a provider payload once it has outlived its retention.
  *
  * Distinct from the GDPR erasure marker (`erased`) so a reader can tell a
@@ -88,6 +95,8 @@ export function retentionMarker(at: Date): Record<string, unknown> {
 export class ReminderService {
   private timer: NodeJS.Timeout | null = null;
   private running = false;
+  /** Milliseconds each app's mails have taken in this pass. */
+  private readonly spent = new Map<string, number>();
 
   constructor(
     private readonly db: PaygateDb,
@@ -98,6 +107,7 @@ export class ReminderService {
     private readonly appWebhooks?: { deliverDue(now: Date): Promise<number> },
     /** Google Play acknowledgements and voided purchases (order S17). */
     private readonly stores?: { sweep(now: Date): Promise<{ acknowledged: number; voided: number }> },
+    private readonly clock: () => number = Date.now,
   ) {}
 
   /**
@@ -137,6 +147,7 @@ export class ReminderService {
       return {};
     }
     this.running = true;
+    this.spent.clear();
     try {
       const retention = await this.sweepPayloadRetention(now);
       const sent = {
@@ -205,6 +216,20 @@ export class ReminderService {
     return { webhookPayloads: events.length, financialProviderData: transactions.length };
   }
 
+  /** One reminder, unless its app has used up its time in this pass. */
+  private async remind(input: NotifyInput): Promise<NotifyResult | 'postponed'> {
+    const before = this.spent.get(input.appId) ?? 0;
+    if (before >= APP_TIME_MS) return 'postponed';
+    const started = this.clock();
+    const result = await this.notifications.notify(input);
+    const after = before + this.clock() - started;
+    this.spent.set(input.appId, after);
+    if (after >= APP_TIME_MS) {
+      this.logger.error({ appId: input.appId }, "This app's mail server takes too long; the rest of its reminders wait for the next pass");
+    }
+    return result;
+  }
+
   /** A trial converting to a paid plan within TRIAL_ENDING_DAYS. */
   private async sweepTrialsEnding(now: Date): Promise<number> {
     const horizon = new Date(now.getTime() + this.config.TRIAL_ENDING_DAYS * 86_400_000);
@@ -230,7 +255,7 @@ export class ReminderService {
     for (const row of rows) {
       const endsAt = row.currentPeriodEnd;
       if (!endsAt) continue;
-      const result = await this.notifications.notify({
+      const result = await this.remind({
         key: 'trial.ending',
         appId: row.appId,
         userId: row.userId,
@@ -319,7 +344,7 @@ export class ReminderService {
       const amount = row.billingCycle === 'yearly' ? amounts.yearly : amounts.monthly;
       const currency = (tierRows[0]?.configData as { currency?: string } | undefined)?.currency ?? 'EUR';
 
-      const result = await this.notifications.notify({
+      const result = await this.remind({
         key: 'subscription.renewal_upcoming',
         appId: row.appId,
         userId: row.userId,
@@ -360,7 +385,7 @@ export class ReminderService {
 
     let sent = 0;
     for (const row of rows) {
-      const result = await this.notifications.notify({
+      const result = await this.remind({
         key: 'license.expiring',
         appId: row.appId,
         userId: row.userId,
@@ -406,7 +431,7 @@ export class ReminderService {
 
     let sent = 0;
     for (const row of rows) {
-      const result = await this.notifications.notify({
+      const result = await this.remind({
         key: 'license.grace_ending',
         appId: row.appId,
         userId: row.userId,

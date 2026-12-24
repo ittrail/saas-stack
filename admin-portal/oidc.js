@@ -38,6 +38,10 @@ const oidc = new OidcClient({
   // after this module is loaded, and a captured string would be '' forever.
   clientSecret: getClientSecret,
   redirectUri: REDIRECT_URI,
+  // Said, because the package would otherwise follow the discovery above to the
+  // gateway's token endpoint. That one is for registered apps; the portal
+  // exchanges and refreshes at the realm, outside the gateway's request limit.
+  tokenEndpoint: `${KEYCLOAK_URL}/realms/${REALM}/protocol/openid-connect/token`,
 });
 
 /**

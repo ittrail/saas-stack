@@ -112,10 +112,12 @@ def callback():
         # err.status carry the gateway's or the realm's own words — `access_denied`
         # with 403 is "registration is closed for this app", not a wrong password.
         return "Sign-in failed", 400 if err.code == "invalid_state" else 500
+    session.clear()  # nothing from before the sign-in stays; see "The session"
     session["user"] = result.user.as_dict()
     session["access_token"] = result.tokens.access_token  # what PayGate wants
     session["refresh_token"] = result.tokens.refresh_token
     session["id_token"] = result.tokens.id_token  # the logout hint
+    session["signed_in_at"] = time.time()
     return redirect(result.transaction.return_to or "/")
 
 
@@ -126,24 +128,18 @@ def logout():
     return redirect(url)  # not leave the user signed into your app
 ```
 
-Keeping the access token fresh, which is what PayGate calls need:
-
-```python
-from saas_stack_oidc import decode_jwt_payload, is_expiring
-
-payload = decode_jwt_payload(session.get("access_token"))  # an UNVERIFIED read of a
-if payload and is_expiring(payload, 30):  # token you only CARRY
-    tokens = oidc.refresh(session["refresh_token"])
-    session["access_token"] = tokens.access_token
-    session["refresh_token"] = tokens.refresh_token  # Keycloak rotates it
-```
-
 `create_authorization_request` mints `state`, `nonce` and a PKCE verifier and
 hands the triple to your store. Each answers a different attack: `state` binds
 the callback to this browser (CSRF), `nonce` binds the ID **token** to this login
 (replay of a token issued elsewhere), and PKCE binds the **code** to this client
 instance (a code stolen out of a redirect, a proxy log or a referer header is
 useless without the verifier, which never leaves the process).
+
+`return_to` may come from the request (`/auth/login?next=/invoices`). A link like that
+can be written by anybody, so `create_authorization_request` keeps it only when it is a
+path of your app, read the way a browser reads it; an address on your redirect URI's
+origin is taken for its path, and anything else becomes `/`. An app that keeps the path
+somewhere else calls `safe_return_to(path)` itself.
 
 ## The issuer split
 
@@ -168,8 +164,11 @@ was configured for (`issuer_mismatch`) — a mismatch would otherwise either rej
 every real token or accept one from the wrong realm.
 
 `discovery_url` takes **either the realm base or the full well-known URL** — the
-suffix is appended when it is missing, as in `sdk/go` and `sdk/dotnet`. Omit it
-entirely only when the app reaches Keycloak on the same URL the browser does.
+suffix is appended when it is missing, as in `sdk/go` and `sdk/dotnet`. Always set it.
+Without it the client asks the realm itself, and a sign-in that goes straight to the
+realm passes neither the consent gate nor the app's own rules, such as a closed
+registration; nothing fails, so nobody notices. The code is exchanged at the gateway
+that `discovery_url` names, unless `token_endpoint` says otherwise.
 
 Getting it wrong does not produce a clear error, it produces a **hang**: a
 discovery or JWKS fetch to a host this container cannot reach.
@@ -177,20 +176,82 @@ discovery or JWKS fetch to a host this container cannot reach.
 
 ## Storage: no framework is imposed
 
-The `state`/`nonce`/verifier triple lives behind a two-method
-`typing.Protocol`, so this package forces no web framework and no session
-library on anyone:
+The `state`/`nonce`/verifier triple belongs to **the browser that began the login**:
+the callback is a link, and a link can be sent to somebody else. If it finished there,
+that person would be working in the account of whoever began it. The triple lives
+behind a two-method `typing.Protocol`, so this package forces no web framework and no
+session library on anyone, and every store that comes with it holds the logins of one
+browser:
 
 ```python
 mapping_store(session)  # Flask, Django, or any MutableMapping
 mapping_store(request.session)  # Starlette / FastAPI SessionMiddleware
-MemoryTransactionStore()  # tests, and single-replica apps with no session
+
+# No session: a signed cookie per login. The secret has 32 characters or more and is
+# the same on every replica.
+store = CookieTransactionStore(SECRET, request.cookies)
+response = redirect(oidc.create_authorization_request(store).url)
+for cookie in store.cookies:  # at the login and at the callback, failed or not
+    response.set_cookie(**cookie)  # Flask, Django and Starlette take the same names
 ```
+
+`CookieTransactionStore` needs no memory and works across replicas. Its cookies are
+`HttpOnly`, `Secure`, `SameSite=Lax`, end with the callback or after ten minutes, and
+carry the `__Host-` prefix, so no other host of your domain can set one. Over plain
+http, in development, pass `secure=False`.
+
+`MemoryTransactionStore` is for tests and for an app of one instance. It has to be told
+which browser it is serving: `logins.for_browser(session_id)`.
 
 `MappingTransactionStore` stores the transaction as a plain JSON-safe dict, so a
 cookie-backed session works unchanged. Roll your own by implementing `put` and
-`take` — and make `take` **destructive**: a transaction that can be read twice is
-a transaction that can be replayed.
+`take`: make `take` **destructive**, because a transaction that can be read twice is a
+transaction that can be replayed, and key it by the browser, from a cookie, never by the
+`state` alone.
+
+### The session
+
+What the callback gives you goes into **your** session, and three rules make it a safe one:
+
+- **A new session at every sign-in**: `session.clear()` where the session is the cookie
+  (Flask), `request.session.cycle_key()` after it in Django, your library's own call
+  otherwise. An id that was in the browser before may have been put there by somebody
+  who knows it.
+- **Keep the tokens on the server.** Flask's default session is a cookie that is signed
+  and not encrypted: the tokens in the example above can be read in the browser, and
+  they are larger than a cookie may be. Use a server-side session (Flask-Session,
+  Django's database or cache session), or keep an id in the cookie and the rest in a
+  store of yours, as `example/app.py` does.
+- **Ask the realm again, and have an end.** The stack cannot reach into your session: a
+  person who was suspended or deleted, or who signed out everywhere, stays signed in to
+  your app until it asks. So exchange the refresh token when the access token has ended.
+  The answer `invalid_grant` means the session is over; end yours. A `429`, a timeout or a
+  `5xx` is no answer; keep the session and ask again. And whatever happens, end it after
+  ten hours, which is how long the realm keeps its own.
+
+```python
+from saas_stack_oidc import decode_jwt_payload, is_expiring
+
+
+def still_signed_in(session) -> bool:
+    """Asked at the start of every request."""
+    if time.time() - session["signed_in_at"] > 10 * 3600:
+        return False
+    payload = decode_jwt_payload(session["access_token"])  # an UNVERIFIED read of a
+    if not payload or not is_expiring(payload, 30):  # token you only CARRY
+        return True
+    try:
+        tokens = oidc.refresh(session["refresh_token"])
+    except OidcError as err:
+        # No answer is no refusal, for at most an hour.
+        return err.oauth_error != "invalid_grant" and not is_expiring(payload, -3600)
+    session["access_token"] = tokens.access_token  # fresh, for the PayGate calls
+    session["refresh_token"] = tokens.refresh_token  # Keycloak rotates it
+    return True
+```
+
+This costs one request to the token endpoint per active session and five minutes (the
+realm's default lifetime of an access token), and nothing for a session that is not used.
 
 ## Self-registration
 
@@ -437,7 +498,7 @@ cache. `register_in_background` runs on a daemon thread and swallows everything;
 `RegistrationResult` is a frozen dataclass, so the object handed to `on_success`
 can be read from anywhere. `MemoryTransactionStore` is process-local — a login
 started on one worker cannot be finished on another, which is what
-`mapping_store(session)` is for. Nothing here is fork-safe by itself: build the
+`mapping_store(session)` and `CookieTransactionStore` are for. Nothing here is fork-safe by itself: build the
 client after the fork (or accept that each worker warms its own cache), and give
 each worker its own `requests.Session`.
 
@@ -501,14 +562,6 @@ package exists to avoid.
 - **Async.** Everything here is synchronous `requests`. An `httpx`-based
   `AsyncOidcClient` is a mechanical addition — the verification half is
   CPU-bound and unchanged — but it is not written.
-- **`gdpr` and `theme` blocks** in the declaration. Both are app-owned and the
-  platform API accepts them; they are simply not modelled *here* yet. This is a
-  gap in this SDK, not a rule of the family: `sdk/go` models both
-  (`ThemeDeclaration`, `GDPRDeclaration`) and `sdk/dotnet` models the theme.
-  A theme is per-app — in shared-realm mode the stack stores it on the app's own
-  OIDC client — so declaring one changes nothing another app sees. Convergence
-  merges, so until they are modelled, an app that sets them through the admin
-  portal keeps them.
 - **Back-channel logout** (the realm calling the app to end a session).
 
 ## Siblings
@@ -529,7 +582,6 @@ What is not:
 | Config validation error | `ValueError` | `invalid_declaration` (registrar) / `TypeError` (client) | `invalid_config` | `SaasStackErrorCode.InvalidOptions` |
 | Registration failure | `RegistrationError` — a separate type, **not** an `OidcError`, and so not caught by `except OidcError` | `OidcError('registration_failed')` | `*stack.Error` `registration_failed` | `RegistrationOutcome.Error`, not an exception |
 | Secret from a background registration | your callable, filled by `on_success` | `clientSecret()` **awaits** the registration | `bg.ClientSecret()` returns `""` at once | `StackClientSecretProvider.GetAsync` waits, bounded |
-| Theme / GDPR blocks | neither | neither | both | theme only |
 | Back-channel timeout | `timeout_seconds`, 10 s | `timeoutMs`, 10 s | your own `http.Client` (none by default) | the handler's `BackchannelTimeout` |
 
 The one to watch is the second row: a `try/except OidcError` around a

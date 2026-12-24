@@ -18,21 +18,23 @@
  *   STACK_APP_ID        the permanent app identifier   node-sdk-example
  *   STACK_APP_URL       this app's public origin       http://localhost:8098
  *   STACK_ISSUER        the realm as the BROWSER sees it
- *   STACK_DISCOVERY_URL where THIS PROCESS fetches discovery, when different
+ *   STACK_DISCOVERY_URL where THIS PROCESS fetches discovery; the gateway's
  *   PLATFORM_URL        the platform API
  *   PLATFORM_ADMIN_KEY  the operator's key — required to self-register
- *   AUTH_GATEWAY_URL    optional; routes the code exchange through the gateway,
- *                       which is what stamps `app_access_<appId>`
+ *   AUTH_GATEWAY_URL    the auth gateway: discovery and the code exchange go
+ *                       through it, and with them the app's rules for a sign-in
  */
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 
+import { isExpiring } from '../src/claims.js';
 import { OidcClient } from '../src/client.js';
+import { decodeJwtPayload } from '../src/jws.js';
 import { Registrar } from '../src/registration.js';
-import { MemoryTransactionStore } from '../src/store.js';
+import { cookieStore } from '../src/store.js';
 import { accountUrl, planUrl } from '../src/urls.js';
 import { isOidcError } from '../src/errors.js';
-import type { StackUser } from '../src/types.js';
+import type { StackUser, TransactionStore } from '../src/types.js';
 
 const env = (key: string, fallback = ''): string => process.env[key]?.trim() || fallback;
 
@@ -48,7 +50,10 @@ const platformUrl = env('PLATFORM_URL', 'http://platform.saas-stack.saas.localte
 const adminKey = env('PLATFORM_ADMIN_KEY');
 const appKey = env('SAAS_STACK_APP_KEY');
 const gatewayUrl = env('AUTH_GATEWAY_URL', 'http://auth-gw.saas-stack.saas.localtest.me:8080').replace(/\/$/, '');
-const discoveryUrl = env('STACK_DISCOVERY_URL') || undefined;
+const discoveryUrl = env(
+  'STACK_DISCOVERY_URL',
+  `${gatewayUrl}/api/v1/${encodeURIComponent(appId)}/.well-known/openid-configuration`,
+);
 const port = Number(env('PORT', new URL(appUrl).port || '8098'));
 
 const callbackUri = `${appUrl}/auth/callback`;
@@ -105,10 +110,10 @@ if (!registration) {
 const client = new OidcClient({
   // What the BROWSER sees, and therefore the `iss` on every token.
   issuer,
-  // What THIS PROCESS can reach, when that is different. Keycloak answers over
-  // the internal address with front-channel URLs on its public hostname and
-  // back-channel URLs on the address it was asked over, so one document gives
-  // both halves correctly.
+  // The gateway's discovery, over an address THIS PROCESS can reach. It names
+  // the gateway as the authorization endpoint, so every sign-in passes the
+  // consent gate, and the code is exchanged there too: that is where the app's
+  // registration rules are checked and `app_access_<appId>` is stamped.
   discoveryUrl,
   clientId: env('STACK_CLIENT_ID', `${appId}-app`),
   // The secret is LEARNED from the registration, after this object is built —
@@ -117,24 +122,28 @@ const client = new OidcClient({
   // for the secret instead of failing with `unauthorized_client`.
   clientSecret: registration ? registration.clientSecret : env('STACK_CLIENT_SECRET'),
   redirectUri: callbackUri,
-  // Send the exchange through the gateway, which enforces per-app registration
-  // and stamps `app_access_<appId>` into the token.
-  tokenEndpoint: gatewayUrl
-    ? `${gatewayUrl}/api/v1/${encodeURIComponent(appId)}/protocol/openid-connect/token`
-    : undefined,
 });
 
 // ── 3. Sessions ──────────────────────────────────────────────────────────────
 //
 // A cookie and a Map. A real app has a session library; the SDK cares about
 // neither, which is the point of TransactionStore being two methods.
+//
+// A session exists only for somebody who has signed in, and gets its id at that
+// moment: an id that was in the browser before the sign-in is never taken over,
+// because somebody else may have put it there. Until then the login lives in a
+// signed cookie of its own. An app whose session library starts one for every
+// visitor passes objectStore(req.session) instead, and gives the session a new
+// id at the callback (`req.session.regenerate` in express-session).
 
 interface Session {
-  user?: StackUser;
+  user: StackUser;
+  signedInAt: number;
+  accessToken: string;
+  refreshToken?: string;
   idToken?: string;
   appAccess: string[];
   realmRoles: string[];
-  transactions: MemoryTransactionStore;
 }
 
 const SESSION_COOKIE = 'nodesdk_session';
@@ -147,17 +156,58 @@ function readCookie(req: IncomingMessage, name: string): string | undefined {
     .find(([key]) => key === name)?.[1];
 }
 
-function session(req: IncomingMessage, res: ServerResponse): Session {
-  const existing = readCookie(req, SESSION_COOKIE);
-  if (existing && sessions.has(existing)) return sessions.get(existing)!;
+const overHttps = appUrl.startsWith('https://');
+// A real app has a secret of its own, the same on every replica.
+const secret = env('SESSION_SECRET', randomBytes(32).toString('hex'));
+
+/** Where this browser keeps its logins between the redirect and the callback. */
+function logins(req: IncomingMessage, res: ServerResponse): TransactionStore {
+  return cookieStore({
+    secret,
+    cookies: req.headers.cookie,
+    setCookie: (cookie) => res.appendHeader('set-cookie', cookie),
+    secure: overHttps,
+  });
+}
+
+function startSession(req: IncomingMessage, res: ServerResponse, session: Session): void {
+  endSession(req);
   const id = randomUUID();
-  const fresh: Session = { appAccess: [], realmRoles: [], transactions: new MemoryTransactionStore() };
-  sessions.set(id, fresh);
-  res.setHeader(
-    'set-cookie',
-    `${SESSION_COOKIE}=${id}; Path=/; HttpOnly; SameSite=Lax${appUrl.startsWith('https://') ? '; Secure' : ''}`,
-  );
-  return fresh;
+  sessions.set(id, session);
+  res.appendHeader('set-cookie', `${SESSION_COOKIE}=${id}; Path=/; HttpOnly; SameSite=Lax${overHttps ? '; Secure' : ''}`);
+}
+
+function endSession(req: IncomingMessage): void {
+  sessions.delete(readCookie(req, SESSION_COOKIE) ?? '');
+}
+
+/**
+ * The session of this request, if the person may still be signed in.
+ *
+ * The stack cannot end a session that lives here, so the app asks: with the
+ * refresh token, whenever the access token has ended. `invalid_grant` is the
+ * realm's answer for a session that is over, after a sign-out elsewhere, a
+ * suspension or a deletion. Anything else is no answer, and the session goes on.
+ */
+async function currentSession(req: IncomingMessage): Promise<Session | undefined> {
+  const sess = sessions.get(readCookie(req, SESSION_COOKIE) ?? '');
+  if (!sess) return undefined;
+  // An unverified read of a token this app only carries.
+  const payload = decodeJwtPayload(sess.accessToken);
+  let over = Date.now() - sess.signedInAt > 10 * 3600_000;
+  if (!over && payload && sess.refreshToken && isExpiring(payload, 30)) {
+    try {
+      const tokens = await client.refresh(sess.refreshToken);
+      sess.accessToken = tokens.access_token;
+      sess.refreshToken = tokens.refresh_token ?? sess.refreshToken;
+      sess.idToken = tokens.id_token ?? sess.idToken;
+    } catch (err: unknown) {
+      over = (isOidcError(err) && err.oauthError === 'invalid_grant') || isExpiring(payload, -3600);
+    }
+  }
+  if (!over) return sess;
+  endSession(req);
+  return undefined;
 }
 
 function html(res: ServerResponse, status: number, body: string): void {
@@ -174,10 +224,12 @@ function escape(value: unknown): string {
 const server = createServer((req, res) => {
   void (async () => {
     const url = new URL(req.url ?? '/', appUrl);
-    const sess = session(req, res);
+    const sess = await currentSession(req);
 
     if (url.pathname === '/auth/login') {
-      const request = await client.createAuthorizationRequest(sess.transactions, { returnTo: '/' });
+      const request = await client.createAuthorizationRequest(logins(req, res), {
+        returnTo: url.searchParams.get('returnTo') ?? '/',
+      });
       res.writeHead(302, { location: request.url });
       res.end();
       return;
@@ -185,17 +237,20 @@ const server = createServer((req, res) => {
 
     if (url.pathname === '/auth/callback') {
       try {
-        const result = await client.handleCallback(sess.transactions, url.searchParams);
-        sess.user = result.user;
-        sess.idToken = result.tokens.id_token;
-        sess.appAccess = Object.keys(result.claims)
-          .filter((claim) => claim.startsWith('app_access_'))
-          .map((claim) => `${claim}=${String(result.claims[claim])}`);
-        sess.realmRoles = (result.claims.realm_access as { roles?: string[] } | undefined)?.roles ?? [];
-        // The SDK never redirects to returnTo; validate it first. Anything that
-        // is not a same-site path is an open redirect waiting to happen.
-        const to = result.transaction.returnTo;
-        res.writeHead(302, { location: to?.startsWith('/') && !to.startsWith('//') ? to : '/' });
+        const result = await client.handleCallback(logins(req, res), url.searchParams);
+        startSession(req, res, {
+          user: result.user,
+          signedInAt: Date.now(),
+          accessToken: result.tokens.access_token,
+          refreshToken: result.tokens.refresh_token,
+          idToken: result.tokens.id_token,
+          appAccess: Object.keys(result.claims)
+            .filter((claim) => claim.startsWith('app_access_'))
+            .map((claim) => `${claim}=${String(result.claims[claim])}`),
+          realmRoles: (result.claims.realm_access as { roles?: string[] } | undefined)?.roles ?? [],
+        });
+        // Always a path of this app: the SDK keeps nothing else.
+        res.writeHead(302, { location: result.transaction.returnTo ?? '/' });
         res.end();
       } catch (err: unknown) {
         // The CODE is what an app decides on — never the message.
@@ -210,17 +265,17 @@ const server = createServer((req, res) => {
     }
 
     if (url.pathname === '/auth/logout') {
-      const to = await client.logoutUrl({ postLogoutRedirectUri: `${appUrl}/`, idTokenHint: sess.idToken });
+      const to = await client.logoutUrl({ postLogoutRedirectUri: `${appUrl}/`, idTokenHint: sess?.idToken });
       // Destroy our own session FIRST: an IdP logout that fails must not leave
       // the user signed into this app.
-      sessions.delete(readCookie(req, SESSION_COOKIE) ?? '');
+      endSession(req);
       res.writeHead(302, { location: to });
       res.end();
       return;
     }
 
     if (url.pathname === '/me') {
-      if (!sess.user) {
+      if (!sess) {
         res.writeHead(401, { 'content-type': 'application/json' });
         res.end('{"error":"not signed in"}');
         return;
@@ -240,7 +295,7 @@ const server = createServer((req, res) => {
       'background:#14110d;color:#e8e2d8}a{color:#f0b429}dt{color:#8a8072;font-size:.85rem;margin-top:.6rem}' +
       'dd{margin:0;font-family:ui-monospace,monospace}code{background:#221d16;padding:.1rem .35rem;border-radius:.2rem}';
 
-    if (!sess.user) {
+    if (!sess) {
       html(
         res,
         200,

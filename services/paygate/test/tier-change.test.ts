@@ -68,6 +68,29 @@ describe('a change to a PRICED tier', () => {
     }
   });
 
+  it('waits until the running period is paid for: a paused subscription is resumed first, an open payment settled first', () => {
+    const refusal = (status: string) => {
+      try {
+        planTierChange({ ...proRow, status }, pricedTier, 'monthly', { allowPriceless: true });
+      } catch (err) {
+        return err instanceof AppError ? [err.statusCode, err.code] : err;
+      }
+      return null;
+    };
+    assert.deepEqual(refusal('paused'), [409, 'SUBSCRIPTION_PAUSED']);
+    for (const status of ['past_due', 'unpaid', 'incomplete']) {
+      assert.deepEqual(refusal(status), [409, 'PAYMENT_OUTSTANDING'], status);
+    }
+    assert.equal(refusal('trialing'), null);
+  });
+
+  it('a customer who is behind or paused can still be moved to a tier without a price', () => {
+    for (const status of ['paused', 'past_due']) {
+      const plan = planTierChange({ ...proRow, status }, pricelessTier, 'monthly', { allowPriceless: true });
+      assert.equal(plan.kind, 'priceless');
+    }
+  });
+
   it('is refused when the tier has no price for that cycle', () => {
     assert.throws(
       () => planTierChange(proRow, { configKey: 'studio', providerPriceIds: { monthly: 'price_m' } }, 'yearly', {}),
@@ -145,6 +168,18 @@ describe("the provider's later events for a detached subscription", () => {
     assert.equal(rowDetachedFrom(undefined, 'sub_live'), false);
     assert.equal(rowDetachedFrom({ providerSubscriptionId: null, cancelledAt: null }, 'sub_live'), false);
     assert.equal(rowDetachedFrom({ providerSubscriptionId: undefined, cancelledAt: undefined }, 'sub_live'), false);
+  });
+
+  it('leave a gift alone that is granted again on a row from before the mark: an old subscription has left only its id, or its customer', () => {
+    for (const traces of [
+      { providerCustomerId: null, detachedProviderSubscriptionId: 'sub_old' },
+      { providerCustomerId: 'cus_1', detachedProviderSubscriptionId: null },
+    ]) {
+      const again = planTierChange({ ...freeRow, tier: 'admin', cancelledAt: null, ...traces }, pricelessTier, 'monthly', { allowPriceless: true });
+      assert.ok(again.kind === 'priceless' && again.row.cancelledAt instanceof Date, JSON.stringify(traces));
+      assert.equal(again.cancelProvider, null);
+      assert.equal(rowDetachedFrom({ providerSubscriptionId: null, cancelledAt: again.row.cancelledAt }, 'sub_old'), true);
+    }
   });
 
   it('does not mark a row that had no provider subscription to detach from', () => {

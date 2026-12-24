@@ -20,7 +20,7 @@ const BOUND = {
 };
 const UNBOUND = { ...BOUND, cluster_id: null, cluster_bound_at: null };
 
-function harness({ license = BOUND, release = { ok: true, status: 200, data: { data: { released: true, previous_cluster_id: 'abcdef0123456789' } } } } = {}) {
+function harness({ license = BOUND, readStatus = license ? 200 : 404, release = { ok: true, status: 200, data: { data: { released: true, previous_cluster_id: 'abcdef0123456789' } } } } = {}) {
   const routes = new Map();
   const calls = [];
   const app = { get: (p, ...h) => routes.set(`GET ${p}`, h), post: (p, ...h) => routes.set(`POST ${p}`, h) };
@@ -30,7 +30,7 @@ function harness({ license = BOUND, release = { ok: true, status: 200, data: { d
     paygateApi: async (method, path, body) => {
       calls.push({ method, path, body });
       if (path.endsWith('/release')) return release;
-      return license ? { ok: true, status: 200, data: { data: license } } : { ok: false, status: 404, data: {} };
+      return { ok: readStatus === 200, status: readStatus, data: readStatus === 200 ? { data: license } : {} };
     },
     authGatewayApi: async (_m, path) => (path.includes('/internal/users/')
       ? { ok: true, data: { data: { email: 'holder@example.test' } } }
@@ -98,6 +98,18 @@ describe('the holder page', () => {
     const { call } = harness({ license: null });
     const { out } = await call('GET', '/apps/:appId/license', { params });
     assert.equal(out.status, 404);
+  });
+
+  it('says "try again" when PayGate does not answer, not that there is no licence', async () => {
+    for (const readStatus of [401, 429, 500, 503]) {
+      const { call } = harness({ readStatus });
+      for (const path of ['/apps/:appId/license', '/apps/:appId/license/release']) {
+        const { out } = await call('GET', path, { params, query: { lang: 'de' } });
+        assert.equal(out.status, 503, `${path} on ${readStatus}`);
+        assert.match(out.body, /gleich noch einmal/);
+        assert.doesNotMatch(out.body, /Hier gibt es keine Lizenz/);
+      }
+    }
   });
 
   it('reads the SESSION\'s licence, whatever the request carries', async () => {

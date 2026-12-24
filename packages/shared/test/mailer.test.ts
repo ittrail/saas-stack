@@ -12,12 +12,14 @@ import assert from 'node:assert/strict';
 import net from 'node:net';
 import { describe, it } from 'node:test';
 import type { Logger } from '../src/logger.js';
-import { createMailer, SmtpTlsRequiredError } from '../src/mailer.js';
+import { buildMessage, createMailer, SmtpTlsRequiredError } from '../src/mailer.js';
+
+const MAIL = { to: 'max@example.test', subject: 'Hello', text: 'Hello' };
 
 const silentLogger = { info: () => {}, warn: () => {}, error: () => {}, debug: () => {} } as unknown as Logger;
 
 /** A relay that speaks just enough SMTP, and never offers STARTTLS. */
-function plaintextRelay() {
+function plaintextRelay(offers = '') {
   const received: string[] = [];
   const server = net.createServer((socket) => {
     // The client tears the socket down right after QUIT; a reset here is
@@ -40,7 +42,7 @@ function plaintextRelay() {
         return;
       }
       received.push(line.trim());
-      if (line.startsWith('EHLO')) socket.write('250-relay.test\r\n250-SIZE 1000000\r\n250 8BITMIME\r\n');
+      if (line.startsWith('EHLO')) socket.write(`250-relay.test\r\n${offers}250-SIZE 1000000\r\n250 8BITMIME\r\n`);
       else if (line.startsWith('AUTH')) socket.write('334 VXNlcm5hbWU6\r\n');
       else if (line.startsWith('MAIL FROM')) socket.write('250 ok\r\n');
       else if (line.startsWith('RCPT TO')) socket.write('250 ok\r\n');
@@ -103,6 +105,42 @@ describe('a relay that does not offer STARTTLS', () => {
   });
 });
 
+describe('a recipient whose address is not plain ASCII', () => {
+  const sent = async (to: string, offers = '') => {
+    const relay = plaintextRelay(offers);
+    await relay.start();
+    try {
+      await createMailer({ host: '127.0.0.1', port: relay.port, secure: false, requireTls: false, from: 'from@example.test' }, silentLogger).send({ ...mail, to });
+      return relay.received.filter((line) => /^(MAIL|RCPT)/.test(line));
+    } finally {
+      await relay.stop();
+    }
+  };
+
+  it('is written to at the ASCII form of the domain, which every relay knows', async () => {
+    assert.deepEqual(await sent('ada@bücher.example'), ['MAIL FROM:<from@example.test>', 'RCPT TO:<ada@xn--bcher-kva.example>']);
+  });
+
+  it('is announced to a relay that takes such mailbox names', async () => {
+    assert.deepEqual(await sent('jörg@example.org', '250-SMTPUTF8\r\n'), ['MAIL FROM:<from@example.test> SMTPUTF8', 'RCPT TO:<jörg@example.org>']);
+    assert.deepEqual(await sent('jörg@example.org'), ['MAIL FROM:<from@example.test>', 'RCPT TO:<jörg@example.org>']);
+    assert.deepEqual(await sent('ada@example.org', '250-SMTPUTF8\r\n'), ['MAIL FROM:<from@example.test>', 'RCPT TO:<ada@example.org>']);
+  });
+});
+
+describe('the name a mail is sent under', () => {
+  const from = (name: string) => /^From: (.*)$/m.exec(buildMessage({ to: 'a@example.org', subject: 's', text: 't' }, { address: 'ops@example.com', name }, '<1@x>'))![1].trim();
+
+  it('is a name, whatever it holds: the address is the transport\'s', () => {
+    assert.equal(from('My App'), 'My App <ops@example.com>');
+    assert.equal(from('Someone <service@example.net>, x'), '"Someone <service@example.net>, x" <ops@example.com>');
+    assert.equal(from('say "hi" \\ now'), '"say \\"hi\\" \\\\ now" <ops@example.com>');
+    assert.equal(from('Shop, Inc.'), '"Shop, Inc." <ops@example.com>');
+    assert.match(from('Übung <x@example.net>'), /^=\?UTF-8\?B\?[A-Za-z0-9+/=]+\?= <ops@example\.com>$/);
+    assert.equal(from('=?UTF-8?Q?x?='), '"=?UTF-8?Q?x?=" <ops@example.com>');
+  });
+});
+
 describe('a mail with attachments (order S22)', () => {
   it('is multipart/mixed around the alternative body, each file base64 with its name', async () => {
     const { buildMessage } = await import('../src/mailer.js');
@@ -139,5 +177,26 @@ describe('a mail with attachments (order S22)', () => {
     const raw = buildMessage({ to: 'a@b.c', subject: 's', text: 't', html: '<p>t</p>' }, { address: 'n@b.c' }, '<id@x>');
     assert.match(raw.split('\r\n\r\n')[0], /Content-Type: multipart\/alternative/);
     assert.doesNotMatch(raw, /multipart\/mixed/);
+  });
+});
+
+describe('a transport that may only reach a public address (publicOnly)', () => {
+  it('opens no connection to an address inside the network, by number or by name', async (t) => {
+    const relay = plaintextRelay();
+    await relay.start();
+    t.after(() => relay.stop());
+    for (const host of ['127.0.0.1', '::1', '[::1]', 'localhost', '10.0.0.5', 'mail.internal']) {
+      const mailer = createMailer({ host, port: relay.port, secure: false, requireTls: false, from: 'app@example.test', publicOnly: true }, silentLogger);
+      await assert.rejects(mailer.send(MAIL), /disallowed/, host);
+    }
+    assert.ok(!relay.received.some((line) => line.startsWith('EHLO')), 'the relay was greeted');
+  });
+
+  it('is asked for, never assumed: the operator\'s own relay may stand in the same network', async (t) => {
+    const relay = plaintextRelay();
+    await relay.start();
+    t.after(() => relay.stop());
+    await createMailer({ host: '127.0.0.1', port: relay.port, secure: false, requireTls: false, from: 'app@example.test' }, silentLogger).send(MAIL);
+    assert.ok(relay.received.includes('<message>'));
   });
 });

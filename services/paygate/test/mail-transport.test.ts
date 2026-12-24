@@ -69,7 +69,7 @@ describe("an app's declared transport", () => {
     const relay = plaintextRelay();
     await relay.start();
     try {
-      const registry = new AppMailerRegistry(neverUsed, '', silentLogger);
+      const registry = new AppMailerRegistry(neverUsed, '', silentLogger, { allowPrivate: true });
       const resolved = registry.resolve('app-a', {
         host: '127.0.0.1', port: relay.port, secure: false, requireTls: false, from: 'app@example.test',
       });
@@ -82,6 +82,15 @@ describe("an app's declared transport", () => {
     }
   });
 
+  it('is reached at a public address only, unless the operator allows others', async () => {
+    const resolved = new AppMailerRegistry(neverUsed, '', silentLogger).resolve('app-c', {
+      host: '127.0.0.1', port: 25, secure: false, requireTls: false, from: 'app@example.test',
+    });
+    assert.equal(resolved.kind, 'app');
+    if (resolved.kind !== 'app') return;
+    await assert.rejects(resolved.mailer.send(mail), /disallowed.*APP_SMTP_ALLOW_PRIVATE/);
+  });
+
   it('is refused at a plaintext relay when the app did not say so, whatever the stack relay allows', async () => {
     const relay = plaintextRelay();
     await relay.start();
@@ -91,7 +100,7 @@ describe("an app's declared transport", () => {
     // transport, which is reached across the internet.
     process.env.MAIL_SMTP_REQUIRE_TLS = 'false';
     try {
-      const registry = new AppMailerRegistry(neverUsed, '', silentLogger);
+      const registry = new AppMailerRegistry(neverUsed, '', silentLogger, { allowPrivate: true });
       const resolved = registry.resolve('app-b', {
         host: '127.0.0.1', port: relay.port, secure: false, from: 'app@example.test',
       });

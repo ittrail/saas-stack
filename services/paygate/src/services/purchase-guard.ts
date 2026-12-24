@@ -26,9 +26,23 @@ export interface SubscriptionView {
   providerSubscriptionId: string | null | undefined;
 }
 
-/** A provider subscription that still bills — including one set to end, and one past due. */
+/** A provider subscription that is not over — including one set to end, one past due and a paused one. */
 export function hasLiveProviderSubscription(sub: SubscriptionView): boolean {
   return Boolean(sub.providerSubscriptionId) && !OVER.has(sub.status);
+}
+
+/**
+ * Statuses in which the customer HAS what the subscription sells. `past_due`
+ * is one of them: the provider is still retrying the payment. A paused
+ * subscription is not (nobody pays for it until it is resumed), nor is one
+ * whose first payment never went through (`incomplete`) or whose retries are
+ * used up (`unpaid`).
+ */
+const GIVES_ITS_TIER = new Set(['active', 'trialing', 'past_due']);
+
+/** A provider subscription that unlocks its tier now. Narrower than `hasLiveProviderSubscription`. */
+export function givesPaidTier(sub: SubscriptionView): boolean {
+  return Boolean(sub.providerSubscriptionId) && GIVES_ITS_TIER.has(sub.status);
 }
 
 /**

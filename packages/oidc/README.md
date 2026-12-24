@@ -106,19 +106,23 @@ app.get('/auth/login', async (req, res) => {
 app.get('/auth/callback', async (req, res) => {
   try {
     const result = await oidc.handleCallback(objectStore(req.session), req.query);
+    // A NEW session for the person who has just signed in.
+    await new Promise<void>((done, failed) => req.session.regenerate((err) => (err ? failed(err) : done())));
     req.session.user = result.user;                       // sub, email, name, …
     req.session.accessToken = result.tokens.access_token; // what PayGate wants
     req.session.refreshToken = result.tokens.refresh_token;
     req.session.idToken = result.tokens.id_token;         // the logout hint
-    res.redirect(result.transaction.returnTo ?? '/');
+    req.session.signedInAt = Date.now();                  // see "The session"
+    res.redirect(result.transaction.returnTo ?? '/');     // a path of your app, always
   } catch (err) {
     if (!isOidcError(err)) throw err;
     // Decide on the CODE, never on the message.
     if (err.code === 'invalid_state') return res.status(400).send('This sign-in link is stale. Start again.');
     if (err.code === 'token_request_failed') {
       // `access_denied` + 403 from the gateway means registration is closed for
-      // your app — not that the user typed the wrong password.
-      return res.status(403).send(err.oauthErrorDescription ?? 'Sign-in refused');
+      // your app — not that the user typed the wrong password. Its sentence is
+      // text, so it is sent as text: Express sends a bare string as HTML.
+      return res.status(403).type('text').send(err.oauthErrorDescription ?? 'Sign-in refused');
     }
     return res.status(500).send('Sign-in failed');
   }
@@ -137,39 +141,90 @@ anything else and then ends nothing.
 
 `handleCallback` consumes the transaction, checks `state`, exchanges the code
 with the PKCE verifier, and validates the ID token. `returnTo` comes back on
-`result.transaction`; the package never redirects to it, because only your app
-knows what a safe destination looks like.
+`result.transaction`; the package never redirects to it itself.
 
-Keeping the access token fresh, which is what PayGate calls need:
-
-```ts
-const payload = decodeJwtPayload(req.session.accessToken); // an UNVERIFIED read of a
-if (isExpiring(payload, 30)) {                             // token you only CARRY
-  const t = await oidc.refresh(req.session.refreshToken);
-  req.session.accessToken = t.access_token;
-  req.session.refreshToken = t.refresh_token;              // Keycloak rotates it
-}
-```
-
-`decodeJwtPayload` verifies nothing and must never be used on a token that
-arrived from a user. It exists for the one honest case above.
+`returnTo` may come from the request (`/auth/login?next=/invoices`). A link like
+that can be written by anybody, so `createAuthorizationRequest` keeps it only when
+it is a path of your app, read the way a browser reads it; an address on your
+redirect URI's origin is taken for its path, and anything else becomes `/`. An app
+that keeps the path somewhere else calls `safeReturnTo(path)` itself.
 
 ### Where the transaction lives
 
 `state`, `nonce` and the PKCE verifier are one-shot secrets that must survive the
-round trip to the IdP and no longer. `TransactionStore` is two methods, so you
-back it with whatever you already have:
+round trip to the IdP and no longer. And they belong to **the browser that began the
+login**: the callback is a link, and a link can be sent to somebody else. If it
+finished there, that person would be working in the account of whoever began it.
+`TransactionStore` is two methods, and every store that comes with the package holds
+the logins of one browser:
 
 ```ts
-objectStore(req.session)          // a session you already have
-new MemoryTransactionStore()      // tests, and single-replica apps with no session
+objectStore(req.session)                       // the session you already have
+
+cookieStore({                                  // no session: a signed cookie per login
+  secret: process.env.SESSION_SECRET,          // 32 characters or more, the same on every replica
+  cookies: req.headers.cookie,
+  setCookie: (cookie) => res.append('Set-Cookie', cookie),
+})
 ```
 
+`cookieStore` needs no memory and works across replicas. Its cookies are `HttpOnly`,
+`Secure`, `SameSite=Lax`, end with the callback or after ten minutes, and carry the
+`__Host-` prefix, so no other host of your domain can set one. Over plain http, in
+development, pass `secure: false`. Call it before the response is sent, at the login and
+at the callback.
+
+`MemoryTransactionStore` is for tests and for an app of one instance. It has to be told
+which browser it is serving: `logins.forBrowser(sessionId)`.
+
 `take` is destructive and must stay that way: a transaction that can be read
-twice is a transaction that can be replayed. Both built-in stores consume the
-slot even when the state does not match, so a replayed callback finds nothing
-even if the first attempt failed. `MemoryTransactionStore` is process-local — a
-login started on one replica cannot be finished on another.
+twice is a transaction that can be replayed. A callback whose `state` is not one of
+this browser's logins is `invalid_state`, whatever else it carries, and leaves the logins
+in flight as they are. A store of your own, over Redis or a table, needs a key for the
+browser from a cookie, never the `state` alone.
+
+### The session
+
+What the callback gives you goes into **your** session, and three rules make it a safe one:
+
+- **A new session id at every sign-in** (`req.session.regenerate`, as above). An id
+  that was in the browser before may have been put there by somebody who knows it.
+- **Keep the tokens on the server.** A session library that puts the whole session into
+  the cookie hands them to the browser.
+- **Ask the realm again, and have an end.** The stack cannot reach into your session: a
+  person who was suspended or deleted, or who signed out everywhere, stays signed in to
+  your app until it asks. So exchange the refresh token when the access token has ended.
+  The answer `invalid_grant` means the session is over; end yours. A `429`, a timeout or a
+  `5xx` is no answer; keep the session and ask again. And whatever happens, end it after
+  ten hours, which is how long the realm keeps its own.
+
+```ts
+/** The signed-in user, asked for at the start of every request. */
+async function currentUser(req: Request): Promise<StackUser | undefined> {
+  const session = req.session;
+  if (!session.user || Date.now() - session.signedInAt > 10 * 3600_000) return undefined;
+
+  const payload = decodeJwtPayload(session.accessToken); // an UNVERIFIED read of a
+  if (!payload || !isExpiring(payload, 30)) return session.user; // token you only CARRY
+  try {
+    const t = await oidc.refresh(session.refreshToken);
+    session.accessToken = t.access_token;                // fresh, for the PayGate calls
+    session.refreshToken = t.refresh_token;              // Keycloak rotates it
+  } catch (err) {
+    if (isOidcError(err) && err.oauthError === 'invalid_grant') return undefined;
+    if (isExpiring(payload, -3600)) return undefined;    // no answer for an hour
+  }
+  return session.user;
+}
+```
+
+This costs one request to the token endpoint per active session and five minutes (the
+realm's default lifetime of an access token), and nothing for a session that is not used.
+The user's roles are those of the sign-in: read them from the new `t.id_token` if your app
+decides by them.
+
+`decodeJwtPayload` verifies nothing and must never be used on a token that
+arrived from a user. It exists for the one honest case above.
 
 ## The issuer split
 
@@ -210,8 +265,11 @@ Getting this wrong does not produce a clear error, it produces a **hang** — a
 JWKS fetch to a host this container cannot reach. `timeoutMs` (below) is what
 turns that into an error.
 
-Omit `discoveryUrl` only when your app reaches Keycloak on the same URL the
-browser does.
+Always set `discoveryUrl`. Without it the client asks the realm itself, and a sign-in
+that goes straight to the realm passes neither the consent gate nor the app's own
+rules, such as a closed registration; nothing fails, so nobody notices. The code is
+exchanged at the gateway that `discoveryUrl` names, unless `tokenEndpoint` says
+otherwise.
 
 ## Self-registration
 
@@ -417,7 +475,6 @@ They are **not** four spellings of one API. What actually differs:
 | Config validation error | `invalid_declaration` (registrar) / `TypeError` (client) | `invalid_config` | `ValueError` | `SaasStackErrorCode.InvalidOptions` |
 | Registration failure | `OidcError('registration_failed')` | `*stack.Error` `registration_failed` | `RegistrationError` (a separate type, not `OidcError`) | `RegistrationOutcome` with `Error`, not an exception |
 | Client secret from a background registration | `clientSecret()` **awaits** the registration | `bg.ClientSecret()` returns `""` immediately | your callable, filled by `on_success` | `StackClientSecretProvider.GetAsync` waits, bounded by `Timeout` |
-| Theme / GDPR blocks | not modelled | `ThemeDeclaration`, `GDPRDeclaration` | not modelled | `ThemeDeclaration` |
 | Back-channel timeout | `timeoutMs`, 10 s | your own `http.Client` (`http.DefaultClient` has none) | `timeout_seconds`, 10 s | the handler's `BackchannelTimeout` |
 
 `invalid_config` does not exist here and `invalid_declaration` does not exist in

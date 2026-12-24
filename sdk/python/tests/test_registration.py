@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import requests
 
 from saas_stack_oidc import (
     MAIL_LOCALES,
@@ -303,8 +304,6 @@ class RecordingSession:
         if self.raises:
             raise self.raises
         self.calls.append((url, json, headers))
-        import requests
-
         response = requests.Response()
         response.status_code = self.status
         response._content = __import__("json").dumps(self.body).encode()
@@ -385,6 +384,45 @@ def test_a_403_on_the_app_key_names_the_register_scope() -> None:
         StackRegistrationClient("https://platform.test", app_key="ssk_test_old", session=session).register(minimal())
 
 
+class StackAdapter(requests.adapters.BaseAdapter):
+    """The stack behind a real session, which checks headers as it does in production."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.sent: list[requests.PreparedRequest] = []
+
+    def send(self, request, **_: Any) -> requests.Response:
+        self.sent.append(request)
+        response = requests.Response()
+        response.status_code = 200
+        response._content = b"{}"
+        return response
+
+    def close(self) -> None:
+        pass
+
+
+@pytest.mark.parametrize("ending", ["\n", "\r\n", " "])
+def test_a_key_read_from_a_file_works_with_the_line_break_at_its_end(ending: str) -> None:
+    for which in ("app_key", "admin_key"):
+        session = requests.Session()
+        session.mount("https://", stack := StackAdapter())
+        key = f"ssk_test_made_up{ending}"
+        StackRegistrationClient("https://platform.test", **{which: key}, session=session).register(minimal())
+        assert stack.sent[0].headers["authorization"] == "Bearer ssk_test_made_up"
+
+
+@pytest.mark.parametrize(
+    "key", ["ssk_test_made\nup", "ssk_test_made\r\nx: up", "ssk_test_made up", "ssk_test_made\u20acup"]
+)
+def test_a_key_that_is_none_is_refused_without_repeating_it(key: str, caplog: pytest.LogCaptureFixture) -> None:
+    session = requests.Session()
+    session.mount("https://", StackAdapter())
+    register_in_background("https://platform.test", None, minimal(), app_key=key, session=session).join(10)
+    assert "key" in caplog.text
+    assert "made" not in caplog.text
+
+
 def test_the_declaration_carries_theme_gdpr_and_consents() -> None:
     payload = AppRegistration(
         app_id="demo",
@@ -394,6 +432,7 @@ def test_the_declaration_carries_theme_gdpr_and_consents() -> None:
         gdpr=Gdpr(
             delete_user_url="https://demo.example.test/gdpr/delete",
             export_user_data_url="https://demo.example.test/gdpr/export",
+            suspend_user_url="https://demo.example.test/gdpr/suspend",
             webhook_secret="s" * 40,
         ),
         consents=[
@@ -409,6 +448,7 @@ def test_the_declaration_carries_theme_gdpr_and_consents() -> None:
     assert payload["gdpr"] == {
         "deleteUserUrl": "https://demo.example.test/gdpr/delete",
         "exportUserDataUrl": "https://demo.example.test/gdpr/export",
+        "suspendUserUrl": "https://demo.example.test/gdpr/suspend",
         "webhookSecret": "s" * 40,
     }
     assert payload["consents"] == [
@@ -435,7 +475,12 @@ def test_an_empty_consents_list_reaches_the_stack_and_an_omitted_one_does_not() 
 def test_gdpr_and_consent_declarations_are_checked() -> None:
     base = BASE
     urls = GDPR_URLS
-    assert "webhookSecret" not in AppRegistration(**base, gdpr=Gdpr(**urls)).to_payload()["gdpr"]
+    assert AppRegistration(**base, gdpr=Gdpr(**urls)).to_payload()["gdpr"].keys() == {
+        "deleteUserUrl",
+        "exportUserDataUrl",
+    }
+    with pytest.raises(ValueError, match="suspend_user_url"):
+        AppRegistration(**base, gdpr=Gdpr(**urls, suspend_user_url="/relative")).to_payload()
     with pytest.raises(ValueError, match="at least 32"):
         AppRegistration(**base, gdpr=Gdpr(**urls, webhook_secret="short")).to_payload()
     with pytest.raises(ValueError, match="lowercase"):

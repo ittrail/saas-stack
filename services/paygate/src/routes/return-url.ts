@@ -1,4 +1,8 @@
+import { z } from 'zod';
 import { ValidationError } from '@saas-stack/shared';
+
+/** A page to send a customer to. `url()` alone takes every scheme, and not every one is a page. */
+export const pageUrl = z.string().url().refine((v) => originOf(v) !== undefined, { message: 'must be an absolute http(s) URL' });
 
 /**
  * WHERE THE PROVIDER'S PORTAL MAY SEND A CUSTOMER BACK TO.
@@ -11,16 +15,20 @@ import { ValidationError } from '@saas-stack/shared';
  * own account page — but only on an origin the stack already trusts for this
  * app: its declared web origins, the origins of its redirect URIs, its
  * registered domain, and the stack's own portal origin.
+ *
+ * The same holds for the two pages of a checkout (`field` says which one is
+ * meant) when a customer's browser names them: the stack's order page, on
+ * the host people sign in on, links to one of them.
  */
-export function assertReturnUrlAllowed(returnUrl: string, allowedOrigins: Iterable<string>): string {
+export function assertReturnUrlAllowed(returnUrl: string, allowedOrigins: Iterable<string>, field = 'return_url'): string {
   let parsed: URL;
   try {
     parsed = new URL(returnUrl);
   } catch {
-    throw new ValidationError('return_url must be an absolute http(s) URL', { return_url: returnUrl });
+    throw new ValidationError(`${field} must be an absolute http(s) URL`, { [field]: returnUrl });
   }
   if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
-    throw new ValidationError('return_url must be an absolute http(s) URL', { return_url: returnUrl });
+    throw new ValidationError(`${field} must be an absolute http(s) URL`, { [field]: returnUrl });
   }
 
   const allowed = new Set<string>();
@@ -31,8 +39,8 @@ export function assertReturnUrlAllowed(returnUrl: string, allowedOrigins: Iterab
 
   if (!allowed.has(parsed.origin)) {
     throw new ValidationError(
-      'return_url is not on an origin this app declared (auth.webOrigins, auth.redirectUris, its domain) or the stack itself',
-      { code: 'RETURN_URL_NOT_ALLOWED', return_url: returnUrl, origin: parsed.origin },
+      `${field} is not on an origin this app declared (auth.webOrigins, auth.redirectUris, its domain) or the stack itself`,
+      { code: 'RETURN_URL_NOT_ALLOWED', [field]: returnUrl, origin: parsed.origin },
     );
   }
   return parsed.toString();

@@ -1,9 +1,10 @@
 import crypto from 'node:crypto';
 import type { FastifyRequest, FastifyReply } from 'fastify';
-import { eq, and, isNull } from 'drizzle-orm';
+import { eq, and, isNull, lt, or } from 'drizzle-orm';
 import { createRemoteJWKSet, jwtVerify } from 'jose';
 import { apiKeys, apps } from '@saas-stack/db';
 import { hashApiKey, UnauthorizedError, checkLockout, recordFailure, clearFailures } from '@saas-stack/shared';
+import { forgetKeyOwner, rememberKeyOwner } from '../rate-limits.js';
 import type { PlatformDb } from '@saas-stack/db';
 import type { RedisClient, Logger, LockoutConfig } from '@saas-stack/shared';
 
@@ -76,6 +77,14 @@ function timingSafeEqual(a: string, b: string): boolean {
   return crypto.timingSafeEqual(bufA, bufB);
 }
 
+/** Never the id of a stored key: those are uuids. */
+const PLATFORM_ADMIN_KEY_ID = 'platform-admin';
+
+/** Whether `appAdminAuth` let the request in on the platform admin key rather than on the app's own. */
+export function isPlatformAdmin(request: FastifyRequest): boolean {
+  return request.apiKeyRecord?.keyId === PLATFORM_ADMIN_KEY_ID;
+}
+
 /** Whether an API key's scopes grant the required capability ('*' = all). */
 function hasScope(scopes: string[], required: string): boolean {
   return scopes.includes('*') || scopes.includes(required);
@@ -87,13 +96,18 @@ function hasScope(scopes: string[], required: string): boolean {
  * A soft-deleted app used to keep billing: nothing outside platform_db's own
  * `apps` table looked at `deleted_at` at all, so its widget could still open a
  * checkout, change a plan and spend credits. `status` was checked in ONE place
- * — the API-key lookup — and even that was skipped on a cache hit, and the JWT
- * path never checked anything.
+ * — the API-key lookup — and the JWT path never checked anything.
  *
  * So the check lives in one function that both paths call, and it reads
  * `deleted_at` as well as `status`: they are set together, and a guard that
  * trusts only one of two columns is how the first one got missed.
  */
+function assertLive(app: { status: string; deletedAt: Date | null } | undefined): void {
+  if (!app || app.deletedAt !== null || app.status !== 'active') {
+    throw new UnauthorizedError('App not found or inactive');
+  }
+}
+
 async function assertAppBillable(platformDb: PlatformDb, appId: string): Promise<void> {
   const rows = await platformDb
     .select({ status: apps.status, deletedAt: apps.deletedAt })
@@ -101,11 +115,11 @@ async function assertAppBillable(platformDb: PlatformDb, appId: string): Promise
     .where(eq(apps.appId, appId))
     .limit(1);
 
-  const app = rows[0];
-  if (!app || app.deletedAt !== null || app.status !== 'active') {
-    throw new UnauthorizedError('App not found or inactive');
-  }
+  assertLive(rows[0]);
 }
+
+/** How often `last_used_at` of a key in use is written. */
+const LAST_USED_EVERY_MS = 300_000;
 
 async function validateApiKey(
   authorization: string | undefined,
@@ -126,71 +140,58 @@ async function validateApiKey(
   }
 
   const keyHash = await hashApiKey(token);
-
-  // Check cache first
-  const cacheKey = `apikey:${keyHash}`;
-  const cached = await redis.get(cacheKey);
-  if (cached) {
-    const parsed = JSON.parse(cached) as { keyId: string; appId: string; scopes: string[] };
-    // The app's state is NOT cached with the key. It used to be effectively
-    // cached by omission: an app deleted a minute ago kept authenticating for
-    // the rest of the five-minute TTL, because the only status check sat on
-    // the cache-miss path. The lookup is one primary-key read, and the cache
-    // exists to skip the key HASH and the scope join, not this.
-    await assertAppBillable(platformDb, parsed.appId);
-    return parsed;
+  try {
+    const keyRecord = await lookUpKey(keyHash, platformDb, logger);
+    await rememberKeyOwner(redis, keyHash, keyRecord.appId);
+    return keyRecord;
+  } catch (err) {
+    if (err instanceof UnauthorizedError) await forgetKeyOwner(redis, keyHash);
+    throw err;
   }
+}
 
-  // Look up in platform_db
-  const results = await platformDb
+async function lookUpKey(
+  keyHash: string,
+  platformDb: PlatformDb,
+  logger: Logger,
+): Promise<{ keyId: string; appId: string; scopes: string[] }> {
+  // One lookup by the unique hash, on every call: a key is worth what this
+  // table says NOW. A remembered answer let a key work on after it had been
+  // revoked, and it saved nothing, since the app's state is read anyway.
+  const [keyRecord] = await platformDb
     .select({
       keyId: apiKeys.keyId,
       appId: apiKeys.appId,
       scopes: apiKeys.scopes,
       expiresAt: apiKeys.expiresAt,
-      revokedAt: apiKeys.revokedAt,
+      appStatus: apps.status,
+      appDeletedAt: apps.deletedAt,
     })
     .from(apiKeys)
-    .where(
-      and(
-        eq(apiKeys.keyHash, keyHash),
-        isNull(apiKeys.revokedAt),
-      ),
-    )
+    .innerJoin(apps, eq(apps.appId, apiKeys.appId))
+    .where(and(eq(apiKeys.keyHash, keyHash), isNull(apiKeys.revokedAt)))
     .limit(1);
 
-  if (results.length === 0) {
+  if (!keyRecord) {
     throw new UnauthorizedError('Invalid API key');
   }
-
-  const keyRecord = results[0];
-
-  // Check expiration
-  if (keyRecord.expiresAt && new Date(keyRecord.expiresAt) < new Date()) {
+  if (keyRecord.expiresAt && keyRecord.expiresAt < new Date()) {
     throw new UnauthorizedError('API key has expired');
   }
+  assertLive({ status: keyRecord.appStatus, deletedAt: keyRecord.appDeletedAt });
 
-  // Verify the app exists, is active, and has not been deleted
-  await assertAppBillable(platformDb, keyRecord.appId);
-
-  const result = {
-    keyId: keyRecord.keyId,
-    appId: keyRecord.appId,
-    scopes: keyRecord.scopes,
-  };
-
-  // Cache for 5 minutes
-  await redis.set(cacheKey, JSON.stringify(result), 300);
-
-  // Update last_used_at in the background (fire and forget)
+  // In the background, and at most every five minutes per key.
   platformDb
     .update(apiKeys)
     .set({ lastUsedAt: new Date() })
-    .where(eq(apiKeys.keyId, keyRecord.keyId))
+    .where(and(
+      eq(apiKeys.keyId, keyRecord.keyId),
+      or(isNull(apiKeys.lastUsedAt), lt(apiKeys.lastUsedAt, new Date(Date.now() - LAST_USED_EVERY_MS))),
+    ))
     .then(() => {})
     .catch((err) => logger.error({ err }, 'Failed to update API key last_used_at'));
 
-  return result;
+  return { keyId: keyRecord.keyId, appId: keyRecord.appId, scopes: keyRecord.scopes };
 }
 
 // JWKS cache by issuer
@@ -271,7 +272,7 @@ export function createAppAdminAuth(options: AuthMiddlewareOptions) {
             throw new UnauthorizedError('Platform admin key requires appId in route params');
           }
           request.appId = appId;
-          request.apiKeyRecord = { keyId: 'platform-admin', appId, scopes: ['*'] };
+          request.apiKeyRecord = { keyId: PLATFORM_ADMIN_KEY_ID, appId, scopes: ['*'] };
           return;
         }
       }

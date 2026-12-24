@@ -126,7 +126,8 @@ export interface CheckoutResult {
 export interface SubscriptionResult {
   subscriptionId: string;
   customerId: string;
-  status: 'active' | 'cancelled' | 'paused' | 'past_due' | 'trialing';
+  /** `incomplete`: the first payment never went through. `unpaid`: the provider gave up collecting. */
+  status: 'active' | 'cancelled' | 'paused' | 'past_due' | 'trialing' | 'incomplete' | 'unpaid';
   currentPeriodStart?: string;
   currentPeriodEnd?: string;
   cancelAtPeriodEnd: boolean;
@@ -182,6 +183,8 @@ export interface NormalizedSubscriptionData {
   /** A cancellation scheduled for a moment before the period end (S11). */
   cancelAt?: string;
   metadata?: Record<string, string>;
+  /** The metadata can be set in the browser that opened the checkout (Paddle.js): it says who, never what. */
+  metadataFromBrowser?: boolean;
 }
 
 export interface NormalizedPaymentData {
@@ -192,11 +195,23 @@ export interface NormalizedPaymentData {
   currency: string;
   checkoutType?: string;
   metadata?: Record<string, string>;
+  /**
+   * What was paid for, when the event lists it. It then decides what is
+   * unlocked, whatever the metadata says.
+   */
+  items?: Array<{ priceId: string; quantity: number }>;
   /** The billing period the payment covers, when the provider says (ISO 8601). */
   periodStart?: string;
   periodEnd?: string;
+  /** The product whose period the payment covers, when the provider says. */
+  billedProductId?: string;
   /** Why the provider raised it: first charge, renewal, plan change, manual. */
   billingReason?: string;
+  /**
+   * The payment settles a plan change and does not say whether a new billing
+   * period began with it (Paddle). The subscription has to be read for that.
+   */
+  settlesPlanChange?: boolean;
   /**
    * `payment.refunded` only: whether the whole charge came back. A partial
    * refund records money and withdraws nothing; a full one withdraws what the
@@ -247,6 +262,13 @@ export interface BillingProvider {
   createCheckoutSession(input: CheckoutInput): Promise<CheckoutResult>;
 
   getSubscription(subscriptionId: string): Promise<SubscriptionResult>;
+  /**
+   * The subscription as it stands now, in the shape a webhook event carries;
+   * null when the provider does not know it. Neither Stripe nor Paddle
+   * promises to deliver events in order, so an event is taken as the news THAT
+   * something changed, and what it changed to is read.
+   */
+  readSubscription?(subscriptionId: string): Promise<NormalizedSubscriptionData | null>;
   /**
    * `prorate` (immediately only): credit the unused part of the period to the
    * customer — what a one-time purchase that replaces a running subscription

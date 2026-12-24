@@ -41,6 +41,17 @@ Caddy configuration, which also refuses compressed request bodies (`Content-Enco
 with `415`: nothing on the stack reads one. Review both if you replace the edge. Do not deploy the local HTTP
 overlay on a reachable host.
 
+Traefik and Caddy log the path of a request, never its query: sign-in codes, the keys in
+password-reset links and webhook tokens travel in the query. A proxy of your own in front
+of the stack needs the same setting.
+
+Traefik asks the Auth Gateway before it passes a request to a realm's authorization
+endpoint, because Keycloak fetches a client metadata document, and stores a client for it,
+on a request nobody has to be signed in for. Only the exact documents on the gateway's
+list get through, and only requests written in the plain form in which there is one way to
+read them ([MCP authorization](mcp.md#client-id-metadata-documents)). If you route to
+Keycloak yourself, keep that question in the path, or set `MCP_CIMD_ENABLED=false`.
+
 ## Sign-in and tenant isolation
 
 Use gateway discovery and the gateway code-exchange endpoint. Direct Keycloak discovery
@@ -80,6 +91,11 @@ not enable redirects or disable signature checks.
 A non-secure SMTP connection must offer STARTTLS before credentials or message content are
 sent. The explicit `requireTls: false` / `MAIL_SMTP_REQUIRE_TLS=false` setting is intended
 only for a controlled test relay on a trusted network.
+
+A mail server that an app declares is reached under the rules of the webhook targets: at a
+public address, and at the one that was checked. `APP_SMTP_ALLOW_PRIVATE=true` lifts that
+for every app, for an operator whose apps share a relay in the internal network. Whatever
+such a server answers, one conversation with it takes two minutes at most.
 
 Legal Markdown is rendered with raw HTML escaped. Theme values and custom CSS affect
 user-facing pages and must be reviewed as application content. Keep third-party scripts,

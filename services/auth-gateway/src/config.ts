@@ -40,6 +40,10 @@ const authGatewayConfigSchema = z.object({
   SHARED_REALM_NAME: z.string().optional(),
   SHARED_REALM_DISPLAY_NAME: z.string().default('SaaS Stack'),
   PORT: z.coerce.number().default(3000),
+  // Where Traefik asks whether a sign-in may go on to Keycloak (the
+  // `keycloak-authorize` middleware in the compose file). It answers from the
+  // start; PORT opens once Keycloak has been reached and set up.
+  EDGE_PORT: z.coerce.number().default(3010),
   ENVIRONMENT: z.enum(['sandbox', 'production', 'development']).default('development'),
   ACCOUNT_SELECTOR_ENABLED: envBoolean.default(true),
   AUTH_GATEWAY_PUBLIC_URL: z.string().optional(),
@@ -120,6 +124,22 @@ const authGatewayConfigSchema = z.object({
       message: 'MCP_DCR_ALERT_EMAIL must be plain e-mail addresses, comma-separated',
     }),
   MCP_DCR_ALERT_PERCENT: z.coerce.number().int().min(1).max(100).default(80),
+  // ── MCP client metadata documents (CIMD) ─────────────────────────────────
+  // Whether an MCP client may sign in by the document that describes it
+  // instead of registering. It also needs Keycloak's `cimd` feature, which the
+  // compose file switches with this same variable; without that the setting
+  // does nothing. Off, a restart of this service is all it takes: the policy
+  // leaves the realm, discovery stops offering it, clients register dynamically.
+  MCP_CIMD_ENABLED: envBoolean.default(true),
+  // Comma-separated client metadata documents, ADDED to the stack's own list
+  // (MCP_CIMD_DEFAULT_CLIENT_IDS: Claude, ChatGPT, Codex, VS Code and others). Whole
+  // URLs, compared character for character; there are no wildcards, because
+  // every URL accepted is a client Keycloak keeps for good. An entry that can
+  // never match is left out with an error in the log (`usableClientIds`).
+  MCP_CIMD_CLIENT_IDS: z
+    .string()
+    .default('')
+    .transform((value) => value.split(',').map((id) => id.trim()).filter(Boolean)),
   // The stack's bootstrap super-admin (the admin portal reads the same
   // variable to hand out the role on first sign-in). No suspension may touch
   // this account, even if the role has been taken from it; anyone holding

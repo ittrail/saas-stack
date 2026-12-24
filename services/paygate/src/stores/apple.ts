@@ -25,6 +25,7 @@
 
 import { X509Certificate } from 'node:crypto';
 import { SignJWT, compactVerify, decodeProtectedHeader, importPKCS8, importX509 } from 'jose';
+import { storeRequest } from './http.js';
 
 // ---------------------------------------------------------------------------
 // The pinned root
@@ -619,14 +620,13 @@ export class AppStoreClient {
     const envs: Array<'production' | 'sandbox'> = pinned ? [pinned] : this.opts.environment ? [this.opts.environment] : ['production', 'sandbox'];
     for (let i = 0; i < envs.length; i++) {
       const environment = envs[i];
-      const res = await this.fetchImpl(`${APP_STORE_API_BASE[environment]}${path}`, {
+      const res = await storeRequest(this.fetchImpl, `${APP_STORE_API_BASE[environment]}${path}`, {
         method: 'GET',
         headers: { Authorization: `Bearer ${await this.authToken()}`, Accept: 'application/json' },
       });
       if (res.status === 404 && i < envs.length - 1) continue; // not in production: try the sandbox
-      const text = await res.text();
       let body: unknown = undefined;
-      try { body = text ? JSON.parse(text) : undefined; } catch { /* not JSON */ }
+      try { body = res.text ? JSON.parse(res.text) : undefined; } catch { /* not JSON */ }
       if (!res.ok) {
         const err = (body ?? {}) as { errorCode?: number; errorMessage?: string };
         throw new AppStoreApiError(res.status, environment, err.errorCode, err.errorMessage);

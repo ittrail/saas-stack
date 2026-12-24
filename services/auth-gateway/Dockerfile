@@ -57,5 +57,5 @@ RUN chmod 0755 /usr/local/bin/stack-files && \
     chown appuser /out/theme /out/migrations /out/init && \
     chmod 0755 /out /out/theme /out/migrations /out/init
 USER appuser
-EXPOSE 3000
+EXPOSE 3000 3010
 CMD ["node", "services/auth-gateway/dist/index.js"]

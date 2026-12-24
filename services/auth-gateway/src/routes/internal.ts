@@ -15,7 +15,8 @@ import {
   suspensionFromAttributes,
   CLI_CLIENT_ID_RE,
 } from '@saas-stack/shared';
-import type { AuthProvider, ClientResult, Logger, UserResult } from '@saas-stack/shared';
+import type { AuthProvider, ClientResult, ConsentDocument, Logger, UserResult } from '@saas-stack/shared';
+import { USER_ID_RE } from '../middleware/app-membership.js';
 import type { ConsentStore } from '../services/consent-store.js';
 
 interface InternalRouteOptions {
@@ -36,6 +37,8 @@ interface InternalRouteOptions {
   consent?: ConsentStore | null;
   /** Whether an app id names a registered, active app. */
   appIsRegistered?: (appId: string) => Promise<boolean>;
+  /** Whether the app takes in people who are not members yet (`acceptNewUsers`). Unset: every app does. */
+  acceptsNewUsers?: (appId: string) => Promise<boolean>;
   /**
    * Accounts no suspension may touch, by email: the stack's bootstrap
    * super-admin. Anyone holding the super-admin role is protected too,
@@ -43,9 +46,8 @@ interface InternalRouteOptions {
    */
   protectedEmails?: string[];
   /**
-   * The gateway's own logger. Fastify is built with `logger: false`, so
-   * `fastify.log` writes nothing; a suspension is an operator action that
-   * has to leave a line behind.
+   * The gateway's own logger: a suspension is an operator action that has to
+   * leave a line behind, whatever Fastify was built with.
    */
   logger?: Logger;
 }
@@ -72,6 +74,7 @@ const mcpConfigSchema = z.object({
     .object({
       clientId: z.string().regex(/^[a-z0-9-]{3,64}$/),
       displayName: z.string().min(1),
+      deviceFlow: z.boolean().optional(),
     })
     .optional(),
 });
@@ -210,8 +213,6 @@ const directoryQuerySchema = z.object({
     }),
 });
 
-const USER_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
 /** The apps a user has actually signed into, from the markers on the account. */
 function appsFromAttributes(attributes: Record<string, string>): string[] {
   return Object.keys(attributes)
@@ -220,20 +221,8 @@ function appsFromAttributes(attributes: Record<string, string>): string[] {
     .sort();
 }
 
-/**
- * A bare enable of a SUSPENDED account. Refused: the account comes back only
- * through unsuspend, which also removes the record and tells every app.
- */
-export class UserSuspendedError extends AppError {
-  constructor() {
-    super(
-      'This account is suspended. Lift the suspension (unsuspend) to enable it: that also removes the ' +
-        'suspension record and tells every app the person uses.',
-      409,
-      'USER_SUSPENDED',
-    );
-    this.name = 'UserSuspendedError';
-  }
+export function meansSuspendedToo(query: unknown): boolean {
+  return (query as { evenIfSuspended?: unknown } | undefined)?.evenIfSuspended === 'true';
 }
 
 function timingSafeEqual(a: string, b: string): boolean {
@@ -277,7 +266,7 @@ const consentStatusQuerySchema = z.object({
 });
 
 export function internalRoutes(options: InternalRouteOptions) {
-  const { authProvider, platformAdminKey, sharedRealmName, consent = null, appIsRegistered, logger } = options;
+  const { authProvider, platformAdminKey, sharedRealmName, consent = null, appIsRegistered, acceptsNewUsers, logger } = options;
   const protectedEmails = (options.protectedEmails ?? []).map((e) => e.trim().toLowerCase()).filter(Boolean);
 
   // THROWN, not sent. A hook that sends a reply and resolves `undefined`
@@ -492,8 +481,9 @@ export function internalRoutes(options: InternalRouteOptions) {
     //
     // Computed with the gate's own `documentsFor` + `outstanding`: one
     // implementation of "outstanding", not two that drift. `complete` is the
-    // gate's rule — no REQUIRED document outstanding; an optional one never
-    // stopped a sign-in and does not stop this.
+    // gate's rule — no REQUIRED document outstanding (an optional one never
+    // stopped a sign-in and does not stop this), and the app takes this
+    // person in: a member always, a newcomer unless registration is closed.
     fastify.get('/internal/consent/status', async (request, reply) => {
       const parsed = consentStatusQuerySchema.safeParse(request.query);
       if (!parsed.success) {
@@ -504,16 +494,21 @@ export function internalRoutes(options: InternalRouteOptions) {
         throw new NotFoundError('App', appId);
       }
 
-      // A stack with no gate has nothing to enforce, and says so rather than
-      // inventing documents: `disabled` tells the caller WHY it is complete.
-      if (!consent) {
-        return reply.send({ appId, userId, gate: 'disabled', complete: true, outstanding: [] });
-      }
-
-      let outstanding;
+      // A stack with no gate has no documents to ask for, and says so rather
+      // than inventing some: `disabled` tells the caller WHY none is open.
+      let outstanding: ConsentDocument[] = [];
+      // The gate turns a newcomer away from an app that closed registration,
+      // after they accepted its documents. A client that never came through
+      // the gate must not get further than that.
+      let admitted = true;
       try {
-        outstanding = await consent.outstanding(userId, await consent.documentsFor(appId));
+        if (consent) outstanding = await consent.outstanding(userId, await consent.documentsFor(appId));
+        if (acceptsNewUsers && !(await acceptsNewUsers(appId))) {
+          const attributes = await authProvider.getUserAttributes(sharedRealmName ?? appId, userId);
+          admitted = Boolean(attributes[`app_access_${appId}`]);
+        }
       } catch (err) {
+        if (err instanceof NotFoundError) throw err;
         // Not knowing is not the same as knowing nothing is outstanding. A
         // 503 lets the caller fail closed, exactly as the gate itself does.
         fastify.log.error({ err, appId }, 'Consent status lookup failed');
@@ -522,8 +517,9 @@ export function internalRoutes(options: InternalRouteOptions) {
       return reply.send({
         appId,
         userId,
-        gate: 'enabled',
-        complete: !outstanding.some((document) => document.required),
+        gate: consent ? 'enabled' : 'disabled',
+        admitted,
+        complete: admitted && !outstanding.some((document) => document.required),
         outstanding: outstanding.map((document) => ({
           scope: document.scope,
           key: document.key,
@@ -827,6 +823,22 @@ export function internalRoutes(options: InternalRouteOptions) {
       },
     );
 
+    // DELETE /internal/users/:userId — the identity, for good
+    //
+    // The last step of the platform's erasure, and only that: whoever calls
+    // it has erased what the apps and the billing hold. It is here because an
+    // account that carries no membership is out of reach of every app route.
+    fastify.delete<{ Params: { userId: string } }>(
+      '/internal/users/:userId',
+      async (request, reply) => {
+        const realm = requireSharedRealm();
+        const userId = requireUserId(request.params.userId);
+        await authProvider.deleteUser(realm, userId, meansSuspendedToo(request.query));
+        fastify.log.info({ userId }, 'Deleted an identity');
+        return reply.status(204).send();
+      },
+    );
+
     // ── Management, realm-wide ──────────────────────────────────────────────
     //
     // Each of these is the SAME provider call the app-scoped route makes —
@@ -840,8 +852,6 @@ export function internalRoutes(options: InternalRouteOptions) {
       async (request, reply) => {
         const realm = requireSharedRealm();
         const userId = requireUserId(request.params.userId);
-        const current = await authProvider.getUser(realm, userId);
-        if (suspensionFromAttributes(current.attributes)) throw new UserSuspendedError();
         const user = await authProvider.updateUser(realm, userId, { enabled: true });
         fastify.log.info({ userId }, 'Enabled a user from the cross-app directory');
         return reply.send({ data: { userId: user.userId, enabled: user.enabled } });

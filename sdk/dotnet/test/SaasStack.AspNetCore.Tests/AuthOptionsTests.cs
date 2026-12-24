@@ -141,6 +141,30 @@ public class AuthOptionsTests
     }
 
     [Fact]
+    public void AGatewayThatIsNamedOnceServesBothHalvesOfTheSignIn()
+    {
+        // The app's rules for a sign-in are checked at the gateway's two addresses, so
+        // naming one of them must not leave the other at the realm.
+        var byUrl = Valid();
+        byUrl.AuthGatewayUrl = "https://auth-gw.saas-stack.example.com/";
+        Assert.Equal(
+            "https://auth-gw.saas-stack.example.com/api/v1/myapp/.well-known/openid-configuration",
+            byUrl.MetadataAddress);
+
+        var byDiscovery = Valid();
+        byDiscovery.InternalIssuer = "http://auth-gateway:3000/api/v1/myapp/.well-known/openid-configuration";
+        Assert.Equal(
+            "http://auth-gateway:3000/api/v1/myapp/protocol/openid-connect/token",
+            byDiscovery.GatewayTokenEndpoint);
+        Assert.False(byDiscovery.ResolveRequireHttpsMetadata());
+
+        // The realm's own discovery: the realm's own token endpoint.
+        var direct = Valid();
+        direct.InternalIssuer = "http://keycloak:8080/realms/saas-stack";
+        Assert.Null(direct.GatewayTokenEndpoint);
+    }
+
+    [Fact]
     public void EffectiveAppId_FallsBackToTheClientId()
     {
         var options = Valid();

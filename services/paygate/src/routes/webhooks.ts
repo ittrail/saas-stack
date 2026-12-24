@@ -4,17 +4,19 @@ import { webhookEvents, subscriptions, billingConfig, financialTransactions, ent
 import type { PaygateDb } from '@saas-stack/db';
 import { ProviderError } from '@saas-stack/shared';
 import type { BillingProvider, WebhookEvent, NormalizedSubscriptionData, NormalizedPaymentData, Logger } from '@saas-stack/shared';
-import type { CreditService } from '../services/credit-service.js';
+import type { CreditService, TierCredit } from '../services/credit-service.js';
 import type { SubscriptionService } from '../services/subscription-service.js';
 import type { LicenseService } from '../services/license-service.js';
 import type { NotificationService } from '../services/notification-service.js';
 import { dateVars } from '../services/notification-service.js';
 import { rowDetachedFrom } from '../services/tier-change.js';
 import type { EntitlementService } from '../services/entitlement-service.js';
-import { hasLiveProviderSubscription } from '../services/purchase-guard.js';
+import { givesPaidTier, hasLiveProviderSubscription } from '../services/purchase-guard.js';
 import { unusedShare } from '../services/german-notice.js';
-import { unusedShareNow } from '../services/one-time-switch.js';
+import { refundableShareNow } from '../services/one-time-switch.js';
 import { storeDisplayName } from '../services/store-links.js';
+import { UNATTRIBUTED, findChargeOwner } from '../services/charge-owner.js';
+import { priceIdsOf, tierForPrice } from '../services/tier-pricing.js';
 
 interface WebhookRouteOptions {
   db: PaygateDb;
@@ -58,6 +60,33 @@ export async function webhookRoutes(
 
   const routeConfig = { config: { rawBody: true } };
 
+  /**
+   * A refund or a chargeback nobody can be named for. Delivering it again
+   * would change nothing, so it is acknowledged — but money moved and nothing
+   * was withdrawn for it, so it is stored as failed and an operator is told.
+   * Delivered again from the provider's dashboard, it is tried afresh.
+   */
+  async function keepUnattributed(
+    event: WebhookEvent,
+    provider: string,
+    urlAppId: string | undefined,
+    pmt: NormalizedPaymentData,
+  ): Promise<Record<string, unknown>> {
+    const errorMessage = 'No customer of the stack is known for this payment; withdraw what it paid for by hand';
+    await db
+      .insert(webhookEvents)
+      .values({
+        appId: urlAppId ?? UNATTRIBUTED, provider, eventType: event.eventType, providerEventId: event.eventId,
+        payload: event.data, status: 'failed', errorMessage,
+      })
+      .onConflictDoNothing({ target: webhookEvents.providerEventId });
+    logger.error(
+      { eventId: event.eventId, eventType: event.eventType, transactionId: pmt.transactionId, subscriptionId: pmt.subscriptionId, customerId: pmt.customerId },
+      'A payment that came back belongs to nobody the stack knows; nothing was withdrawn, look it up at the provider',
+    );
+    return { received: true, warning: 'unattributed payment' };
+  }
+
   async function handleWebhook(
     request: FastifyRequest,
     reply: FastifyReply,
@@ -78,14 +107,33 @@ export async function webhookRoutes(
       if (err instanceof ProviderError && err.statusCode === 0) {
         return reply.status(200).send({ received: true });
       }
-      logger.error({ err, provider }, 'Webhook signature verification failed');
-      return reply.status(401).send({ error: 'Invalid webhook signature' });
+      if (err instanceof ProviderError && err.statusCode === 401) {
+        logger.error({ err, provider }, 'Webhook signature verification failed');
+        return reply.status(401).send({ error: 'Invalid webhook signature' });
+      }
+      // A signed event that needed a look at the provider's API which failed.
+      // The provider sends it again.
+      logger.error({ err, provider }, 'Webhook could not be read; the provider will deliver it again');
+      return reply.status(500).send({ received: false, status: 'processing_failed' });
     }
 
     // Resolve appId: URL param, else the normalized metadata every checkout
     // the stack creates carries.
     const normalizedAppId = (event.normalized as { metadata?: Record<string, string> } | undefined)?.metadata?.app_id;
-    const appId = urlAppId || normalizedAppId;
+    let appId = urlAppId || normalizedAppId;
+
+    // A payment that came back often names neither app nor user; what the
+    // stack recorded about the payment does (charge-owner.ts).
+    if (event.eventType === 'payment.refunded' || event.eventType === 'payment.disputed') {
+      const pmt = event.normalized as NormalizedPaymentData;
+      if (!pmt.metadata?.app_id || !pmt.metadata.user_id) {
+        const owner = await findChargeOwner(db, pmt);
+        if (!owner) return reply.status(200).send(await keepUnattributed(event, provider, urlAppId, pmt));
+        appId = owner.appId;
+        pmt.metadata = { ...pmt.metadata, app_id: owner.appId, user_id: owner.userId };
+        pmt.checkoutType ??= owner.paidFor;
+      }
+    }
 
     if (!appId) {
       logger.error({ eventId: event.eventId, eventType: event.eventType }, 'Webhook missing app_id in both URL and payload');
@@ -139,18 +187,29 @@ export async function webhookRoutes(
       return reply.status(200).send({ received: true });
     }
 
-    // Process the event
+    // Process the event, one at a time per subscription: a subscription's
+    // events come in bursts, and each reads the row before it writes it.
+    const about = event.normalized as { subscriptionId?: string } | undefined;
     try {
-      await processWebhookEvent(event, appId, db, creditService, subscriptionService, licenseService, notifications, logger, billingProvider, entitlements);
+      await oneAtATime(about?.subscriptionId ?? event.eventId, async () => {
+        // The same event may have been delivered twice at once; the other
+        // delivery has finished by the time this one gets its turn.
+        const [stored] = await db.select({ status: webhookEvents.status }).from(webhookEvents).where(eq(webhookEvents.id, eventRowId));
+        if (stored?.status === 'processed') return;
 
-      // Mark as processed
-      await db
-        .update(webhookEvents)
-        .set({
-          status: 'processed',
-          processedAt: new Date(),
-        })
-        .where(eq(webhookEvents.id, eventRowId));
+        await processWebhookEvent(event, appId, db, creditService, subscriptionService, licenseService, notifications, logger, billingProvider, entitlements);
+
+        // Mark as processed
+        await db
+          .update(webhookEvents)
+          .set({
+            appId,
+            status: 'processed',
+            errorMessage: null,
+            processedAt: new Date(),
+          })
+          .where(eq(webhookEvents.id, eventRowId));
+      });
     } catch (err) {
       logger.error({ err, eventId: event.eventId, eventType: event.eventType }, 'Failed to process webhook event');
 
@@ -186,6 +245,52 @@ export async function webhookRoutes(
   );
 }
 
+const running = new Map<string, Promise<unknown>>();
+
+/** Runs `work` after everything already waiting under the same key. */
+async function oneAtATime<T>(key: string, work: () => Promise<T>): Promise<T> {
+  const result = (running.get(key) ?? Promise.resolve()).then(work);
+  const settled = result.catch(() => undefined);
+  running.set(key, settled);
+  try {
+    return await result;
+  } finally {
+    if (running.get(key) === settled) running.delete(key);
+  }
+}
+
+/**
+ * A subscription event with the state the subscription has NOW.
+ *
+ * Providers deliver in any order and retry for days, so the state an event
+ * carries may be long gone: an update handled after the end would bring a
+ * cancelled subscription back. The provider is asked instead, whatever the
+ * event says; a read that fails fails the event, which is then delivered
+ * again. An end is final and needs no second look.
+ */
+async function atPresent(event: WebhookEvent, billingProvider: BillingProvider | undefined): Promise<WebhookEvent> {
+  const told = event.normalized as NormalizedSubscriptionData | undefined;
+  if (!told || !billingProvider?.readSubscription || event.eventType === 'subscription.cancelled') return event;
+  const now = await billingProvider.readSubscription(told.subscriptionId);
+  if (!now) return event;
+  return {
+    ...event,
+    eventType: mapProviderStatus(now.status) === 'cancelled' ? 'subscription.cancelled' : event.eventType,
+    normalized: { ...now, metadata: now.metadata ?? told.metadata },
+  };
+}
+
+/** Whether the provider says a subscription is over; false when it does not say. */
+async function isOver(providerSubscriptionId: string, billingProvider: BillingProvider | undefined): Promise<boolean> {
+  const now = await billingProvider?.readSubscription?.(providerSubscriptionId);
+  return now ? mapProviderStatus(now.status) === 'cancelled' : false;
+}
+
+/** The row holds this subscription and has seen it end. The end is final. */
+function hasEnded(row: { providerSubscriptionId?: string | null; status: string }, providerSubscriptionId: string): boolean {
+  return row.status === 'cancelled' && row.providerSubscriptionId === providerSubscriptionId;
+}
+
 /**
  * Everything one provider event causes: the subscription row, the credit
  * grants, the licence, and the mail.
@@ -196,7 +301,7 @@ export async function webhookRoutes(
  * that skipped it would prove nothing about it.
  */
 export async function processWebhookEvent(
-  event: WebhookEvent,
+  delivered: WebhookEvent,
   appId: string,
   db: PaygateDb,
   creditService: CreditService,
@@ -213,13 +318,39 @@ export async function processWebhookEvent(
   billingProvider?: BillingProvider,
   /**
    * What the customer keeps when a subscription ends or a one-time purchase
-   * is refunded: their best remaining grant, else `free` (order S10).
+   * is refunded: the best tier they own for good, else `free` (order S10).
    */
   entitlements?: EntitlementService,
 ): Promise<void> {
-  /** The tier a row falls back to when what paid for its tier is gone. */
-  const fallbackTier = async (userId: string): Promise<string | null> =>
-    entitlements ? entitlements.bestGrantTier(appId, userId) : null;
+  /**
+   * The row when what paid for its tier is gone: a tier owned for good, else
+   * free. The ended subscription stays named on a cancelled row only; an
+   * active one would show it as running.
+   */
+  const rowAfterTheEnd = async (userId: string, ended: { subscriptionId?: string | null; customerId?: string | null }) => {
+    const kept = entitlements ? await entitlements.lifetimeTier(appId, userId) : null;
+    return {
+      tier: kept ?? 'free',
+      status: kept ? 'active' : 'cancelled',
+      cancelledAt: new Date(),
+      providerSubscriptionId: kept ? undefined : ended.subscriptionId ?? undefined,
+      providerCustomerId: ended.customerId ?? undefined,
+    };
+  };
+
+  /** The credits of the plan a subscription is on, as far as it is paid for. */
+  const settleCredits = async (sub: NormalizedSubscriptionData, userId: string, tier: string): Promise<void> => {
+    if (!licensable(tier, mapProviderStatus(sub.status)) || !sub.currentPeriodStart || !sub.currentPeriodEnd) return;
+    const start = new Date(sub.currentPeriodStart);
+    const end = new Date(sub.currentPeriodEnd);
+    await creditService.settlePlanCredits(appId, userId, {
+      subscriptionId: sub.subscriptionId, tier, billingCycle: sub.billingCycle ?? cycleOf(start, end),
+      start, end, at: new Date(delivered.occurredAt), paid: false,
+      credits: (await getTierCreditConfig(appId, tier, db))?.credits ?? [],
+    });
+  };
+
+  const event = delivered.eventType.startsWith('subscription.') ? await atPresent(delivered, billingProvider) : delivered;
 
   switch (event.eventType) {
     case 'subscription.created': {
@@ -235,8 +366,25 @@ export async function processWebhookEvent(
         return;
       }
 
-      const tier = await resolveTierFromNormalized(appId, sub, db, logger);
+      if (hasEnded(await subscriptionService.getSubscription(appId, userId), sub.subscriptionId)) {
+        logger.info({ eventId: event.eventId, appId, userId, subscriptionId: sub.subscriptionId }, 'Subscription start ignored: it has ended since');
+        return;
+      }
+
+      const tier = await tierOfSubscription(appId, sub, null, db, logger);
       const billingCycle = sub.billingCycle;
+
+      // Whoever opens a checkout in the browser can name any user. A user who
+      // is already paying is not moved onto somebody else's subscription.
+      const holding = await subscriptionService.getSubscription(appId, userId);
+      if (sub.metadataFromBrowser && hasLiveProviderSubscription(holding)
+        && holding.providerSubscriptionId !== sub.subscriptionId && holding.providerCustomerId !== sub.customerId) {
+        logger.error(
+          { eventId: event.eventId, appId, userId, subscriptionId: sub.subscriptionId, customerId: sub.customerId, rowSubscriptionId: holding.providerSubscriptionId },
+          'A second subscription names a user whose running one belongs to another customer; the running one stays, end the second one at the provider',
+        );
+        return;
+      }
 
       // ── Superseded-subscription guard ─────────────────────────────────
       //
@@ -267,6 +415,7 @@ export async function processWebhookEvent(
         billingCycle,
         providerSubscriptionId: sub.subscriptionId,
         providerCustomerId: sub.customerId,
+        cancelAtPeriodEnd: sub.cancelAtPeriodEnd,
         currentPeriodStart: sub.currentPeriodStart ? new Date(sub.currentPeriodStart) : undefined,
         currentPeriodEnd: sub.currentPeriodEnd ? new Date(sub.currentPeriodEnd) : undefined,
       });
@@ -281,8 +430,10 @@ export async function processWebhookEvent(
         await creditService.handleTierChange(
           appId, userId, tierConfig,
           billingCycle === 'yearly' ? 'yearly' : 'monthly',
+          `${sub.subscriptionId}_${tier}`,
         );
       }
+      await settleCredits(sub, userId, tier);
 
       // Issuance follows the subscription: a paid plan that is live gets a
       // licence, and every renewal re-issues it with the later period end.
@@ -320,6 +471,10 @@ export async function processWebhookEvent(
       break;
     }
 
+    // A pause and a resume are updates like any other: the status, the period
+    // and the licence follow from what the subscription is now.
+    case 'subscription.paused':
+    case 'subscription.resumed':
     case 'subscription.updated': {
       const sub = event.normalized as NormalizedSubscriptionData | undefined;
       if (!sub) {
@@ -356,8 +511,12 @@ export async function processWebhookEvent(
         );
         return;
       }
+      if (hasEnded(oldSub, sub.subscriptionId)) {
+        logger.info({ eventId: event.eventId, appId, userId, subscriptionId: sub.subscriptionId }, 'Subscription update ignored: the subscription has ended');
+        return;
+      }
 
-      const newTier = await resolveTierFromNormalized(appId, sub, db, logger);
+      const newTier = await tierOfSubscription(appId, sub, oldSub, db, logger);
       const billingCycle = sub.billingCycle;
 
       await subscriptionService.createOrUpdate(appId, userId, {
@@ -371,16 +530,20 @@ export async function processWebhookEvent(
         currentPeriodEnd: sub.currentPeriodEnd ? new Date(sub.currentPeriodEnd) : undefined,
       });
 
-      // If tier changed, apply new tier's credit config
-      if (oldSub.tier !== newTier) {
+      // If the tier changed and is paid for, apply its credit config
+      if (oldSub.tier !== newTier && licensable(newTier, mapProviderStatus(sub.status))) {
         const tierConfig = await getTierCreditConfig(appId, newTier, db);
         if (tierConfig) {
           await creditService.handleTierChange(
             appId, userId, tierConfig,
             billingCycle === 'yearly' ? 'yearly' : 'monthly',
+            `${sub.subscriptionId}_${newTier}`,
           );
         }
       }
+      // Whether or not the row changed just now: a change made through the
+      // stack has written the row before this event arrives.
+      await settleCredits(sub, userId, newTier);
 
       // Re-issue on any update that leaves the subscription paid and live: an
       // upgrade changes the entitlements, a renewal moves the period end, and
@@ -486,20 +649,27 @@ export async function processWebhookEvent(
         );
         return;
       }
+      // Ended here before (`free` is what the end leaves; a cancellation made
+      // through the stack still carries the plan until this event).
+      if (hasEnded(current, subId) && current.tier === 'free') {
+        logger.info({ eventId: event.eventId, appId, userId, subscriptionId: subId }, 'Subscription end already recorded');
+        return;
+      }
       const endedTier = current.tier;
-      // A customer who also bought a tier for good (or holds one through a
-      // store) keeps it: the row falls back to that, not to free.
-      const kept = await fallbackTier(userId);
-
       // Order S11: ended early under the German monthly notice — the unused
       // rest of the paid year goes back to the card, pro rata.
       let refundVars: Record<string, unknown> = {};
-      if (current.deNoticeEnd && current.currentPeriodStart && current.currentPeriodEnd && billingProvider?.refundUnusedTerm) {
-        const share = unusedShare(new Date(current.currentPeriodStart), new Date(current.currentPeriodEnd), new Date(current.deNoticeEnd));
+      const noticeEnd = current.deNoticeEnd ? new Date(current.deNoticeEnd) : null;
+      if (
+        noticeEnd && current.currentPeriodStart && current.currentPeriodEnd && billingProvider?.refundUnusedTerm
+        && noticeEnd > new Date(current.currentPeriodStart) && noticeEnd < new Date(current.currentPeriodEnd)
+      ) {
+        const share = unusedShare(new Date(current.currentPeriodStart), new Date(current.currentPeriodEnd), noticeEnd);
         try {
           const refund = await billingProvider.refundUnusedTerm(subId, share, `German monthly notice: unused ${(share * 100).toFixed(1)}% of the term`);
           if (refund) {
             refundVars = { refundAmount: majorUnits(String(refund.amount)), refundCurrency: refund.currency };
+            await licenseService.withdraw(appId, userId, `The rest of the term of ${subId} was refunded after a German monthly notice`);
             logger.info({ appId, userId, subscriptionId: subId, share, refund }, 'Refunded the unused rest of a German annual subscription ended with monthly notice');
           }
         } catch (err) {
@@ -507,12 +677,12 @@ export async function processWebhookEvent(
         }
       }
 
-      await subscriptionService.createOrUpdate(appId, userId, {
-        tier: kept ?? 'free',
-        status: kept ? 'active' : 'cancelled',
-        cancelledAt: new Date(),
-        providerSubscriptionId: subId,
-      });
+      // The customer is kept: a payment of theirs may still come back, and the
+      // next checkout is the same customer's.
+      await subscriptionService.createOrUpdate(appId, userId, await rowAfterTheEnd(userId, {
+        subscriptionId: subId,
+        customerId: sub?.customerId || current.providerCustomerId,
+      }));
 
       await notifications.notify({
         key: 'subscription.ended',
@@ -523,52 +693,6 @@ export async function processWebhookEvent(
       });
 
       logger.info({ appId, userId }, 'Subscription cancelled from webhook');
-      break;
-    }
-
-    case 'subscription.paused': {
-      const sub = event.normalized as NormalizedSubscriptionData | undefined;
-      const subId = sub?.subscriptionId ?? (event.data as { id?: string }).id;
-      if (!subId) return;
-
-      const userId = sub?.metadata?.user_id ?? await findUserByProviderSubId(appId, subId, db);
-      if (!userId) return;
-
-      await db
-        .update(subscriptions)
-        .set({ status: 'paused', updatedAt: new Date() })
-        .where(
-          and(
-            eq(subscriptions.appId, appId),
-            eq(subscriptions.userId, userId),
-          ),
-        );
-
-      subscriptionService.notifyChanged(appId, userId);
-      logger.info({ appId, userId }, 'Subscription paused from webhook');
-      break;
-    }
-
-    case 'subscription.resumed': {
-      const sub = event.normalized as NormalizedSubscriptionData | undefined;
-      const subId = sub?.subscriptionId ?? (event.data as { id?: string }).id;
-      if (!subId) return;
-
-      const userId = sub?.metadata?.user_id ?? await findUserByProviderSubId(appId, subId, db);
-      if (!userId) return;
-
-      await db
-        .update(subscriptions)
-        .set({ status: 'active', updatedAt: new Date() })
-        .where(
-          and(
-            eq(subscriptions.appId, appId),
-            eq(subscriptions.userId, userId),
-          ),
-        );
-
-      subscriptionService.notifyChanged(appId, userId);
-      logger.info({ appId, userId }, 'Subscription resumed from webhook');
       break;
     }
 
@@ -595,12 +719,17 @@ export async function processWebhookEvent(
 
       if (checkoutType === 'one_time') {
         await fulfillOneTimePurchase({
-          event, pmt, appId, userId, db, creditService, subscriptionService, notifications, logger, billingProvider, entitlements,
+          event, pmt, appId, userId, db, creditService, subscriptionService, licenseService, notifications, logger, billingProvider, entitlements,
         });
       } else if (checkoutType === 'credits') {
-        // Credit pack purchase: the granted amounts were derived server-side
-        // at checkout and travel as a JSON array in the metadata.
-        for (const item of parseCreditsMetadata(pmt.metadata?.credits, event.eventId, logger)) {
+        // Credit pack purchase: the granted amounts are those of the packs that
+        // were paid for, or were derived server-side at checkout and travel as
+        // a JSON array in the metadata.
+        const packs = perCreditType(pmt.items ? await creditsOfItems(appId, pmt.items, db) : parseCreditsMetadata(pmt.metadata?.credits, event.eventId, logger));
+        if (packs.length === 0) {
+          logger.error({ eventId: event.eventId, appId, userId, transactionId: pmt.transactionId, items: pmt.items }, 'A credit purchase paid for no credit pack of this app; nothing was granted');
+        }
+        for (const item of packs) {
           await creditService.addBoughtCredits(
             appId, userId, item.id, item.amount,
             `Credit purchase via ${event.eventId}`,
@@ -646,15 +775,22 @@ export async function processWebhookEvent(
         // mistaken for the first charge and gets no receipt, and no period is
         // recorded until the subscription event lands. So bind the invoice to
         // the row this user already has — but ONLY if that row holds no other
-        // live provider subscription: overwriting one would take the id the
+        // live provider subscription (one that is over may be replaced): overwriting one would take the id the
         // superseded-subscription guard in `subscription.created` needs in
         // order to cancel it, and that guard is what stops double billing.
         if (!sub) {
           const current = await subscriptionService.getSubscription(appId, userId);
-          if (!current.providerSubscriptionId || current.providerSubscriptionId === pmt.subscriptionId) {
+          if (current.detachedProviderSubscriptionId === pmt.subscriptionId) {
+            logger.info({ appId, userId, subscriptionId: pmt.subscriptionId }, 'Invoice of a subscription the row was taken off; the row stays as it is');
+          } else if (await isOver(pmt.subscriptionId, billingProvider)) {
+            logger.info({ appId, userId, subscriptionId: pmt.subscriptionId }, 'Invoice of a subscription that has ended; the row stays as it is');
+          } else if (!current.providerSubscriptionId || current.status === 'cancelled') {
+            // What the row says of an earlier plan that ended is not said of
+            // this one, which has just been paid for.
+            const standing = givesPaidTier(current);
             await subscriptionService.createOrUpdate(appId, userId, {
-              tier: current.tier,
-              status: current.status,
+              tier: standing ? current.tier : 'free',
+              status: standing ? current.status : 'active',
               billingCycle: current.billingCycle ?? undefined,
               cancelAtPeriodEnd: current.cancelAtPeriodEnd,
               providerSubscriptionId: pmt.subscriptionId,
@@ -676,35 +812,34 @@ export async function processWebhookEvent(
         }
 
         if (sub) {
-          const tierConfig = await getTierCreditConfig(appId, sub.tier, db);
-          const billingCycle = sub.billingCycle ?? 'monthly';
-
-          if (tierConfig?.credits) {
-            for (const credit of tierConfig.credits) {
-              const isYearly = billingCycle === 'yearly';
-              const reload = isYearly ? (credit.annualReload ?? 0) : (credit.monthlyReload ?? 0);
-              const cap = isYearly ? (credit.annualCap ?? reload) : (credit.monthlyCap ?? reload);
-
-              if (reload > 0) {
-                await creditService.reloadTierCredits(appId, sub.userId, credit.id, reload, cap);
-                logger.info({ appId, userId: sub.userId, creditTypeId: credit.id, reload, cap }, 'Reloaded tier credits');
-              }
-            }
+          // The credits of the period this payment covers. The plan is the one
+          // it was paid for: the row may name another by now, and then the
+          // subscription's own event settles the difference.
+          const present = pmt.settlesPlanChange ? await billingProvider?.readSubscription?.(pmt.subscriptionId) : null;
+          const covered = present
+            ? { start: present.currentPeriodStart, end: present.currentPeriodEnd, productId: present.items[0]?.productId }
+            : { start: pmt.periodStart, end: pmt.periodEnd, productId: pmt.billedProductId };
+          if (covered.start && covered.end) {
+            const start = new Date(covered.start);
+            const end = new Date(covered.end);
+            const paidTier = (await tierOfProduct(appId, covered.productId, db)) ?? sub.tier;
+            await creditService.settlePlanCredits(appId, sub.userId, {
+              subscriptionId: pmt.subscriptionId, tier: paidTier, billingCycle: cycleOf(start, end),
+              start, end, at: new Date(event.occurredAt), paid: true,
+              credits: (await getTierCreditConfig(appId, paidTier, db))?.credits ?? [],
+            });
           }
 
           // The period the invoice covers, from its line items. A renewal is
           // exactly the event that moves the period end, so it is written here
           // rather than waiting for a `subscription.updated` that may or may
           // not follow.
-          if (pmt.periodStart || pmt.periodEnd) {
-            await subscriptionService.createOrUpdate(appId, sub.userId, {
-              tier: sub.tier,
-              status: sub.status,
-              billingCycle: sub.billingCycle ?? undefined,
-              providerSubscriptionId: pmt.subscriptionId,
-              providerCustomerId: pmt.customerId ?? undefined,
-              currentPeriodStart: pmt.periodStart ? new Date(pmt.periodStart) : undefined,
-              currentPeriodEnd: pmt.periodEnd ? new Date(pmt.periodEnd) : undefined,
+          // Only the period, and only forward: an invoice says nothing about
+          // the plan or a cancellation, and a late one is about the past.
+          if (pmt.periodEnd) {
+            await subscriptionService.movePeriod(appId, sub.userId, pmt.subscriptionId, {
+              start: pmt.periodStart ? new Date(pmt.periodStart) : undefined,
+              end: new Date(pmt.periodEnd),
             });
           }
 
@@ -854,30 +989,31 @@ export async function processWebhookEvent(
       // here and the licence expires at once. A partial refund, and an
       // inquiry the bank has not acted on, are recorded and nothing more.
       //
-      // Refund and chargeback events carry no checkout metadata of their
-      // own, so the adapter resolves the user through the charge's invoice or
-      // customer before this runs; the fallbacks here are the same lookups
-      // every other handler has.
+      // Whose payment it was is settled before this runs: by the checkout's
+      // metadata, or by what the stack recorded about it (charge-owner.ts).
       const isDispute = event.eventType === 'payment.disputed';
-      const userId =
-        pmt.metadata?.user_id
-        ?? (pmt.subscriptionId ? await findUserByProviderSubId(appId, pmt.subscriptionId, db) : null)
-        ?? (pmt.customerId ? await findUserByProviderCustomerId(appId, pmt.customerId, db) : null);
+      const userId = pmt.metadata?.user_id;
+      if (!userId) throw new Error('A payment that came back reached its handler without an owner');
       const amount = majorUnits(pmt.amount);
       const kind = isDispute ? 'Dispute' : 'Refund';
 
-      if (!userId) {
-        logger.warn(
-          { eventId: event.eventId, transactionId: pmt.transactionId, subscriptionId: pmt.subscriptionId, customerId: pmt.customerId },
-          `${kind} for an unidentifiable user; recorded nothing`,
-        );
-        break;
-      }
-
-      await db.insert(financialTransactions).values({
+      // Delivered again after a failure further down, the event is in the books
+      // already. Another refund of the same payment carries other data.
+      const type = isDispute ? 'dispute' : 'refund';
+      const [booked] = await db
+        .select({ id: financialTransactions.id })
+        .from(financialTransactions)
+        .where(and(
+          eq(financialTransactions.appId, appId),
+          eq(financialTransactions.type, type),
+          eq(financialTransactions.providerReference, pmt.transactionId),
+          eq(financialTransactions.providerData, event.data),
+        ))
+        .limit(1);
+      if (!booked) await db.insert(financialTransactions).values({
         appId,
         userId,
-        type: isDispute ? 'dispute' : 'refund',
+        type,
         description: isDispute
           ? `Payment disputed (${pmt.disputeStatus ?? 'open'})`
           : (pmt.refundedInFull ? 'Payment refunded' : 'Payment partially refunded'),
@@ -928,13 +1064,7 @@ export async function processWebhookEvent(
           .where(eq(entitlementGrants.id, grant.id));
         const current = await subscriptionService.getSubscription(appId, userId);
         if (!hasLiveProviderSubscription(current) && current.tier === grant.tier) {
-          const kept = await fallbackTier(userId);
-          await subscriptionService.createOrUpdate(appId, userId, {
-            tier: kept ?? 'free',
-            status: kept ? 'active' : 'cancelled',
-            cancelledAt: new Date(),
-            providerCustomerId: current.providerCustomerId ?? undefined,
-          });
+          await subscriptionService.createOrUpdate(appId, userId, await rowAfterTheEnd(userId, { customerId: current.providerCustomerId }));
           await notifications.notify({
             key: 'subscription.ended',
             appId,
@@ -950,7 +1080,14 @@ export async function processWebhookEvent(
 
       if (pmt.checkoutType === 'credits') {
         const withdrawn: Array<{ id: string; asked: number; taken: number }> = [];
-        for (const item of parseCreditsMetadata(pmt.metadata?.credits, event.eventId, logger)) {
+        // What the ledger says this payment granted; the checkout's metadata
+        // for a payment booked under another reference.
+        const granted = await creditService.creditsBoughtWith(appId, userId, pmt.transactionId);
+        const items = perCreditType(granted.length > 0 ? granted : parseCreditsMetadata(pmt.metadata?.credits, event.eventId, logger));
+        if (items.length === 0) {
+          logger.error({ appId, userId, transactionId: pmt.transactionId }, 'A credit purchase came back and no record says how many credits it granted; withdraw them by hand');
+        }
+        for (const item of items) {
           const taken = await creditService.revokeBoughtCredits(
             appId, userId, item.id, item.amount, reason, pmt.transactionId,
             `refund_${pmt.transactionId}_${item.id}`,
@@ -961,14 +1098,22 @@ export async function processWebhookEvent(
         break;
       }
 
+      if (!pmt.subscriptionId && pmt.checkoutType !== 'subscription') {
+        logger.error(
+          { appId, userId, transactionId: pmt.transactionId, customerId: pmt.customerId },
+          `${kind} of a payment the stack has no record of; the money is recorded, nothing was withdrawn`,
+        );
+        break;
+      }
+
       // A subscription charge. Only the subscription that charge belongs to
       // is ended — a refund on a superseded subscription must not end the
-      // live one that replaced it.
+      // live one that replaced it, nor a plan the operator granted since.
       const current = await subscriptionService.getSubscription(appId, userId);
-      if (pmt.subscriptionId && current.providerSubscriptionId && current.providerSubscriptionId !== pmt.subscriptionId) {
+      if (pmt.subscriptionId && current.providerSubscriptionId !== pmt.subscriptionId && (current.providerSubscriptionId || current.cancelledAt)) {
         logger.warn(
           { appId, userId, refundedSubscriptionId: pmt.subscriptionId, liveSubscriptionId: current.providerSubscriptionId },
-          'Refunded charge belongs to a subscription the user no longer holds; the live one is untouched',
+          'Refunded charge belongs to a subscription the user no longer holds; the plan they have now is untouched',
         );
         break;
       }
@@ -978,20 +1123,18 @@ export async function processWebhookEvent(
           await billingProvider.cancelSubscription(current.providerSubscriptionId, 'immediately');
         } catch (err) {
           // The provider may already have ended it (a chargeback usually
-          // does). Logged, not fatal: the local withdrawal still happens.
+          // does). Anything else would leave a subscription that goes on
+          // charging without a plan: the event fails and is delivered again.
+          if (!(await isOver(current.providerSubscriptionId, billingProvider))) throw err;
           logger.warn({ err, appId, userId, subscriptionId: current.providerSubscriptionId }, 'Could not cancel the provider subscription after the charge came back');
         }
       }
 
       const endedTier = current.tier;
-      const kept = await fallbackTier(userId);
-      await subscriptionService.createOrUpdate(appId, userId, {
-        tier: kept ?? 'free',
-        status: kept ? 'active' : 'cancelled',
-        cancelledAt: new Date(),
-        providerSubscriptionId: current.providerSubscriptionId ?? undefined,
-        providerCustomerId: current.providerCustomerId ?? undefined,
-      });
+      await subscriptionService.createOrUpdate(appId, userId, await rowAfterTheEnd(userId, {
+        subscriptionId: current.providerSubscriptionId,
+        customerId: current.providerCustomerId,
+      }));
       await licenseService.withdraw(appId, userId, reason);
 
       if (endedTier !== 'free') {
@@ -1043,15 +1186,16 @@ async function fulfillOneTimePurchase(input: {
   db: PaygateDb;
   creditService: CreditService;
   subscriptionService: SubscriptionService;
+  licenseService: LicenseService;
   notifications: NotificationService;
   logger: Logger;
   billingProvider?: BillingProvider;
   entitlements?: Pick<EntitlementService, 'liveGrants'>;
 }): Promise<void> {
-  const { event, pmt, appId, userId, db, creditService, subscriptionService, notifications, logger, billingProvider, entitlements } = input;
-  const tier = pmt.metadata?.tier_key;
+  const { event, pmt, appId, userId, db, creditService, subscriptionService, licenseService, notifications, logger, billingProvider, entitlements } = input;
+  const tier = pmt.items ? await tierBoughtOnce(appId, pmt.items, db) : pmt.metadata?.tier_key;
   if (!tier) {
-    logger.error({ eventId: event.eventId, appId, userId }, 'A one-time purchase carries no tier_key; nothing could be unlocked');
+    logger.error({ eventId: event.eventId, appId, userId, transactionId: pmt.transactionId, items: pmt.items }, 'A one-time purchase names no tier that is sold once; nothing was unlocked');
     return;
   }
 
@@ -1080,7 +1224,7 @@ async function fulfillOneTimePurchase(input: {
   let refundVars: Record<string, unknown> = {};
   if (ending && billingProvider) {
     // The share left unused NOW, before the period facts go with the row.
-    const share = unusedShareNow(current, new Date());
+    const share = refundableShareNow(current, await licenseService.getCurrent(appId, userId), new Date());
     let ended = false;
     try {
       // No proration: Stripe would credit the rest to the customer's balance.
@@ -1090,6 +1234,7 @@ async function fulfillOneTimePurchase(input: {
     } catch (err) {
       logger.error({ err, appId, userId, subscriptionId: ending }, 'A one-time purchase could not end the running subscription; it must be cancelled by hand, and its unused term refunded');
     }
+    if (ended) await licenseService.withdraw(appId, userId, `Subscription ended by a one-time purchase of ${tier}`);
     if (ended && share > 0 && billingProvider.refundUnusedTerm) {
       try {
         const refund = await billingProvider.refundUnusedTerm(ending, share, `One-time purchase of ${tier}: unused ${(share * 100).toFixed(1)}% of the term`);
@@ -1124,7 +1269,7 @@ async function fulfillOneTimePurchase(input: {
   });
 
   const tierConfig = await getTierCreditConfig(appId, tier, db);
-  if (tierConfig) await creditService.handleTierChange(appId, userId, tierConfig, 'monthly');
+  if (tierConfig) await creditService.handleTierChange(appId, userId, tierConfig, 'monthly', pmt.transactionId);
 
   await notifications.notify({
     key: 'purchase.lifetime',
@@ -1229,6 +1374,13 @@ async function cancelSupersededSubscription(
 }
 
 /** The `credits` array a credit-pack checkout stamps into its metadata. */
+/** One amount per credit type: the grants of a payment are keyed by the payment and the type. */
+function perCreditType(items: Array<{ id: string; amount: number }>): Array<{ id: string; amount: number }> {
+  const amounts = new Map<string, number>();
+  for (const { id, amount } of items) amounts.set(id, (amounts.get(id) ?? 0) + amount);
+  return [...amounts].map(([id, amount]) => ({ id, amount }));
+}
+
 function parseCreditsMetadata(
   json: string | undefined,
   eventId: string,
@@ -1244,25 +1396,6 @@ function parseCreditsMetadata(
     logger.warn({ eventId }, 'Failed to parse credits from metadata');
     return [];
   }
-}
-
-async function findUserByProviderCustomerId(
-  appId: string,
-  providerCustomerId: string,
-  db: PaygateDb,
-): Promise<string | null> {
-  const result = await db
-    .select({ userId: subscriptions.userId })
-    .from(subscriptions)
-    .where(
-      and(
-        eq(subscriptions.appId, appId),
-        eq(subscriptions.providerCustomerId, providerCustomerId),
-      ),
-    )
-    .limit(1);
-
-  return result.length > 0 ? result[0].userId : null;
 }
 
 async function findUserByProviderSubId(
@@ -1324,46 +1457,74 @@ async function findSubscriptionByProviderId(
   return result.length > 0 ? result[0] : null;
 }
 
-async function resolveTierFromNormalized(
+/** A billing period is a month or a year; anything clearly longer than a quarter is a year. */
+function cycleOf(start: Date, end: Date): 'monthly' | 'yearly' {
+  return end.getTime() - start.getTime() > 100 * 86_400_000 ? 'yearly' : 'monthly';
+}
+
+/** The tier of this app a provider product stands for. */
+async function tierOfProduct(appId: string, productId: string | undefined, db: PaygateDb): Promise<string | null> {
+  if (!productId) return null;
+  const [config] = await db
+    .select({ tier: billingConfig.configKey })
+    .from(billingConfig)
+    .where(and(eq(billingConfig.appId, appId), eq(billingConfig.configType, 'tier'), eq(billingConfig.providerProductId, productId)))
+    .limit(1);
+  return config?.tier ?? null;
+}
+
+/**
+ * The tier a subscription is on: the one its product stands for. A product
+ * the app no longer lists (it was replaced since) leaves a running
+ * subscription on the tier it has, and starts the tier the stack stamped on
+ * the checkout. Anything else is not a tier of this app, and fails.
+ */
+async function tierOfSubscription(
   appId: string,
   sub: NormalizedSubscriptionData,
+  row: { tier: string; providerSubscriptionId?: string | null } | null,
   db: PaygateDb,
   logger: Logger,
 ): Promise<string> {
-  if (sub.items.length > 0) {
-    const productId = sub.items[0].productId;
+  const tier = await tierOfProduct(appId, sub.items[0]?.productId, db);
+  if (tier) return tier;
 
-    if (productId) {
-      const configs = await db
-        .select({
-          configKey: billingConfig.configKey,
-          providerProductId: billingConfig.providerProductId,
-        })
-        .from(billingConfig)
-        .where(
-          and(
-            eq(billingConfig.appId, appId),
-            eq(billingConfig.configType, 'tier'),
-            eq(billingConfig.providerProductId, productId),
-          ),
-        )
-        .limit(1);
-
-      if (configs.length > 0) {
-        return configs[0].configKey;
-      }
-    }
+  const kept = row?.providerSubscriptionId === sub.subscriptionId ? row.tier
+    : sub.metadataFromBrowser ? undefined : sub.metadata?.tier_key;
+  if (!kept) {
+    throw new Error(`Subscription ${sub.subscriptionId} is for product '${sub.items[0]?.productId ?? ''}', which is no tier of '${appId}'`);
   }
+  logger.warn({ appId, subscriptionId: sub.subscriptionId, productId: sub.items[0]?.productId, tier: kept }, 'The product of a subscription is no tier of the app any more; keeping the tier it was sold as');
+  return kept;
+}
 
-  logger.warn({ appId }, 'Could not resolve tier from subscription data, defaulting to "pro"');
-  return 'pro';
+/** The credits of the packs among the prices that were paid. */
+async function creditsOfItems(appId: string, items: Array<{ priceId: string; quantity: number }>, db: PaygateDb): Promise<Array<{ id: string; amount: number }>> {
+  const packs = await db
+    .select({ configData: billingConfig.configData, providerPriceIds: billingConfig.providerPriceIds })
+    .from(billingConfig)
+    .where(and(eq(billingConfig.appId, appId), eq(billingConfig.configType, 'credit_pack')));
+  return items.flatMap((item) => {
+    const pack = packs.find((p) => Object.values(priceIdsOf(p.providerPriceIds)).includes(item.priceId));
+    const credits = (pack?.configData as { credits?: Array<{ id: string; amount: number }> } | undefined)?.credits ?? [];
+    return credits.map((c) => ({ id: c.id, amount: c.amount * item.quantity }));
+  });
+}
+
+/** The tier whose price for buying it once was paid. */
+async function tierBoughtOnce(appId: string, items: Array<{ priceId: string }>, db: PaygateDb): Promise<string | undefined> {
+  const tiers = await db
+    .select({ configKey: billingConfig.configKey, configData: billingConfig.configData, providerPriceIds: billingConfig.providerPriceIds })
+    .from(billingConfig)
+    .where(and(eq(billingConfig.appId, appId), eq(billingConfig.configType, 'tier')));
+  return items.map((item) => tierForPrice(tiers, item.priceId)).find((m) => m?.interval === 'once')?.row.configKey;
 }
 
 async function getTierCreditConfig(
   appId: string,
   tier: string,
   db: PaygateDb,
-): Promise<{ credits: Array<{ id: string; addOnSubscription?: number; monthlyReload?: number; monthlyCap?: number; annualReload?: number; annualCap?: number }> } | null> {
+): Promise<{ credits: TierCredit[] } | null> {
   const configs = await db
     .select({ configData: billingConfig.configData })
     .from(billingConfig)
@@ -1378,9 +1539,7 @@ async function getTierCreditConfig(
 
   if (configs.length === 0) return null;
 
-  const configData = configs[0].configData as {
-    credits?: Array<{ id: string; addOnSubscription?: number; monthlyReload?: number; monthlyCap?: number; annualReload?: number; annualCap?: number }>;
-  };
+  const configData = configs[0].configData as { credits?: TierCredit[] };
 
   return { credits: configData.credits ?? [] };
 }

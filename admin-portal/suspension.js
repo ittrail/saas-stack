@@ -150,6 +150,19 @@ function suspensionCard({ user, actionBase, protectedNote, stateUnknown }) {
     </div>`;
 }
 
+/** On the form that deletes an account: a suspended one goes only when the operator says so. */
+function deleteSuspendedField(user) {
+  if (!user || !user.suspension) return '';
+  return `
+    <div class="form-group">
+      <label><input type="checkbox" name="evenIfSuspended" value="true" required style="width:auto;" data-testid="delete-even-if-suspended">
+        This account is suspended. Without it the suspension is gone and the person can register again. Delete it all the same.</label>
+    </div>`;
+}
+
+/** The order to platform-api that goes with it. */
+const deletionOrder = (form) => (form.evenIfSuspended === 'true' ? { evenIfSuspended: true } : undefined);
+
 /** The reason from the form: trimmed and cut to what the platform accepts. */
 function parseReason(value) {
   return String(value ?? '').trim().slice(0, MAX_REASON);
@@ -167,7 +180,7 @@ const OUTCOME_LABELS = {
  * The flash after a suspension or a lift, from platform-api's answer. Every
  * app is named with what it made of the news; one that did not confirm turns
  * the flash into a warning that says the account stays suspended and how to
- * retry. Everything dynamic is escaped: the flash is rendered as HTML.
+ * retry. One line for each thing to say; the page escapes the text (renderFlash).
  */
 function suspensionFlash(result, lifting) {
   const verb = lifting ? 'Suspension not lifted' : 'Not suspended';
@@ -175,10 +188,10 @@ function suspensionFlash(result, lifting) {
     const d = (result && result.data) || {};
     const msg = d.message || (d.error && d.error.message) || (typeof d.error === 'string' ? d.error : '') ||
       `platform-api answered ${result ? result.status : 'nothing'}`;
-    return { type: 'warning', message: `${verb}: ${escapeHtml(msg)}` };
+    return { type: 'warning', message: `${verb}: ${msg}` };
   }
   const d = result.data || {};
-  const who = escapeHtml(d.email || d.userId || 'The account');
+  const who = d.email || d.userId || 'The account';
   const apps = Array.isArray(d.apps) ? d.apps : [];
   const unconfirmed = Array.isArray(d.unconfirmed) ? d.unconfirmed : [];
   const kc = d.keycloak || {};
@@ -196,25 +209,25 @@ function suspensionFlash(result, lifting) {
   const appLine = apps.length === 0
     ? 'The account belongs to no app, so no app was told.'
     : `Apps: ${apps.map((a) => {
-        const label = OUTCOME_LABELS[a.outcome] || escapeHtml(String(a.outcome));
-        const status = a.status && a.outcome !== 'confirmed' ? ` (${escapeHtml(String(a.status))})` : '';
-        return `${escapeHtml(a.appId)} ${label}${status}`;
+        const label = OUTCOME_LABELS[a.outcome] || a.outcome;
+        const status = a.status && a.outcome !== 'confirmed' ? ` (${a.status})` : '';
+        return `${a.appId} ${label}${status}`;
       }).join('; ')}.`;
 
   const problems = [];
   if (unconfirmed.length > 0) {
     problems.push(
-      `${unconfirmed.map(escapeHtml).join(', ')} did not confirm. ` +
+      `${unconfirmed.join(', ')} did not confirm. ` +
         (lifting
           ? 'The account is enabled regardless; lift it again to re-send the notice.'
           : 'The account stays suspended regardless; suspend again to re-send the notice.'),
     );
   }
-  for (const w of kcWarnings) problems.push(escapeHtml(w));
+  problems.push(...kcWarnings);
 
   return {
     type: problems.length > 0 ? 'warning' : 'success',
-    message: [headline, appLine, ...problems].join('<br>'),
+    message: [headline, appLine, ...problems].join('\n'),
   };
 }
 
@@ -249,7 +262,7 @@ function registerSuspensionRoutes(app, { platformApi, requireSuperAdmin }) {
         );
         req.session.flash = suspensionFlash(result, lifting);
       } catch (err) {
-        req.session.flash = { type: 'warning', message: `${lifting ? 'Suspension not lifted' : 'Not suspended'}: ${escapeHtml(err.message)}` };
+        req.session.flash = { type: 'warning', message: `${lifting ? 'Suspension not lifted' : 'Not suspended'}: ${err.message}` };
       }
       return res.redirect(back);
     };
@@ -269,6 +282,8 @@ module.exports = {
   statusCell,
   suspensionBanner,
   suspensionCard,
+  deleteSuspendedField,
+  deletionOrder,
   suspensionFlash,
   suspensionSummary,
   protectedReason,

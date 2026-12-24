@@ -517,6 +517,11 @@ type ThemeDeclaration struct {
 type GDPRDeclaration struct {
 	DeleteUserURL     string `json:"deleteUserUrl"`
 	ExportUserDataURL string `json:"exportUserDataUrl"`
+	// SuspendUserURL is where the stack tells the app that the operator has
+	// suspended or reinstated a user. Set it if the app keeps sessions, tokens
+	// or public content of its own: the stack ends only the realm's sessions.
+	// The block is stored as declared, so an address that is left out is gone.
+	SuspendUserURL string `json:"suspendUserUrl,omitempty"`
 	// WebhookSecret signs every call and is at least 32 characters when set.
 	// Leave it EMPTY when re-declaring to keep the one already stored: the
 	// stack never returns it, and a converging boot has no business restating
@@ -551,7 +556,9 @@ type AppleStoreDeclaration struct {
 	KeyID      string `json:"keyId"`
 	PrivateKey string `json:"privateKey,omitempty"`
 	AppAppleID *int64 `json:"appAppleId,omitempty"`
-	// Environment is "production" or "sandbox"; empty leaves it to the stack.
+	// Environment is "production" or "sandbox", and purchases of the other
+	// one are refused. Empty accepts both; a sandbox purchase (TestFlight,
+	// Apple's reviewers) then unlocks its tier for 24 hours.
 	Environment string `json:"environment,omitempty"`
 	// Products maps a tier key to that tier's App Store product ids.
 	Products map[string]StoreProducts `json:"products"`
@@ -726,7 +733,11 @@ func (r Registration) Validate() error {
 		}
 	}
 	if r.GDPR != nil {
-		for field, u := range map[string]string{"DeleteUserURL": r.GDPR.DeleteUserURL, "ExportUserDataURL": r.GDPR.ExportUserDataURL} {
+		urls := map[string]string{"DeleteUserURL": r.GDPR.DeleteUserURL, "ExportUserDataURL": r.GDPR.ExportUserDataURL}
+		if r.GDPR.SuspendUserURL != "" {
+			urls["SuspendUserURL"] = r.GDPR.SuspendUserURL
+		}
+		for field, u := range urls {
 			if !strings.HasPrefix(u, "http://") && !strings.HasPrefix(u, "https://") {
 				return newError(CodeInvalidConfig, "GDPR.%s %q is not an absolute http(s) URL", field, u)
 			}

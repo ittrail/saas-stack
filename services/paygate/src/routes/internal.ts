@@ -4,7 +4,7 @@ import { z } from 'zod';
 import { eq, and } from 'drizzle-orm';
 import { billingConfig } from '@saas-stack/db';
 import type { PaygateDb } from '@saas-stack/db';
-import { ValidationError, STATEMENT_DESCRIPTOR_SUFFIX_RE, STATEMENT_DESCRIPTOR_SUFFIX_RULE, normalizeStatementDescriptorSuffix, productStatementDescriptor } from '@saas-stack/shared';
+import { ConflictError, ValidationError, STATEMENT_DESCRIPTOR_SUFFIX_RE, STATEMENT_DESCRIPTOR_SUFFIX_RULE, normalizeStatementDescriptorSuffix, productStatementDescriptor } from '@saas-stack/shared';
 import type { BillingProvider, Logger } from '@saas-stack/shared';
 
 import type { NotificationService } from '../services/notification-service.js';
@@ -190,6 +190,13 @@ export function internalBillingRoutes(options: InternalRouteOptions) {
     }
     return true;
   }
+
+  /**
+   * The app a product was created for, as the provider has it. A stored id says
+   * only what a row names, and all apps' products sit in one account.
+   */
+  const ownerOf = async (productId: string): Promise<string | undefined> =>
+    (await billingProvider.getProduct(productId)).metadata?.app_id;
 
   return async function (fastify: FastifyInstance): Promise<void> {
     fastify.addHook('preHandler', async (request, reply) => {
@@ -452,7 +459,11 @@ export function internalBillingRoutes(options: InternalRouteOptions) {
             // The card-statement text follows the declaration on every
             // convergence: set, changed, or (null) removed.
             if (productDescriptor !== undefined) {
-              await billingProvider.updateProduct(productId, { statementDescriptor: productDescriptor });
+              if (await ownerOf(productId) === appId) {
+                await billingProvider.updateProduct(productId, { statementDescriptor: productDescriptor });
+              } else {
+                logger.warn({ appId, tierKey: tier.key, productId }, 'The tier names a product that was not created for this app; its card-statement text stays as it is');
+              }
             }
           } else {
             // Create Paddle product (prefixed with app name for invoice clarity)
@@ -477,8 +488,16 @@ export function internalBillingRoutes(options: InternalRouteOptions) {
           if (dropped.length > 0) {
             logger.warn({ appId, tierKey: tier.key, dropped }, 'A tier no longer declares these intervals; they are no longer sold');
           }
-          for (const { interval, amount } of wanted) {
-            if (priceIds[interval]) continue;
+          const missing = wanted.filter(({ interval }) => !priceIds[interval]);
+          if (existing?.providerProductId && missing.length > 0) {
+            // None is a product somebody made by hand, which only the operator can name here.
+            const owner = await ownerOf(productId);
+            if (owner && owner !== appId) {
+              logger.error({ appId, tierKey: tier.key, productId, owner }, 'The tier names a product of another app; correct its row in billing_config');
+              throw new ConflictError(`Tier '${tier.key}' names a provider product that belongs to another app; the operator has to correct it`);
+            }
+          }
+          for (const { interval, amount } of missing) {
             const price = await billingProvider.createPrice(productId, {
               amount: toCents(amount),
               currency: tier.currency ?? 'EUR',
@@ -682,6 +701,10 @@ export function internalBillingRoutes(options: InternalRouteOptions) {
         // Archive each Paddle product (best-effort, log failures)
         for (const productId of productIds) {
           try {
+            if (await ownerOf(productId) !== appId) {
+              logger.warn({ productId, appId }, 'The app names a product that was not created for it; it is not archived');
+              continue;
+            }
             await billingProvider.archiveProduct(productId);
           } catch (err) {
             logger.warn({ err, productId, appId }, 'Failed to archive Paddle product during billing rollback');

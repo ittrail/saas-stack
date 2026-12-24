@@ -55,7 +55,7 @@ download its two files into a new folder:
 
 ```sh
 mkdir saas-stack && cd saas-stack
-TAG=v1.2.2
+TAG=v1.3.0
 curl -fLO "https://github.com/ittrail/saas-stack/releases/download/$TAG/compose.yaml"
 curl -fLO "https://github.com/ittrail/saas-stack/releases/download/$TAG/env.example"
 cp env.example .env
@@ -142,8 +142,35 @@ services:
       - "127.0.0.1:8080:80"
 ```
 
-Forward the four hostnames to that port, with the original `Host`, `X-Forwarded-For` and
-`X-Forwarded-Proto: https` ([Without the gate](configuration.md#without-the-gate)).
+Forward the four hostnames to that port, with the original `Host`, with
+`X-Forwarded-Proto: https`, and with the visitor's address, alone, in `X-Forwarded-For`
+([Without the gate](configuration.md#without-the-gate)). The rate limits and the address
+kept as proof of an order go by the last public address in that header. If your proxy
+passes on a list, and one of your own proxies with a public address is the last in it,
+all your visitors count as one and lock each other out. In nginx, that is:
+
+```nginx
+proxy_set_header X-Forwarded-For $remote_addr;
+```
+
+If another proxy stands in front of the one that forwards to the stack, name it there, so
+that its word about the visitor is taken and nobody else's. In Caddy, with the other proxy
+at `192.0.2.10`:
+
+```caddyfile
+{
+	servers {
+		trusted_proxies static 192.0.2.10
+		trusted_proxies_strict
+	}
+}
+
+auth.example.com {
+	reverse_proxy 127.0.0.1:8080 {
+		header_up X-Forwarded-For {client_ip}
+	}
+}
+```
 
 Either way, datastores publish no host ports.
 
@@ -256,6 +283,13 @@ the stack:
 ```sh
 docker compose -f docker-compose.yml -f compose.build.yaml up -d --build
 docker compose ps -a
+```
+
+MailHog shows every mail the stack sent, password-reset links included, to anybody who can
+open it. It therefore listens on the server itself only; read it through an SSH tunnel:
+
+```sh
+ssh -N -L 8025:127.0.0.1:8025 <server>   # then open http://localhost:8025/
 ```
 
 ### On a laptop without TLS

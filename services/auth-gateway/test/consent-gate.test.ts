@@ -462,6 +462,21 @@ describe('a sign-in that outlives its flow (docs/authentication.md, 2026-09-30)'
     await fastify.close();
   });
 
+  it("the login hop's answer is a code in the query, whatever way the app asked for its own", async () => {
+    for (const mode of ['form_post', 'fragment']) {
+      const { fastify } = await gateway();
+      const query = new URLSearchParams(APP_QUERY);
+      query.set('prompt', 'login');
+      query.set('response_mode', mode);
+      query.set('response_type', 'code id_token');
+      const start = await fastify.inject({ method: 'GET', url: `/start?q=${encodeURIComponent(query.toString())}` });
+      const login = new URL(start.headers.location as string);
+      assert.equal(login.searchParams.get('response_mode'), null, mode);
+      assert.equal(login.searchParams.get('response_type'), 'code');
+      await fastify.close();
+    }
+  });
+
   it('a login that returns to a live flow goes on as before', async () => {
     const { fastify } = await gateway({ appRecord: { displayName: 'App A', initiateLoginUri: START_OVER } });
     const { state, flowId, cookie } = await reachLogin(fastify);

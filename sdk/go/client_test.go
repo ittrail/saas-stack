@@ -70,6 +70,25 @@ func TestConfigValidate(t *testing.T) {
 	}
 }
 
+// A client that asks the gateway for its addresses sends the code there too:
+// that is where the app's rules for a sign-in are checked.
+func TestTokenEndpointFollowsDiscovery(t *testing.T) {
+	for _, tc := range []struct{ name, discovery, token, want string }{
+		{"the gateway's discovery", "http://auth-gateway:3000/api/v1/myapp/.well-known/openid-configuration", "",
+			"http://auth-gateway:3000/api/v1/myapp/protocol/openid-connect/token"},
+		{"its base", "http://auth-gateway:3000/api/v1/myapp/", "",
+			"http://auth-gateway:3000/api/v1/myapp/protocol/openid-connect/token"},
+		{"named by the app", "http://auth-gateway:3000/api/v1/myapp", "https://t.test/x", "https://t.test/x"},
+		{"the realm's discovery", "http://keycloak:8080/realms/saas-stack", "", ""},
+		{"no discovery address", "", "", ""},
+	} {
+		cfg := Config{Issuer: "https://auth.example.test/realms/saas-stack", DiscoveryURL: tc.discovery, TokenEndpoint: tc.token}
+		if got := cfg.tokenEndpoint(); got != tc.want {
+			t.Errorf("%s: tokenEndpoint() = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}
+
 // The issuer split is the setting most integrations get wrong, so the mapping
 // from what an app writes to what gets fetched is pinned here.
 func TestDiscoveryBase(t *testing.T) {
@@ -202,7 +221,7 @@ func TestCreateAuthorizationRequest(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	store := NewMemoryStore(0)
+	store := NewMemoryStore(0).ForBrowser("this-one")
 	maxAge := 300
 	req, err := client.CreateAuthorizationRequest(context.Background(), store, &AuthOptions{
 		ReturnTo:  "/dashboard",
@@ -276,6 +295,59 @@ func TestCreateAuthorizationRequest(t *testing.T) {
 	}
 }
 
+func TestReturnToIsAPathOfThisApp(t *testing.T) {
+	srv := discoveryServer(t, "")
+	client, err := New(Config{Issuer: srv.URL, ClientID: "demo-app", RedirectURI: "https://demo.example.test/auth/callback"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	comesBack := func(returnTo string) string {
+		t.Helper()
+		req, err := client.CreateAuthorizationRequest(context.Background(), NewMemoryStore(0).ForBrowser("this-one"), &AuthOptions{ReturnTo: returnTo})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return req.Transaction.ReturnTo
+	}
+
+	// The same two lists stand in every SDK's tests.
+	here := []string{"/", "/dashboard", "/a/b?x=1&next=https%3A%2F%2Fexample.org#top", "/search?q=a b", "/x//y", "/k\u00e4se"}
+	// Read as a browser reads an address, each of these is or may become
+	// another site.
+	elsewhere := []string{
+		"dashboard", "example.org", "https://example.org/", "//example.org/", "/\\example.org/", "/\\/example.org/",
+		"\\\\example.org/", "/a\\b", "/\t/example.org/", "\t//example.org/", "/\n/example.org/", "/\r\n/example.org/",
+		"/\x00/example.org/", "/\u0085/example.org/", " //example.org/", "/dashboard\n", "/%2F/example.org/", "/%2fexample.org/",
+		"/%5Cexample.org/", "javascript:alert(1)", "https://demo.example.test.example.org/", "https://demo.example.test@example.org/",
+		"https://demo.example.test//example.org/", "https://demo.example.test/\\example.org/", "/" + strings.Repeat("x", 2048),
+	}
+	for _, path := range here {
+		if got := comesBack(path); got != path {
+			t.Errorf("ReturnTo %q came back as %q", path, got)
+		}
+		if got := SafeReturnTo(path); got != path {
+			t.Errorf("SafeReturnTo(%q) = %q", path, got)
+		}
+	}
+	for _, other := range elsewhere {
+		if got := comesBack(other); got != "/" {
+			t.Errorf("ReturnTo %q came back as %q, want /", other, got)
+		}
+		if got := SafeReturnTo(other); got != "/" {
+			t.Errorf("SafeReturnTo(%q) = %q, want /", other, got)
+		}
+	}
+	if got := comesBack("https://demo.example.test/settings?tab=2"); got != "/settings?tab=2" {
+		t.Errorf("the app's own origin is its path, got %q", got)
+	}
+	if got := comesBack(""); got != "" {
+		t.Errorf("an unset ReturnTo came back as %q", got)
+	}
+	if got := SafeReturnTo(""); got != "/" {
+		t.Errorf("SafeReturnTo(\"\") = %q, want /", got)
+	}
+}
+
 func TestCreateAuthorizationRequestGeneratesFreshValues(t *testing.T) {
 	srv := discoveryServer(t, "")
 	client, err := New(Config{
@@ -286,7 +358,7 @@ func TestCreateAuthorizationRequestGeneratesFreshValues(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	store := NewMemoryStore(0)
+	store := NewMemoryStore(0).ForBrowser("this-one")
 	seen := map[string]bool{}
 	for i := 0; i < 25; i++ {
 		req, err := client.CreateAuthorizationRequest(context.Background(), store, nil)
@@ -369,7 +441,7 @@ func TestHandleCallbackRefusals(t *testing.T) {
 	}
 
 	// A live login, to have a real state to replay.
-	store := NewMemoryStore(0)
+	store := NewMemoryStore(0).ForBrowser("this-one")
 	req, err := client.CreateAuthorizationRequest(context.Background(), store, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -386,13 +458,13 @@ func TestHandleCallbackRefusals(t *testing.T) {
 		{
 			name:     "no state at all",
 			query:    url.Values{"code": {"abc"}},
-			store:    NewMemoryStore(0),
+			store:    NewMemoryStore(0).ForBrowser("this-one"),
 			wantCode: CodeInvalidState,
 		},
 		{
 			name:     "state nobody started",
 			query:    url.Values{"state": {"forged"}, "code": {"abc"}},
-			store:    NewMemoryStore(0),
+			store:    NewMemoryStore(0).ForBrowser("this-one"),
 			wantCode: CodeInvalidState,
 		},
 		{
@@ -400,10 +472,25 @@ func TestHandleCallbackRefusals(t *testing.T) {
 			// gateway 403 with access_denied means registration is closed for
 			// this app, not that the user typed the wrong password.
 			name:      "the IdP refused",
-			query:     url.Values{"state": {"anything"}, "error": {"access_denied"}, "error_description": {"registration is closed"}},
-			store:     NewMemoryStore(0),
+			query:     url.Values{"state": {req.State}, "error": {"access_denied"}, "error_description": {"registration is closed"}},
+			store:     store,
 			wantCode:  CodeAuthorizationError,
 			wantOAuth: "access_denied",
+		},
+		{
+			// A verification mail continues a login in a second tab: the first
+			// tab gets the error, the second one the code.
+			name:      "the login is still there after the IdP's error",
+			query:     url.Values{"state": {req.State}, "error": {"temporarily_unavailable"}, "error_description": {"expired"}},
+			store:     store,
+			wantCode:  CodeAuthorizationError,
+			wantOAuth: "temporarily_unavailable",
+		},
+		{
+			name:     "an error that belongs to no login here",
+			query:    url.Values{"state": {"nobody-issued-this"}, "error": {"access_denied"}, "error_description": {"Call 555-0100"}},
+			store:    store,
+			wantCode: CodeInvalidState,
 		},
 		{
 			name:     "state with no code",
@@ -430,8 +517,11 @@ func TestHandleCallbackRefusals(t *testing.T) {
 			if CodeOf(err) != tc.wantCode {
 				t.Fatalf("code = %q, want %q (%v)", CodeOf(err), tc.wantCode, err)
 			}
+			e, _ := AsError(err)
+			if tc.wantOAuth == "" && (e.OAuthError != "" || e.OAuthErrorDescription != "") {
+				t.Fatalf("words of a callback that belongs to no login were passed on: %+v", e)
+			}
 			if tc.wantOAuth != "" {
-				e, _ := AsError(err)
 				if e.OAuthError != tc.wantOAuth {
 					t.Fatalf("OAuthError = %q, want %q", e.OAuthError, tc.wantOAuth)
 				}

@@ -1,4 +1,4 @@
-import { pgTable, varchar, text, integer, boolean, decimal, timestamp, uuid, index, unique, check, primaryKey, jsonb, customType } from 'drizzle-orm/pg-core';
+import { pgTable, varchar, text, integer, boolean, decimal, timestamp, uuid, index, unique, uniqueIndex, check, primaryKey, jsonb, customType } from 'drizzle-orm/pg-core';
 import { sql } from 'drizzle-orm';
 
 export const subscriptions = pgTable(
@@ -40,6 +40,22 @@ export const subscriptions = pgTable(
   ],
 );
 
+export interface PlanPeriod {
+  /** The provider subscription. */
+  subscription: string;
+  tier: string;
+  cycle: 'monthly' | 'yearly';
+  /** When the billing period began (ISO 8601, like the two below). */
+  start: string;
+  /** `granted` is meant to last from here … */
+  from: string;
+  /** … to here, the end of the billing period. */
+  until: string;
+  granted: number;
+  /** Credits of a plan given back that had been spent; taken off the next ones. */
+  owed: number;
+}
+
 export const creditBalances = pgTable(
   'credit_balances',
   {
@@ -49,6 +65,10 @@ export const creditBalances = pgTable(
     tierBalance: integer('tier_balance').notNull().default(0),
     boughtBalance: integer('bought_balance').notNull().default(0),
     lastRefreshAt: timestamp('last_refresh_at', { withTimezone: true }),
+    // What a plan has granted for the running billing period, so that a
+    // period's credits come once and a plan change settles the difference
+    // (credit-service.ts, settlePlanCredits). Added by migrations/007.
+    planPeriod: jsonb('plan_period').$type<PlanPeriod>(),
     updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [
@@ -98,7 +118,7 @@ export const creditTransactions = pgTable(
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [
-    unique('uq_credit_txns_idempotency').on(table.idempotencyKey),
+    uniqueIndex('uq_credit_txns_key').on(table.appId, table.userId, table.type, table.idempotencyKey, table.balanceCategory),
     index('idx_credit_txns_app_user').on(table.appId, table.userId),
     index('idx_credit_txns_created').on(table.createdAt),
   ],
@@ -312,6 +332,8 @@ export const entitlementGrants = pgTable(
     latestTransactionId: varchar('latest_transaction_id', { length: 255 }),
     /** purchased | family_shared (Apple's inAppOwnershipType) */
     ownership: varchar('ownership', { length: 20 }),
+    /** Whose share of a family's purchase this is, as Apple names the member. */
+    memberId: varchar('member_id', { length: 255 }),
     environment: varchar('environment', { length: 20 }),
     autoRenew: boolean('auto_renew'),
     /** Null for a lifetime grant. */
@@ -322,6 +344,8 @@ export const entitlementGrants = pgTable(
     amountCurrency: varchar('amount_currency', { length: 3 }),
     revokedAt: timestamp('revoked_at', { withTimezone: true }),
     revokeReason: varchar('revoke_reason', { length: 255 }),
+    /** When the store signed or answered the state this row holds; an older one is not applied. */
+    stateAt: timestamp('state_at', { withTimezone: true }),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
   },

@@ -16,6 +16,7 @@ import { registerErrorHandler } from '../src/http/error-handler.js';
 import { userRoutes } from '../src/routes/users.js';
 import { attributeRoutes } from '../src/routes/attributes.js';
 import { identityProviderRoutes } from '../src/routes/identity-providers.js';
+import type { MailLimit } from '../src/middleware/mail-limit.js';
 import type { KeycloakStub } from './keycloak-stub.js';
 
 export const silentLogger = {
@@ -51,7 +52,7 @@ export function adapterFor(stub: KeycloakStub, sharedRealm: string | undefined):
 
 export async function buildGateway(
   stub: KeycloakStub,
-  options: { sharedRealm?: string } = { sharedRealm: 'saas-stack' },
+  options: { sharedRealm?: string; mailLimit?: MailLimit } = { sharedRealm: 'saas-stack' },
 ): Promise<GatewayUnderTest> {
   const adapter = adapterFor(stub, options.sharedRealm);
   const fastify = Fastify({ logger: false });
@@ -86,7 +87,7 @@ export async function buildGateway(
       return reply.status(401).send({ error: { code: 'UNAUTHORIZED', message: 'no key' } });
     });
     scope.addHook('preHandler', requireUserInApp);
-    await scope.register(userRoutes(adapter, { sharedRealm: shared }));
+    await scope.register(userRoutes(adapter, { sharedRealm: shared, mailLimit: options.mailLimit }));
     await scope.register(attributeRoutes(adapter));
     await scope.register(identityProviderRoutes(adapter, { sharedRealm: shared }));
   });

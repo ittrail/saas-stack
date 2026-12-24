@@ -18,6 +18,7 @@
 
 import { SignJWT, createLocalJWKSet, createRemoteJWKSet, importPKCS8, jwtVerify } from 'jose';
 import type { JSONWebKeySet, JWTPayload, JWTVerifyGetKey } from 'jose';
+import { storeRequest } from './http.js';
 
 // ---------------------------------------------------------------------------
 // Play Developer API
@@ -101,7 +102,11 @@ export interface GoogleVoidedPurchase {
   voidedQuantity?: number;
 }
 
-interface ServiceAccount { client_email: string; private_key: string; token_uri?: string; private_key_id?: string }
+interface ServiceAccount { client_email: string; private_key: string; private_key_id?: string }
+
+function parseJson(text: string): object {
+  try { return (JSON.parse(text) as object | null) ?? {}; } catch { return {}; }
+}
 
 export class GooglePlayClient {
   private readonly fetchImpl: typeof fetch;
@@ -133,7 +138,6 @@ export class GooglePlayClient {
   }
 
   private async fetchToken(now: Date): Promise<string> {
-    const aud = this.account.token_uri || GOOGLE_TOKEN_URI;
     this.key ??= importPKCS8(this.account.private_key, 'RS256').catch((err: unknown) => {
       this.key = null;
       throw new Error(`Google service account key does not import as an RS256 PKCS#8 key (${(err as Error).name})`);
@@ -142,17 +146,18 @@ export class GooglePlayClient {
     const assertion = await new SignJWT({ scope: ANDROID_PUBLISHER_SCOPE })
       .setProtectedHeader({ alg: 'RS256', typ: 'JWT', ...(this.account.private_key_id ? { kid: this.account.private_key_id } : {}) })
       .setIssuer(this.account.client_email)
-      .setAudience(aud)
+      .setAudience(GOOGLE_TOKEN_URI)
       .setIssuedAt(iat)
       .setExpirationTime(iat + 3600)
       .sign(await this.key);
 
-    const res = await this.fetchImpl(aud, {
+    // The key file's own `token_uri` is not used: an app wrote that file.
+    const res = await storeRequest(this.fetchImpl, GOOGLE_TOKEN_URI, {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
       body: new URLSearchParams({ grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer', assertion }).toString(),
     });
-    const body = (await res.json().catch(() => ({}))) as { access_token?: string; expires_in?: number; error?: string; error_description?: string };
+    const body = parseJson(res.text) as { access_token?: string; expires_in?: number; error?: string; error_description?: string };
     if (!res.ok || typeof body.access_token !== 'string') {
       throw new GooglePlayApiError(res.status, body.error ?? 'token_exchange_failed', body.error_description);
     }
@@ -166,7 +171,7 @@ export class GooglePlayClient {
   }
 
   private async call(method: 'GET' | 'POST', path: string, body?: unknown): Promise<unknown> {
-    const res = await this.fetchImpl(`${this.base()}${path}`, {
+    const res = await storeRequest(this.fetchImpl, `${this.base()}${path}`, {
       method,
       headers: {
         Authorization: `Bearer ${await this.accessToken()}`,
@@ -175,14 +180,12 @@ export class GooglePlayClient {
       },
       ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
     });
-    const text = await res.text();
-    let parsed: unknown = undefined;
-    try { parsed = text ? JSON.parse(text) : undefined; } catch { /* not JSON */ }
+    const parsed = parseJson(res.text);
     if (!res.ok) {
-      const err = (parsed as { error?: { status?: string; message?: string; errors?: Array<{ reason?: string }> } } | undefined)?.error;
+      const err = (parsed as { error?: { status?: string; message?: string; errors?: Array<{ reason?: string }> } }).error;
       throw new GooglePlayApiError(res.status, err?.errors?.[0]?.reason ?? err?.status, err?.message);
     }
-    return parsed ?? {};
+    return parsed;
   }
 
   /** GET purchases/subscriptionsv2/tokens/{token}. */

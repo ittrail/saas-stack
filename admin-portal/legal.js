@@ -367,16 +367,26 @@ function renderMarkdown(markdown) {
 // ── The page ────────────────────────────────────────────────────────────────
 
 /**
- * What the templates can say. Plain text, every one of them; Markdown syntax
- * in a value is not interpreted as such because the renderer escapes text and
- * only recognises structure the template itself wrote.
+ * A value as words on one line, whatever Markdown would make of it: its
+ * punctuation passes through the renderer as private-use characters, which mean
+ * nothing there, and `withPunctuation` puts it back into the finished HTML. `:`
+ * and `/` stay, because a link is checked for its scheme.
  */
+const PUNCTUATION = /[!-.;-@[-`{-~]/g;
+const asText = (value) =>
+  String(value ?? '')
+    .replace(/[\ue000-\uf8ff]/g, '')
+    .replace(/[\s\p{Cc}]+/gu, ' ')
+    .trim()
+    .replace(PUNCTUATION, (char) => String.fromCharCode(0xe000 + char.charCodeAt(0)));
+const withPunctuation = (html) =>
+  html.replace(/[\ue021-\ue07e]/g, (char) => escapeHtml(String.fromCharCode(char.charCodeAt(0) - 0xe000)));
+
+/** What the templates can say. Plain text, every one of them (asText). */
 function templateVars(apps) {
-  const address = BRAND_ADDRESS_LINES.join('  \n');
-  return {
+  const vars = {
     brandName: BRAND_NAME,
     legalName: BRAND_LEGAL_NAME || BRAND_NAME,
-    address,
     addressInline: BRAND_ADDRESS_LINES.join(', '),
     email: BRAND_EMAIL,
     phone: BRAND_PHONE,
@@ -390,12 +400,16 @@ function templateVars(apps) {
     termsUrl: LEGAL_URLS.terms,
     termsVersion: PLATFORM_TERMS_VERSION,
     paymentProvider: BILLING_PROVIDER === 'stripe' ? 'Stripe' : BILLING_PROVIDER === 'paddle' ? 'Paddle' : '',
+  };
+  return {
+    ...Object.fromEntries(Object.entries(vars).map(([name, value]) => [name, asText(value)])),
+    address: BRAND_ADDRESS_LINES.map(asText).join('  \n'),
     stripe: BILLING_PROVIDER === 'stripe',
     paddle: BILLING_PROVIDER === 'paddle',
     apps: (apps || []).map((a) => ({
-      name: a.displayName || a.appId,
-      domain: a.domain || '',
-      url: a.domain ? `https://${a.domain}` : '',
+      name: asText(a.displayName || a.appId),
+      domain: asText(a.domain),
+      url: a.domain ? asText(`https://${a.domain}`) : '',
     })),
   };
 }
@@ -454,7 +468,7 @@ function legalPage(doc, lang, apps) {
 
   let body;
   try {
-    body = renderMarkdown(fillTemplate(source.markdown, templateVars(apps)));
+    body = withPunctuation(renderMarkdown(fillTemplate(source.markdown, templateVars(apps))));
   } catch (err) {
     // A template that does not close its sections is the operator's file, not
     // the user's problem. Render it as it is — escaped — rather than nothing.

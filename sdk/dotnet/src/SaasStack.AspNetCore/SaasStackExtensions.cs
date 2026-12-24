@@ -84,6 +84,8 @@ public static class SaasStackExtensions
         cookie.LogoutPath = "/auth/logout";
         cookie.AccessDeniedPath = "/auth/denied";
         options.ConfigureCookie?.Invoke(cookie);
+        // Around what the app has set, so neither replaces the other.
+        new StackSessionCheck(options).Install(cookie);
     }
 
     private static void ConfigureOpenIdConnect(OpenIdConnectOptions oidc, SaasStackAuthOptions options)
@@ -194,7 +196,8 @@ public static class SaasStackExtensions
         // if the process was challenged before the registration landed.
         oidc.Events.OnAuthorizationCodeReceived = async context =>
         {
-            var secret = await ResolveClientSecret(context.HttpContext, context.Options).ConfigureAwait(false);
+            var secret = await ResolveClientSecret(
+                context.HttpContext.RequestServices, context.Options, context.HttpContext.RequestAborted).ConfigureAwait(false);
             if (secret is { Length: > 0 } && context.TokenEndpointRequest is { } request)
             {
                 request.ClientSecret = secret;
@@ -240,8 +243,27 @@ public static class SaasStackExtensions
             };
         }
 
-        // Last, so an app can override anything above.
+        // After everything above, so an app can override it.
         options.ConfigureOpenIdConnect?.Invoke(oidc);
+
+        // ── Where the user goes afterwards ────────────────────────────────────
+        //
+        // The handler redirects to AuthenticationProperties.RedirectUri as it stands,
+        // and an app fills that from a link anybody can write. Around the app's own
+        // OnTicketReceived, not instead of it: an app that wants to send its users to
+        // another site sets context.ReturnUri there, from a list of its own.
+        var ticketReceived = oidc.Events.OnTicketReceived;
+        oidc.Events.OnTicketReceived = context =>
+        {
+            if (context.ReturnUri is not null)
+            {
+                context.ReturnUri = StackUrls.SafeReturnTo(
+                    context.ReturnUri,
+                    options.AppOrigin(),
+                    $"{context.Request.Scheme}://{context.Request.Host}");
+            }
+            return ticketReceived(context);
+        };
     }
 
     /// <summary>
@@ -253,17 +275,18 @@ public static class SaasStackExtensions
     /// the whole proof, and the realm's refusal is the clear error rather than an empty
     /// string presented as a credential.
     /// </remarks>
-    private static async Task<string?> ResolveClientSecret(HttpContext http, OpenIdConnectOptions oidc)
+    internal static async Task<string?> ResolveClientSecret(
+        IServiceProvider services, OpenIdConnectOptions oidc, CancellationToken cancel)
     {
         if (oidc.ClientSecret is { Length: > 0 }) return oidc.ClientSecret;
 
-        var provider = http.RequestServices.GetService<StackClientSecretProvider>();
+        var provider = services.GetService<StackClientSecretProvider>();
         if (provider is null) return null;
 
         // Waits only while a registration is actually in flight, and only up to one
         // registration attempt. A cold-started app's first sign-in is a little slow; it
         // is not broken, and it does not need a restart.
-        return await provider.GetAsync(http.RequestAborted).ConfigureAwait(false);
+        return await provider.GetAsync(cancel).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -282,7 +305,7 @@ public static class SaasStackExtensions
     private static async Task ApplyDiscoveredClientSecret(HttpContext http, OpenIdConnectOptions oidc)
     {
         if (oidc.ClientSecret is { Length: > 0 }) return;
-        var secret = await ResolveClientSecret(http, oidc).ConfigureAwait(false);
+        var secret = await ResolveClientSecret(http.RequestServices, oidc, http.RequestAborted).ConfigureAwait(false);
         if (secret is { Length: > 0 }) oidc.ClientSecret = secret;
     }
 
@@ -328,7 +351,7 @@ public static class SaasStackExtensions
     /// SDK adds its two behaviours to whatever the handler (or the app's own override)
     /// actually built.
     /// </remarks>
-    private static void InstallConfigurationManager(OpenIdConnectOptions oidc, SaasStackAuthOptions options)
+    internal static void InstallConfigurationManager(OpenIdConnectOptions oidc, SaasStackAuthOptions options)
     {
         if (oidc.ConfigurationManager is null or StackConfigurationManager) return;
         oidc.ConfigurationManager = new StackConfigurationManager(

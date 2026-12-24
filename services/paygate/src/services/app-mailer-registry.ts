@@ -52,6 +52,8 @@ export class AppMailerRegistry {
     /** Opens a stored SMTP password. Empty when the operator configured none. */
     private readonly encryptionPassword: string,
     private readonly logger: Logger,
+    /** Whether an app's server may stand in the stack's own network (APP_SMTP_ALLOW_PRIVATE). */
+    private readonly options: { allowPrivate: boolean } = { allowPrivate: false },
   ) {}
 
   /** The stack's own transport, for callers that need it directly. */
@@ -122,6 +124,7 @@ export class AppMailerRegistry {
         // network. An app's transport is reached across the internet and
         // only the app's own declaration may relax it.
         requireTls: smtp.requireTls ?? true,
+        publicOnly: !this.options.allowPrivate,
         user: smtp.user,
         password,
         from: smtp.from,

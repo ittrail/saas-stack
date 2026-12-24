@@ -67,6 +67,12 @@ describe('the quote for buying once', () => {
     assert.deepEqual(quote.subscription, { tier: 'plus', billingCycle: 'yearly', endsNow: true, refund: { amount: '39.99', currency: 'EUR' }, share: 0.8 });
     assert.equal(quote.store, null);
     assert.equal(d.asked[0].id, 'sub_plus');
+    // A licence for the running term works offline until the term is over.
+    const licence = { plan: 'plus', graceUntil: new Date(NOW.getTime() + 292 * DAY).toISOString() };
+    const licensed = await quoteOneTimeSwitch({ ...d.deps, licences: { getCurrent: async () => licence } } as never, 'demoapp', 'u1', NOW);
+    assert.deepEqual([licensed.subscription?.endsNow, licensed.subscription?.refund], [true, null]);
+    const other = await quoteOneTimeSwitch({ ...d.deps, licences: { getCurrent: async () => ({ ...licence, plan: 'team' }) } } as never, 'demoapp', 'u1', NOW);
+    assert.ok(other.subscription?.refund);
     assert.ok(Math.abs(d.asked[0].share - 0.8) < 1e-9);
   });
 

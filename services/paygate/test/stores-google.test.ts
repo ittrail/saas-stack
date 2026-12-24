@@ -109,6 +109,27 @@ describe('the Play Developer API client', () => {
     assert.equal(apiCalls[0].url.pathname, `/androidpublisher/v3/applications/${PACKAGE}/purchases/subscriptionsv2/tokens/tok-1`);
   });
 
+  it('sends the assertion to Google, whatever address the key file names', async () => {
+    const g = fakeGoogle(() => ({ status: 200, body: {} }));
+    const file = JSON.stringify({ ...JSON.parse(serviceAccountJson), token_uri: 'http://service.test:8080/token' });
+    await new GooglePlayClient({ serviceAccountJson: file, packageName: PACKAGE, fetch: g.fn }).getSubscriptionV2('tok-1');
+    assert.deepEqual(g.calls.map((c) => c.url.origin), ['https://oauth2.googleapis.com', 'https://androidpublisher.googleapis.com']);
+  });
+
+  it('reads a bounded answer, in a bounded time, from the address it asked', async () => {
+    const inits: RequestInit[] = [];
+    const answer = (body: ConstructorParameters<typeof Response>[0]) => (async (_url: string | URL | Request, init?: RequestInit) => {
+      inits.push(init!);
+      return new Response(body, { status: 200 });
+    }) as typeof fetch;
+    let pulled = 0;
+    const endless = new ReadableStream<Uint8Array>({ pull(c) { pulled += 1; if (pulled > 40) c.close(); else c.enqueue(new Uint8Array(1024 * 1024)); } });
+    await assert.rejects(new GooglePlayClient({ serviceAccountJson, packageName: PACKAGE, fetch: answer(endless) }).accessToken(), /larger than/);
+    assert.ok(pulled < 20);
+    assert.equal(inits[0].redirect, 'error');
+    assert.ok(inits[0].signal);
+  });
+
   it('a new access token is fetched once the old one is about to expire', async () => {
     const g = fakeGoogle(() => ({ status: 200, body: {} }), { status: 200, body: { access_token: 'short', expires_in: 30 } });
     const client = new GooglePlayClient({ serviceAccountJson, packageName: PACKAGE, fetch: g.fn });

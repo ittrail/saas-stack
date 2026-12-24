@@ -1,7 +1,7 @@
 import Fastify, { type FastifyError } from 'fastify';
 import cors from '@fastify/cors';
 import helmet from '@fastify/helmet';
-import { createLogger, createRedisClient, AppError, checkRateLimit, createOriginChecker } from '@saas-stack/shared';
+import { createLogger, createRedisClient, AppError, createRateLimitHook, createOriginChecker } from '@saas-stack/shared';
 import type { RateLimitConfig } from '@saas-stack/shared';
 import { createPlatformDb } from '@saas-stack/db';
 import { loadPlatformApiConfig } from './config.js';
@@ -16,6 +16,7 @@ import { apiKeysRoutes } from './routes/api-keys.js';
 import { pendingAppsRoutes } from './routes/pending-apps.js';
 import { healthRoutes } from './routes/health.js';
 import { gdprRoutes } from './routes/gdpr.js';
+import { OpenErasures } from './services/open-erasures.js';
 import { suspensionRoutes } from './routes/suspension.js';
 import { consentRoutes } from './routes/consent.js';
 import { licensingRoutes } from './routes/licensing.js';
@@ -136,29 +137,12 @@ async function main() {
     windowSeconds: 60,
   };
 
-  fastify.addHook('onRequest', async (request, reply) => {
-    if (request.url === '/health') return;
-    let result;
-    try {
-      result = await checkRateLimit(redis, rateLimitConfig, request.ip);
-    } catch (err) {
-      // Fail closed: without Redis there is no rate limiting or lockout, so
-      // refuse traffic instead of silently dropping brute-force protection.
-      logger.error({ err }, 'Rate limiter unavailable (Redis down?), failing closed');
-      return reply.status(503).send({
-        error: { code: 'SERVICE_UNAVAILABLE', message: 'Service temporarily unavailable' },
-      });
-    }
-    reply.header('X-RateLimit-Limit', result.limit);
-    reply.header('X-RateLimit-Remaining', result.remaining);
-    if (!result.allowed) {
-      // Returned, so the handler is skipped in every Fastify configuration,
-      // not only while every onSend hook is synchronous (audit F-14).
-      return reply.status(429).send({
-        error: { code: 'RATE_LIMITED', message: 'Too many requests' },
-      });
-    }
-  });
+  fastify.addHook('onRequest', createRateLimitHook({
+    redis,
+    config: rateLimitConfig,
+    platformAdminKey: config.PLATFORM_ADMIN_KEY,
+    logger,
+  }));
 
   // Request logging
   fastify.addHook('onRequest', async (request) => {
@@ -219,7 +203,7 @@ async function main() {
   await fastify.register(appsRoutes(orchestrator, adminAuth, registrantAuth));
   await fastify.register(apiKeysRoutes(apiKeyService, adminAuth));
   await fastify.register(pendingAppsRoutes(orchestrator, adminAuth));
-  await fastify.register(gdprRoutes(orchestrator, config, logger, adminAuth, consent));
+  await fastify.register(gdprRoutes(orchestrator, config, logger, adminAuth, consent, new OpenErasures(db)));
   await fastify.register(suspensionRoutes(orchestrator, config, logger, adminAuth));
   await fastify.register(consentRoutes(orchestrator, consent, adminAuth, registrantAuth));
   await fastify.register(licensingRoutes(licensing, adminAuth));

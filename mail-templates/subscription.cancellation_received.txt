@@ -1,10 +1,10 @@
-Hello {{holderName}},
+Hello{{#holderName}} {{holderName}}{{/holderName}},
 
 This confirms that we received your cancellation on {{receivedAt}}. Below is
 what we received.
 
-  Name:           {{holderName}}
-  Email address:  {{email}}
+{{#holderName}}  Name:           {{holderName}}
+{{/holderName}}  Email address:  {{email}}
   Received:       {{receivedAt}}
   Type:           {{#extraordinary}}Extraordinary cancellation{{/extraordinary}}{{^extraordinary}}Ordinary cancellation{{/extraordinary}}{{#reason}}
   Reason:         {{reason}}{{/reason}}
@@ -22,7 +22,10 @@ Manage your {{storeName}} subscriptions: {{manageUrl}}
 {{/manageUrl}}{{/storeContracts}}{{#notFound}}
 Your request has been received and recorded. We will check it and reply to you
 at {{email}}.
-{{/notFound}}{{#extraordinary}}
+{{^holderName}}
+Somebody entered this address on our cancellation page. If it was not you, you
+can ignore this message.
+{{/holderName}}{{/notFound}}{{#extraordinary}}
 You asked for an extraordinary cancellation{{#reason}} for the reason given above{{/reason}}. We
 will review it and get back to you. In any case, your subscription is
 cancelled with effect from the end of its current term at the latest.

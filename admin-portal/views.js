@@ -2,7 +2,7 @@
 // already marked there; this module is one of them, moved verbatim.
 
 const { BRAND_NAME, BRAND_URL, BRAND_LEGAL_NAME, ACCOUNT_CONSOLE_URL, LEGAL_URLS } = require('./config');
-const { escapeHtml } = require('./util');
+const { escapeHtml, webLink } = require('./util');
 
 // ── HTML Templates ──────────────────────────────────────────────────────────
 const CSS = `
@@ -119,6 +119,7 @@ footer .legal-sep { margin: 0 0.4rem; color: #374151; }
  * else. Admins get the same link — an admin has a password to change too.
  */
 function layout(title, content, user, options = {}) {
+  const brand = escapeHtml(BRAND_NAME);
   const lang = /^[a-z]{2}(-[A-Za-z]{2,4})?$/.test(options.lang || '') ? options.lang : 'en';
   // Two doors: the console (Keycloak: password, devices, providers) and the
   // stack's own page (every app, a copy of the data, deletion).
@@ -129,7 +130,7 @@ function layout(title, content, user, options = {}) {
   if (user && user.isSuperAdmin) {
     nav = `
     <nav>
-      <div class="nav-brand">${BRAND_NAME} <span class="badge badge-admin">ADMIN</span></div>
+      <div class="nav-brand">${brand} <span class="badge badge-admin">ADMIN</span></div>
       <div class="nav-links">
         <a href="/dashboard">Dashboard</a>
         <a href="/apps">Apps</a>
@@ -144,7 +145,7 @@ function layout(title, content, user, options = {}) {
   } else if (user) {
     nav = `
     <nav>
-      <div class="nav-brand">${BRAND_NAME}</div>
+      <div class="nav-brand">${brand}</div>
       <div class="nav-links">
         <a href="/">Apps</a>
         ${accountLink}
@@ -154,7 +155,7 @@ function layout(title, content, user, options = {}) {
   } else {
     nav = `
     <nav>
-      <div class="nav-brand">${BRAND_NAME}</div>
+      <div class="nav-brand">${brand}</div>
       <div class="nav-links">
         <a href="/auth/login" class="btn btn-sm btn-outline">Login</a>
       </div>
@@ -164,7 +165,7 @@ function layout(title, content, user, options = {}) {
   return `<!DOCTYPE html>
 <html lang="${escapeHtml(lang)}"><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>${title} - ${BRAND_NAME}</title>
+<title>${escapeHtml(title)} - ${brand}</title>
 <style>${CSS}</style>
 </head><body>
 ${nav}
@@ -199,9 +200,15 @@ function legalFooter() {
 </footer>`;
 }
 
+/**
+ * The message after an action (`req.session.flash`). It is TEXT, and this is
+ * the one place that escapes it: a message often repeats what an app or
+ * another service answered. A line break in it is a line break on the page.
+ */
 function renderFlash(flash) {
   if (!flash) return '';
-  return `<div class="alert alert-${flash.type}">${flash.message}</div>`;
+  const lines = String(flash.message).split('\n').map(escapeHtml);
+  return `<div class="alert alert-${escapeHtml(flash.type)}">${lines.join('<br>')}</div>`;
 }
 
 /**
@@ -589,7 +596,7 @@ function appTermsCard(appId, declared, documents) {
         </h3>
         <table>
           ${row('Version', code(document.version))}
-          ${row('Document', `<a href="${escapeHtml(document.url)}" target="_blank" rel="noopener">${escapeHtml(document.url)}</a>`)}
+          ${row('Document', webLink(document.url, document.url))}
           ${row('Declared by', document.source === 'app'
             ? '<span class="badge badge-active">The app itself</span>'
             : '<span class="badge badge-free">The stack default</span>')}
@@ -637,7 +644,7 @@ function userConsentsCard(consents) {
         ? '<span class="badge badge-active">Accepted</span>'
         : '<span class="badge badge-warning">Declined</span>';
       const doc = c.document
-        ? `<a href="${escapeHtml(c.document.url)}" target="_blank" rel="noopener">document</a>`
+        ? webLink(c.document.url, 'document')
         : '<span class="text-muted">—</span>';
       return `<tr>
         <td>${scope}</td>

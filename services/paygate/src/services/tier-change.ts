@@ -41,6 +41,8 @@ export interface RowView {
   providerSubscriptionId: string | null | undefined;
   providerCustomerId: string | null | undefined;
   cancelAtPeriodEnd: boolean;
+  cancelledAt?: Date | string | null;
+  detachedProviderSubscriptionId?: string | null;
 }
 
 export interface TierConfigView {
@@ -58,7 +60,7 @@ export interface DetachedRow {
   cancelAtPeriodEnd: false;
   providerSubscriptionId: undefined;
   providerCustomerId: string | undefined;
-  /** Set when a provider subscription was ended by this change — the detachment marker `rowDetachedFrom` reads. */
+  /** Set when the row bears any trace of a provider subscription, still running or not — the detachment marker `rowDetachedFrom` reads. */
   cancelledAt: Date | undefined;
   /**
    * The provider subscription the row was taken off, kept for the erasure:
@@ -75,7 +77,7 @@ export type TierChangePlan =
   | { kind: 'priced'; priceId: string; billingCycle: 'monthly' | 'yearly' }
   | { kind: 'priceless'; cancelProvider: Effective | null; row: DetachedRow };
 
-const OVER = new Set(['cancelled', 'canceled', 'expired']);
+const OVER = new Set(['cancelled', 'canceled', 'expired', 'incomplete_expired']);
 
 export function planTierChange(
   sub: RowView,
@@ -118,6 +120,20 @@ export function planTierChange(
         'NO_SUBSCRIPTION_TO_CHANGE',
       );
     }
+    // The provider prorates a change against the invoice of the running
+    // period and takes for granted that it is paid: the unused part of the old
+    // price is credited either way. So a change waits until it IS paid -- a
+    // paused subscription is resumed first, an open payment settled first.
+    if (sub.status === 'paused') {
+      throw new AppError('This subscription is paused. Resume it before changing the plan.', 409, 'SUBSCRIPTION_PAUSED');
+    }
+    if (sub.status !== 'active' && sub.status !== 'trialing') {
+      throw new AppError(
+        'The last payment for this subscription is still open. Settle it (or update the payment method) before changing the plan.',
+        409,
+        'PAYMENT_OUTSTANDING',
+      );
+    }
     return { kind: 'priced', priceId, billingCycle: cycle };
   }
 
@@ -139,7 +155,9 @@ export function planTierChange(
       cancelAtPeriodEnd: false,
       providerSubscriptionId: undefined,
       providerCustomerId: sub.providerCustomerId ?? undefined,
-      cancelledAt: cancelProvider ? new Date() : undefined,
+      cancelledAt: cancelProvider || sub.providerSubscriptionId || sub.cancelledAt || sub.detachedProviderSubscriptionId || sub.providerCustomerId
+        ? new Date()
+        : undefined,
       detachedProviderSubscriptionId: sub.providerSubscriptionId ?? undefined,
     },
   };

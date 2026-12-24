@@ -1,10 +1,10 @@
-Hola, {{holderName}}:
+Hola{{#holderName}}, {{holderName}}{{/holderName}}:
 
 Le confirmamos que hemos recibido su cancelación el {{receivedAt}}. A
 continuación puede ver lo que hemos recibido.
 
-  Nombre:              {{holderName}}
-  Correo electrónico:  {{email}}
+{{#holderName}}  Nombre:              {{holderName}}
+{{/holderName}}  Correo electrónico:  {{email}}
   Recibida el:         {{receivedAt}}
   Tipo:                {{#extraordinary}}Cancelación extraordinaria{{/extraordinary}}{{^extraordinary}}Cancelación ordinaria{{/extraordinary}}{{#reason}}
   Motivo:              {{reason}}{{/reason}}
@@ -22,7 +22,10 @@ Gestionar suscripciones en {{storeName}}: {{manageUrl}}
 {{/manageUrl}}{{/storeContracts}}{{#notFound}}
 Hemos recibido y registrado su solicitud. La revisaremos y le responderemos a
 {{email}}.
-{{/notFound}}{{#extraordinary}}
+{{^holderName}}
+Esta dirección se ha introducido en nuestra página de cancelación. Si no ha sido
+usted, puede ignorar este mensaje.
+{{/holderName}}{{/notFound}}{{#extraordinary}}
 Ha solicitado una cancelación extraordinaria{{#reason}} por el motivo indicado arriba{{/reason}}. La
 revisaremos y nos pondremos en contacto con usted. En cualquier caso, su
 suscripción queda cancelada, como muy tarde, con efecto al final de su período

@@ -72,7 +72,8 @@ type Error struct {
 	// OAuthError is `error` from an OAuth error response, e.g. `access_denied`.
 	OAuthError string
 	// OAuthErrorDescription is `error_description` from an OAuth error
-	// response. On a gateway refusal this is the sentence to show the user.
+	// response. On a gateway refusal this is the sentence to show the user, as
+	// text: escape it before it goes into HTML.
 	OAuthErrorDescription string
 	// Status is the HTTP status of a failed request, when there was one.
 	Status int

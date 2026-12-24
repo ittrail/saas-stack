@@ -22,6 +22,7 @@ import type {
 } from '@saas-stack/shared';
 import { ProviderError } from '@saas-stack/shared';
 import type { Logger } from '@saas-stack/shared';
+import { apiPath } from '../api-path.js';
 
 interface PaddleAdapterConfig {
   apiKey: string;
@@ -98,12 +99,12 @@ export class PaddleAdapter implements BillingProvider {
     if (data.description !== undefined) body.description = data.description;
     if (data.metadata !== undefined) body.custom_data = data.metadata;
 
-    const paddleProduct = await this.request<PaddleProduct>('PATCH', `/products/${productId}`, body);
+    const paddleProduct = await this.request<PaddleProduct>('PATCH', apiPath`/products/${productId}`, body);
     return this.mapProduct(paddleProduct);
   }
 
   async getProduct(productId: string): Promise<ProductResult> {
-    const paddleProduct = await this.request<PaddleProduct>('GET', `/products/${productId}`);
+    const paddleProduct = await this.request<PaddleProduct>('GET', apiPath`/products/${productId}`);
     return this.mapProduct(paddleProduct);
   }
 
@@ -113,7 +114,7 @@ export class PaddleAdapter implements BillingProvider {
   }
 
   async archiveProduct(productId: string): Promise<void> {
-    await this.request('PATCH', `/products/${productId}`, { status: 'archived' });
+    await this.request('PATCH', apiPath`/products/${productId}`, { status: 'archived' });
   }
 
   // ---- Prices ----
@@ -146,17 +147,17 @@ export class PaddleAdapter implements BillingProvider {
     if (data.description !== undefined) body.description = data.description;
     if (data.metadata !== undefined) body.custom_data = data.metadata;
 
-    const paddlePrice = await this.request<PaddlePrice>('PATCH', `/prices/${priceId}`, body);
+    const paddlePrice = await this.request<PaddlePrice>('PATCH', apiPath`/prices/${priceId}`, body);
     return this.mapPrice(paddlePrice);
   }
 
   async listPrices(productId: string): Promise<PriceResult[]> {
-    const result = await this.request<PaddlePrice[]>('GET', `/prices?product_id=${productId}`);
+    const result = await this.request<PaddlePrice[]>('GET', apiPath`/prices?product_id=${productId}`);
     return result.map((p) => this.mapPrice(p));
   }
 
   async archivePrice(priceId: string): Promise<void> {
-    await this.request('PATCH', `/prices/${priceId}`, { status: 'archived' });
+    await this.request('PATCH', apiPath`/prices/${priceId}`, { status: 'archived' });
   }
 
   // ---- Checkout (Paddle uses transactions) ----
@@ -200,33 +201,42 @@ export class PaddleAdapter implements BillingProvider {
   // ---- Subscriptions ----
 
   async getSubscription(subscriptionId: string): Promise<SubscriptionResult> {
-    const paddleSub = await this.request<PaddleSubscription>('GET', `/subscriptions/${subscriptionId}`);
+    const paddleSub = await this.request<PaddleSubscription>('GET', apiPath`/subscriptions/${subscriptionId}`);
     return this.mapSubscription(paddleSub);
+  }
+
+  async readSubscription(subscriptionId: string): Promise<NormalizedSubscriptionData | null> {
+    try {
+      return this.normalizeSubscriptionData(await this.request<Record<string, unknown>>('GET', apiPath`/subscriptions/${subscriptionId}`));
+    } catch (err) {
+      if (err instanceof ProviderError && err.message.includes('API error 404')) return null;
+      throw err;
+    }
   }
 
   async cancelSubscription(subscriptionId: string, effective: 'immediately' | 'end_of_period'): Promise<SubscriptionResult> {
     const body = {
       effective_from: effective === 'immediately' ? 'immediately' : 'next_billing_period',
     };
-    const paddleSub = await this.request<PaddleSubscription>('POST', `/subscriptions/${subscriptionId}/cancel`, body);
+    const paddleSub = await this.request<PaddleSubscription>('POST', apiPath`/subscriptions/${subscriptionId}/cancel`, body);
     return this.mapSubscription(paddleSub);
   }
 
   async revertCancelSubscription(subscriptionId: string): Promise<SubscriptionResult> {
     // Paddle: set scheduled_change to null to remove a pending cancellation
-    const paddleSub = await this.request<PaddleSubscription>('PATCH', `/subscriptions/${subscriptionId}`, {
+    const paddleSub = await this.request<PaddleSubscription>('PATCH', apiPath`/subscriptions/${subscriptionId}`, {
       scheduled_change: null,
     });
     return this.mapSubscription(paddleSub);
   }
 
   async pauseSubscription(subscriptionId: string): Promise<SubscriptionResult> {
-    const paddleSub = await this.request<PaddleSubscription>('POST', `/subscriptions/${subscriptionId}/pause`, {});
+    const paddleSub = await this.request<PaddleSubscription>('POST', apiPath`/subscriptions/${subscriptionId}/pause`, {});
     return this.mapSubscription(paddleSub);
   }
 
   async resumeSubscription(subscriptionId: string): Promise<SubscriptionResult> {
-    const paddleSub = await this.request<PaddleSubscription>('POST', `/subscriptions/${subscriptionId}/resume`, {
+    const paddleSub = await this.request<PaddleSubscription>('POST', apiPath`/subscriptions/${subscriptionId}/resume`, {
       effective_from: 'immediately',
     });
     return this.mapSubscription(paddleSub);
@@ -237,7 +247,7 @@ export class PaddleAdapter implements BillingProvider {
     newPriceId: string,
     options: UpdateSubscriptionOptions = {},
   ): Promise<SubscriptionResult> {
-    const paddleSub = await this.request<PaddleSubscription>('PATCH', `/subscriptions/${subscriptionId}`, {
+    const paddleSub = await this.request<PaddleSubscription>('PATCH', apiPath`/subscriptions/${subscriptionId}`, {
       items: [
         {
           price_id: newPriceId,
@@ -261,7 +271,7 @@ export class PaddleAdapter implements BillingProvider {
   }
 
   async getCustomer(customerId: string): Promise<CustomerResult> {
-    const paddleCustomer = await this.request<PaddleCustomer>('GET', `/customers/${customerId}`);
+    const paddleCustomer = await this.request<PaddleCustomer>('GET', apiPath`/customers/${customerId}`);
     return this.mapCustomer(paddleCustomer);
   }
 
@@ -271,19 +281,19 @@ export class PaddleAdapter implements BillingProvider {
     if (data.email !== undefined) body.email = data.email;
     if (data.metadata !== undefined) body.custom_data = data.metadata;
 
-    const paddleCustomer = await this.request<PaddleCustomer>('PATCH', `/customers/${customerId}`, body);
+    const paddleCustomer = await this.request<PaddleCustomer>('PATCH', apiPath`/customers/${customerId}`, body);
     return this.mapCustomer(paddleCustomer);
   }
 
   async getCustomerPortalUrl(customerId: string, _returnUrl?: string): Promise<string> {
-    const result = await this.request<{ urls: { portal: string } }>('GET', `/customers/${customerId}/portal-sessions`);
+    const result = await this.request<{ urls: { portal: string } }>('GET', apiPath`/customers/${customerId}/portal-sessions`);
     return result.urls.portal;
   }
 
   // ---- Invoices ----
 
   async getTransactionInvoiceUrl(transactionId: string): Promise<string> {
-    const result = await this.request<{ url: string }>('GET', `/transactions/${transactionId}/invoice`);
+    const result = await this.request<{ url: string }>('GET', apiPath`/transactions/${transactionId}/invoice`);
     return result.url;
   }
 
@@ -414,6 +424,8 @@ export class PaddleAdapter implements BillingProvider {
       currentPeriodEnd: d.current_billing_period?.ends_at,
       cancelAtPeriodEnd: d.scheduled_change?.action === 'cancel',
       metadata: d.custom_data,
+      // Paddle.js opens a checkout with any custom data it is given.
+      metadataFromBrowser: true,
     };
   }
 
@@ -431,7 +443,9 @@ export class PaddleAdapter implements BillingProvider {
         amount: d.totals?.total ?? '0',
         currency: d.currency_code ?? 'EUR',
         metadata: {},
-        refundedInFull: d.type === 'full',
+        // A credit is no money given back: Paddle keeps it on the customer's
+        // balance for the next payment, as it does after a cheaper plan.
+        refundedInFull: d.type === 'full' && d.action !== 'credit',
         disputeStatus:
           d.action === 'chargeback' ? 'open'
           : d.action === 'chargeback_reverse' ? 'won'
@@ -446,12 +460,25 @@ export class PaddleAdapter implements BillingProvider {
       customer_id?: string;
       details?: { totals?: { total: string; currency_code: string } };
       custom_data?: Record<string, string>;
+      origin?: string;
+      billing_period?: { starts_at?: string; ends_at?: string } | null;
+      items?: Array<{ price?: { id?: string; product_id?: string }; quantity?: number }>;
     };
+    // A change, an extra charge or a new card is no billing period of its own.
+    const covers = ['subscription_update', 'subscription_charge', 'subscription_payment_method_change'].includes(d.origin ?? '')
+      ? undefined
+      : d.billing_period;
 
     return {
       transactionId: d.id,
       subscriptionId: d.subscription_id,
       customerId: d.customer_id,
+      items: (d.items ?? []).map((i) => ({ priceId: i.price?.id ?? '', quantity: i.quantity ?? 1 })),
+      periodStart: covers?.starts_at,
+      periodEnd: covers?.ends_at,
+      billedProductId: covers ? d.items?.map((i) => i.price?.product_id).find(Boolean) : undefined,
+      billingReason: d.origin,
+      settlesPlanChange: d.origin === 'subscription_update',
       amount: d.details?.totals?.total ?? '0',
       currency: d.details?.totals?.currency_code ?? 'EUR',
       checkoutType: d.custom_data?.checkout_type,
@@ -462,9 +489,16 @@ export class PaddleAdapter implements BillingProvider {
   private mapEventType(paddleEvent: string, obj?: Record<string, unknown>): WebhookEventType | null {
     // An adjustment is a refund, a credit, or a chargeback; only its `action`
     // says which, and a chargeback is money the bank took, not money given.
-    if (paddleEvent === 'adjustment.created') {
-      const action = (obj as { action?: string } | undefined)?.action ?? '';
-      return action.startsWith('chargeback') ? 'payment.disputed' : 'payment.refunded';
+    // Most refunds are only requests when they are created (`pending_approval`)
+    // and count from the update that approves them; everything else is final
+    // when it is created.
+    if (paddleEvent === 'adjustment.created' || paddleEvent === 'adjustment.updated') {
+      const { action = '', status } = (obj ?? {}) as { action?: string; status?: string };
+      const updated = paddleEvent === 'adjustment.updated';
+      if (action === 'refund') return status === 'approved' || (!updated && !status) ? 'payment.refunded' : null;
+      if (updated) return null;
+      if (action.startsWith('chargeback')) return 'payment.disputed';
+      return action === 'credit' ? 'payment.refunded' : null;
     }
 
     const eventMap: Record<string, WebhookEventType> = {

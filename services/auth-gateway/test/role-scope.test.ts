@@ -126,6 +126,59 @@ describe('ensureNarrowRoleScope', () => {
   });
 });
 
+describe('withoutServerErrors', () => {
+  const narrow = (stub: KeycloakStub) => {
+    const adapter = adapterFor(stub, REALM);
+    return adapter.withoutServerErrors(async () => {
+      await adapter.ensureNarrowRoleScope(REALM);
+      await adapter.ensureNoAdminCliPasswordGrant(REALM);
+      return true;
+    });
+  };
+
+  it('is what the work says while Keycloak answers', async () => {
+    const stub = realmWith();
+    stub.addClient('notes-app');
+    assert.equal(await narrow(stub), true);
+    assert.equal(await adapterFor(stub, REALM).withoutServerErrors(async () => false), false);
+  });
+
+  it('is false when a call got no answer at all, though the step only warned', async () => {
+    const stub = realmWith();
+    const direct = stub.fetch;
+    const adapter = adapterFor(Object.assign(Object.create(stub) as KeycloakStub, {
+      fetch: (async (input, init) => {
+        if (String(input).includes('/required-actions/delete_account')) throw new DOMException('timed out', 'TimeoutError');
+        return direct(input, init);
+      }) as typeof direct,
+    }), REALM);
+    assert.equal(await adapter.withoutServerErrors(async () => {
+      await adapter.ensureSharedRealm();
+      return true;
+    }), false);
+  });
+
+  it('is false when a step only warned about a Keycloak that cannot answer, so that the set-up is done again', async () => {
+    for (const failure of [
+      { method: 'GET', path: /\/clients$/, status: 503 },
+      { method: 'POST', path: /scope-mappings\/realm$/, status: 500 },
+      { method: 'PUT', path: /\/clients\/[^/]+$/, status: 503 },
+    ]) {
+      const stub = realmWith();
+      stub.addClient('notes-app');
+      stub.failWhen.push(failure);
+      assert.equal(await narrow(stub), false, `${failure.method} ${failure.status}`);
+    }
+  });
+
+  it('does not count a refusal: the same call would be refused again', async () => {
+    const stub = realmWith();
+    stub.addClient('notes-app');
+    stub.failWhen.push({ method: 'POST', path: /scope-mappings\/realm$/, status: 403 });
+    assert.equal(await narrow(stub), true);
+  });
+});
+
 describe('ensureNoAdminCliPasswordGrant', () => {
   it("turns off the shared realm admin-cli's password grant, and nothing else", async () => {
     const stub = realmWith();

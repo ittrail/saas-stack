@@ -32,7 +32,7 @@ preview opens the full page.
 | **Offline licences** | Ed25519 root and per-app signing keys, entitlement limits, installation binding and controlled transfers |
 | **Mail** | Localized transactional templates, per-app overrides and per-app SMTP relays |
 | **Integrations** | Web Components, a Node.js OIDC client and SDKs for Go, Python and .NET |
-| **MCP** | Protected-resource discovery, scoped authorization, consent enforcement and optional dynamic client registration |
+| **MCP** | Protected-resource discovery, scoped authorization, consent enforcement, client metadata documents and optional dynamic client registration |
 | **Operations** | Operator portal, cross-app user directory, subscription and transaction views, GDPR webhooks and user suspension |
 
 The application declares its own redirect URIs, plans, credit types, consent documents,
@@ -66,7 +66,7 @@ A server runs a release, not a checkout: a folder with the release's `compose.ya
 names the four images by digest, and an `.env` written from its `env.example`.
 
 ```sh
-TAG=v1.2.2
+TAG=v1.3.0
 curl -fLO "https://github.com/ittrail/saas-stack/releases/download/$TAG/compose.yaml"
 curl -fLO "https://github.com/ittrail/saas-stack/releases/download/$TAG/env.example"
 cp env.example .env && chmod 600 .env    # then edit it, see below

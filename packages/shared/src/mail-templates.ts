@@ -214,6 +214,11 @@ function stringify(value: unknown): string {
   return String(value);
 }
 
+/** What one render may take: tokens read, characters written, sections open. */
+const MAX_STEPS = 100_000;
+const MAX_OUTPUT = 1_000_000;
+const MAX_DEPTH = 100;
+
 /**
  * A deliberately small mustache subset: `{{name}}` (escaped in HTML mode),
  * `{{&name}}` (raw), `{{#name}}…{{/name}}` (section, iterating arrays), and
@@ -224,20 +229,39 @@ function stringify(value: unknown): string {
  *
  * Throws on an unbalanced or unclosed section, which is what makes "a template
  * that fails to render falls back" a real behaviour rather than a hope.
+ *
+ * It is a bounded amount of work, too: every app's mails are rendered in one
+ * process. A list cannot be opened inside itself, where it would multiply by
+ * its own length at every level, and a render that takes more steps or grows
+ * larger than any mail does is given up.
  */
 export function renderTemplate(template: string, vars: TemplateVars, mode: 'html' | 'text'): string {
   const tokens = template.split(/(\{\{[#^/&]?\s*[\w.]+\s*\}\})/g);
   let index = 0;
+  let steps = 0;
+  let written = 0;
+  let depth = 0;
+  const openLists = new Set<string>();
+  const tooMuch = () => new Error('Template asks for too much: it repeats, nests or writes more than a mail can hold');
+  const emit = (text: string): string => {
+    written += text.length;
+    if (written > MAX_OUTPUT) throw tooMuch();
+    return text;
+  };
 
   function walk(stopTag: string | null): string {
+    depth += 1;
+    if (depth > MAX_DEPTH) throw tooMuch();
     let out = '';
     while (index < tokens.length) {
+      steps += 1;
+      if (steps > MAX_STEPS) throw tooMuch();
       const token = tokens[index];
       index += 1;
 
       const match = /^\{\{([#^/&]?)\s*([\w.]+)\s*\}\}$/.exec(token);
       if (!match) {
-        out += token;
+        out += emit(token);
         continue;
       }
 
@@ -247,6 +271,7 @@ export function renderTemplate(template: string, vars: TemplateVars, mode: 'html
         if (stopTag !== name) {
           throw new Error(`Template has a closing {{/${name}}} with no matching section`);
         }
+        depth -= 1;
         return out;
       }
 
@@ -256,6 +281,8 @@ export function renderTemplate(template: string, vars: TemplateVars, mode: 'html
         const shouldRender = sigil === '#' ? truthy(value) : !truthy(value);
 
         if (sigil === '#' && Array.isArray(value)) {
+          if (openLists.has(name)) throw new Error(`Template opens the list {{#${name}}} inside itself`);
+          openLists.add(name);
           let rendered = '';
           for (const item of value) {
             index = start;
@@ -271,6 +298,7 @@ export function renderTemplate(template: string, vars: TemplateVars, mode: 'html
             renderScope(vars, name);
             // Nothing to emit.
           }
+          openLists.delete(name);
           out += rendered;
           continue;
         }
@@ -281,7 +309,7 @@ export function renderTemplate(template: string, vars: TemplateVars, mode: 'html
       }
 
       const value = stringify(lookup(vars, name));
-      out += sigil === '&' || mode === 'text' ? value : escapeHtml(value);
+      out += emit(sigil === '&' || mode === 'text' ? value : escapeHtml(value));
     }
 
     if (stopTag !== null) {
@@ -521,9 +549,9 @@ function builtinTemplate(key: MailTemplateKey, lang: MailLocale = 'en'): MailTem
   const hello = BUILTIN_FRAME[lang].hello;
   return {
     subject: BUILTIN_SUBJECTS[lang][key],
-    text: `${hello} {{holderName}},\n\n${body}\n\n-- {{brandName}}`,
+    text: `${hello}{{#holderName}} {{holderName}}{{/holderName}},\n\n${body}\n\n-- {{brandName}}`,
     html:
-      `<p>${hello} {{holderName}},</p>` +
+      `<p>${hello}{{#holderName}} {{holderName}}{{/holderName}},</p>` +
       body
         .split('\n\n')
         .map((paragraph) => `<p>${paragraph.replace(/\n/g, '<br>')}</p>`)

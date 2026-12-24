@@ -92,6 +92,15 @@ in `admin-portal` once. The Compose CI job parses all deployment files
 with their example environment; the release dry run builds the four images, starts each
 one and pushes them to a registry on the CI runner, as a release would.
 
+PayGate's tests of its own SQL (orders of events, locks, migrations) run where
+`PAYGATE_TEST_DATABASE_URL` names a PostgreSQL server they may create databases on, as the
+CI job does, and are skipped without it:
+
+```sh
+docker run --rm -d -p 5432:5432 -e POSTGRES_HOST_AUTH_METHOD=trust postgres:17-alpine
+PAYGATE_TEST_DATABASE_URL=postgres://postgres@localhost:5432/postgres npm run test:unit
+```
+
 ## End-to-end suites
 
 These are integration proofs, not unit tests. They need a running development stack; some
@@ -108,7 +117,7 @@ change and review each script's fixture cleanup before running it against a shar
 | `npm run test:mail` | Transactional templates against MailHog and Postgres |
 | `npm run test:admin-users` / `test:settings` | Directory, suspension and realm sign-in policy |
 | `npm run test:compliance` | GDPR erasure and provider-side cleanup |
-| `npm run test:mcp-oauth` | MCP discovery, authorization and consent |
+| `npm run test:mcp-oauth` | MCP discovery, authorization and consent, with a client that registers and with the vendors' own client metadata documents |
 
 The suites run against a fresh development stack. They sign in and buy on the demo app
 (`test-app`). A suite that needs a second app (`account`, `admin-users`, `plan-page`,
@@ -117,6 +126,10 @@ licence for the plan it buys on the demo app and puts the app's licensing block 
 them against apps you already have, set `ACCOUNT_STRANGER_APP`, `ADMIN_USERS_APP_B`,
 `PLAN_PAGE_STRANGER_APP`, `MCP_APP_ID` or `CHECKOUT_APP_ID`; each script's header lists its
 variables.
+
+`mcp-oauth` reads the metadata documents on the stack's list (Claude, ChatGPT, VS Code and
+others) from their vendors, and so does the stack's Keycloak. Without internet access, run it with
+`EXPECT_CIMD=skip`; on a stack with `MCP_CIMD_ENABLED=false`, with `EXPECT_CIMD=off`.
 
 The Stripe suites pay on Stripe's hosted page in Chromium itself
 (`npx playwright install chromium` installs it): Playwright's headless shell does not render

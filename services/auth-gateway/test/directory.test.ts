@@ -79,3 +79,21 @@ describe('GET /internal/users?ids=', () => {
     await fastify.close();
   });
 });
+
+describe('DELETE /internal/users/:userId', () => {
+  it('deletes the identity whatever apps it is in, for the platform key and for no other', async () => {
+    const stub = new KeycloakStub();
+    const ada = stub.addUser({ username: 'ada@example.test', email: 'ada@example.test' });
+    const fastify = await gateway(stub);
+    const remove = (id: string, key: string) =>
+      fastify.inject({ method: 'DELETE', url: `/internal/users/${id}`, headers: { authorization: `Bearer ${key}` } });
+
+    assert.equal((await remove(ada.id, 'app:a')).statusCode, 403);
+    assert.equal((await remove(`${ada.id}%3Fx`, 'platform')).statusCode, 400);
+    assert.ok(stub.users.has(ada.id));
+    assert.equal((await remove(ada.id, 'platform')).statusCode, 204);
+    assert.equal(stub.users.has(ada.id), false);
+    assert.equal((await remove(ada.id, 'platform')).statusCode, 404);
+    await fastify.close();
+  });
+});

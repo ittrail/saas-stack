@@ -2,6 +2,8 @@ import net from 'node:net';
 import tls from 'node:tls';
 import crypto from 'node:crypto';
 import type { Logger } from './logger.js';
+import { asciiMailDomain } from './mail-address.js';
+import { pinnedLookup, resolveHost } from './outbound.js';
 
 /**
  * A minimal SMTP sender.
@@ -59,6 +61,12 @@ export interface SmtpConfig {
    * network -- MailHog on a laptop. Ignored when `secure` is true.
    */
   requireTls?: boolean;
+  /**
+   * An app wrote this host: reach it at a public address only, and at the one
+   * that was checked. The rules are those of every other address an app may
+   * write (`outbound.ts`). The operator's own relay is not asked.
+   */
+  publicOnly?: boolean;
   user?: string;
   password?: string;
   from: string;
@@ -129,57 +137,104 @@ interface SmtpSocket {
   write(line: string): void;
 }
 
-function wrapSocket(socket: net.Socket | tls.TLSSocket, timeoutMs: number): SmtpSocket {
-  let buffer = '';
+/**
+ * The other end may be a server an app named. What it says is short, and it
+ * is given a known time: `idleMs` between two signs of life, `totalMs` for the
+ * whole conversation, from looking up the name to the last reply.
+ */
+export interface SmtpLimits {
+  idleMs?: number;
+  totalMs?: number;
+}
+const IDLE_MS = 20_000;
+const TOTAL_MS = 120_000;
+/** All a server may have said that nobody has read yet. */
+const MAX_UNREAD = 64 * 1024;
+/** How much of a refusal is repeated in the error. */
+const MAX_QUOTED = 500;
+
+function wrapSocket(socket: net.Socket | tls.TLSSocket, idleMs: number): SmtpSocket {
+  /** The line that has not ended yet, the lines of the reply that has not, and the replies nobody has read. */
+  let unfinished = '';
+  let lines: string[] = [];
+  const replies: Array<{ code: number; lines: string[] }> = [];
+  let unread = 0;
+  let failure: Error | undefined;
   const waiters: Array<{
     resolve: (v: { code: number; lines: string[] }) => void;
     reject: (e: Error) => void;
   }> = [];
 
-  const flush = () => {
-    // An SMTP reply ends with a line whose 4th character is a space; the
-    // continuation lines use '-'. Anything shorter is still buffering.
-    for (;;) {
-      const lines = buffer.split('\r\n');
-      let end = -1;
-      for (let i = 0; i < lines.length - 1; i++) {
-        if (lines[i].length >= 4 && lines[i][3] === ' ') { end = i; break; }
-      }
-      if (end === -1) return;
-      const reply = lines.slice(0, end + 1);
-      buffer = lines.slice(end + 1).join('\r\n');
-      const waiter = waiters.shift();
-      if (!waiter) return;
-      waiter.resolve({ code: parseInt(reply[reply.length - 1].slice(0, 3), 10), lines: reply });
+  const fail = (err: Error) => {
+    failure ??= err;
+    while (waiters.length) waiters.shift()!.reject(failure);
+  };
+  const deliver = () => {
+    while (replies.length && waiters.length) {
+      const reply = replies.shift()!;
+      unread -= reply.lines.reduce((sum, line) => sum + line.length + 2, 0);
+      waiters.shift()!.resolve(reply);
     }
   };
 
   socket.setEncoding('utf8');
-  socket.setTimeout(timeoutMs);
-  socket.on('data', (chunk: string) => { buffer += chunk; flush(); });
-  const fail = (err: Error) => {
-    while (waiters.length) waiters.shift()!.reject(err);
-  };
+  socket.setTimeout(idleMs);
+  socket.on('data', (chunk: string) => {
+    if (failure) return;
+    unread += chunk.length;
+    if (unread > MAX_UNREAD) {
+      fail(new Error('SMTP reply is too long'));
+      socket.destroy();
+      return;
+    }
+    unfinished += chunk;
+    if (!chunk.includes('\n')) return;
+    const parts = unfinished.split('\r\n');
+    unfinished = parts.pop()!;
+    for (const line of parts) {
+      lines.push(line);
+      // An SMTP reply ends with a line whose 4th character is a space; the
+      // continuation lines use '-'.
+      if (line.length >= 4 && line[3] === ' ') {
+        replies.push({ code: parseInt(line.slice(0, 3), 10), lines });
+        lines = [];
+      }
+    }
+    deliver();
+  });
   socket.on('error', fail);
-  socket.on('timeout', () => { socket.destroy(); fail(new Error('SMTP timeout')); });
+  socket.on('timeout', () => { fail(new Error('SMTP timeout')); socket.destroy(); });
   socket.on('close', () => fail(new Error('SMTP connection closed unexpectedly')));
 
   return {
     socket,
     read: () =>
       new Promise((resolve, reject) => {
+        if (failure && replies.length === 0) { reject(failure); return; }
         waiters.push({ resolve, reject });
-        flush();
+        deliver();
       }),
     write: (line: string) => { socket.write(line + '\r\n'); },
   };
 }
 
-function connect(config: SmtpConfig, timeoutMs: number): Promise<net.Socket | tls.TLSSocket> {
+/** The addresses a public host was checked at; undefined for one that need not be public. */
+async function checkedLookup(config: SmtpConfig): Promise<net.LookupFunction | undefined> {
+  if (!config.publicOnly) return undefined;
+  try {
+    return pinnedLookup(await resolveHost(config.host, `SMTP server ${config.host}`, { allowPrivate: false }));
+  } catch (err) {
+    throw new Error(
+      `${(err as Error).message}. APP_SMTP_ALLOW_PRIVATE=true lets the apps of this stack use mail servers in its own network.`,
+      { cause: err },
+    );
+  }
+}
+
+async function connect(config: SmtpConfig, timeoutMs: number): Promise<net.Socket | tls.TLSSocket> {
+  const target = { host: config.host, port: config.port, lookup: await checkedLookup(config) };
   return new Promise((resolve, reject) => {
-    const socket = config.secure
-      ? tls.connect({ host: config.host, port: config.port, servername: config.host })
-      : net.connect({ host: config.host, port: config.port });
+    const socket = config.secure ? tls.connect({ ...target, servername: config.host }) : net.connect(target);
     const onError = (err: Error) => { socket.destroy(); reject(err); };
     socket.once('error', onError);
     socket.setTimeout(timeoutMs, () => onError(new Error('SMTP connect timeout')));
@@ -193,7 +248,7 @@ function connect(config: SmtpConfig, timeoutMs: number): Promise<net.Socket | tl
 async function expect(conn: SmtpSocket, ok: number[], what: string): Promise<string[]> {
   const reply = await conn.read();
   if (!ok.includes(reply.code)) {
-    throw new Error(`SMTP ${what} failed: ${reply.lines.join(' ')}`);
+    throw new Error(`SMTP ${what} failed: ${reply.lines.join(' ').slice(0, MAX_QUOTED)}`);
   }
   return reply.lines;
 }
@@ -228,11 +283,21 @@ function encodeHeaderWord(value: string): string {
   return `=?UTF-8?B?${Buffer.from(clean, 'utf8').toString('base64')}?=`;
 }
 
-/** `Name <addr>` with the display name encoded, or the bare address. */
+/**
+ * A display name, as one. Anything but plain words is quoted (RFC 5322) or
+ * encoded, so nothing in it can be read as an address, or as a second one.
+ */
+function displayName(value: string): string {
+  const encoded = encodeHeaderWord(value);
+  if (encoded !== headerValue(value) || /^[A-Za-z0-9 _+-]*$/.test(encoded)) return encoded;
+  return `"${encoded.replace(/["\\]/g, '\\$&')}"`;
+}
+
+/** `Name <addr>` with the display name quoted or encoded, or the bare address. */
 function addressHeader(address: string, name?: string): string {
   const addr = headerValue(address);
   if (!name) return addr;
-  return `${encodeHeaderWord(name)} <${addr}>`;
+  return `${displayName(name)} <${addr}>`;
 }
 
 /**
@@ -335,7 +400,7 @@ function attachmentFilename(raw: string): { param: (key: string) => string } {
   };
 }
 
-export function createMailer(config: Partial<SmtpConfig>, logger: Logger): Mailer {
+export function createMailer(config: Partial<SmtpConfig>, logger: Logger, limits: SmtpLimits = {}): Mailer {
   const configured = Boolean(config.host && config.from);
 
   return {
@@ -344,7 +409,6 @@ export function createMailer(config: Partial<SmtpConfig>, logger: Logger): Maile
     async send(mail: Mail): Promise<void> {
       if (!configured) throw new MailerNotConfiguredError();
       const cfg = config as SmtpConfig;
-      const timeoutMs = 20000;
       // The transport says, or TLS is required. paygate reads MAIL_SMTP_REQUIRE_TLS
       // for the stack relay and passes it here; an app's own transport carries
       // its declared `requireTls`. Nothing here consults the environment.
@@ -353,12 +417,18 @@ export function createMailer(config: Partial<SmtpConfig>, logger: Logger): Maile
       // Checked before a socket is opened: an address that ends the bracket
       // would smuggle an envelope command, and `headerValue` never saw it.
       const from = envelopeAddress(cfg.from, 'sender');
-      const to = envelopeAddress(mail.to, 'recipient');
+      const to = envelopeAddress(asciiMailDomain(mail.to), 'recipient');
 
-      const socket = await connect(cfg, timeoutMs);
-      let conn = wrapSocket(socket, timeoutMs);
+      const idleMs = limits.idleMs ?? IDLE_MS;
+      const totalMs = limits.totalMs ?? TOTAL_MS;
+      const opened: net.Socket[] = [];
+      let over = false;
+      const talk = async (): Promise<void> => {
+        const socket = await connect(cfg, idleMs);
+        opened.push(socket);
+        if (over) { socket.destroy(); return; }
+        let conn = wrapSocket(socket, idleMs);
 
-      try {
         await expect(conn, [220], 'greeting');
         conn.write('EHLO saas-stack');
         let ehlo = await expect(conn, [250], 'EHLO');
@@ -369,11 +439,13 @@ export function createMailer(config: Partial<SmtpConfig>, logger: Logger): Maile
             conn.write('STARTTLS');
             await expect(conn, [220], 'STARTTLS');
             const upgraded = tls.connect({ socket: socket as net.Socket, servername: cfg.host });
+            opened.push(upgraded);
             await new Promise<void>((resolve, reject) => {
               upgraded.once('secureConnect', () => resolve());
               upgraded.once('error', reject);
+              upgraded.once('close', () => reject(new Error('SMTP connection closed unexpectedly')));
             });
-            conn = wrapSocket(upgraded, timeoutMs);
+            conn = wrapSocket(upgraded, idleMs);
             conn.write('EHLO saas-stack');
             ehlo = await expect(conn, [250], 'EHLO (post-STARTTLS)');
           } else if (requireTls) {
@@ -391,7 +463,11 @@ export function createMailer(config: Partial<SmtpConfig>, logger: Logger): Maile
           await expect(conn, [235], 'AUTH password');
         }
 
-        conn.write(`MAIL FROM:<${from}>`);
+        // RFC 6531: a mailbox name outside ASCII is announced where the relay
+        // knows the extension; one that does not decides for itself.
+        // eslint-disable-next-line no-control-regex
+        const utf8 = /[^\x00-\x7F]/.test(from + to) && ehlo.some((l) => /^250[ -]SMTPUTF8\b/i.test(l));
+        conn.write(`MAIL FROM:<${from}>${utf8 ? ' SMTPUTF8' : ''}`);
         await expect(conn, [250], 'MAIL FROM');
         conn.write(`RCPT TO:<${to}>`);
         await expect(conn, [250, 251], 'RCPT TO');
@@ -415,8 +491,20 @@ export function createMailer(config: Partial<SmtpConfig>, logger: Logger): Maile
           { toDomain: to.slice(to.lastIndexOf('@') + 1), messageId, multipart: Boolean(mail.html) },
           'Mail sent',
         );
+      };
+
+      let timer: NodeJS.Timeout | undefined;
+      try {
+        await Promise.race([
+          talk(),
+          new Promise<never>((_resolve, reject) => {
+            timer = setTimeout(() => reject(new Error(`The conversation with SMTP server ${cfg.host} took longer than ${totalMs / 1000} s`)), totalMs);
+          }),
+        ]);
       } finally {
-        conn.socket.destroy();
+        clearTimeout(timer);
+        over = true;
+        for (const socket of opened) socket.destroy();
       }
     },
   };

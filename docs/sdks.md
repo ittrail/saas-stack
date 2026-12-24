@@ -55,7 +55,8 @@ substitute for this flow. The admin portal and demo app use the same package.
 
 Storage of the `state`/`nonce`/verifier triple is a two-method interface, so
 the package forces no session library on anyone. An app that already has a
-session passes `objectStore(req.session)`.
+session passes `objectStore(req.session)`; an app without one passes
+`cookieStore({ secret, cookies, setCookie })`.
 
 #### Using it from a Node app
 
@@ -91,10 +92,13 @@ app.get('/auth/login', async (req, res) => {
 app.get('/auth/callback', async (req, res) => {
   try {
     const { tokens, user } = await oidc.handleCallback(objectStore(req.session), req.query);
+    // A NEW session for the person who has just signed in.
+    await new Promise((done, failed) => req.session.regenerate((err) => (err ? failed(err) : done())));
     req.session.user = user;                       // sub, email, email_verified, name, …
     req.session.accessToken = tokens.access_token; // what PayGate wants
     req.session.refreshToken = tokens.refresh_token;
     req.session.idToken = tokens.id_token;         // the logout hint
+    req.session.signedInAt = Date.now();
     res.redirect('/dashboard');
   } catch (err) {
     // err.code is one of: invalid_state, authorization_error, token_request_failed,
@@ -113,16 +117,34 @@ app.get('/auth/logout', async (req, res) => {
 });
 ```
 
-Keeping the access token fresh, which is what PayGate calls need:
+Then ask the realm again while the session is used. It keeps the access token fresh,
+which is what PayGate calls need, and it is how your app learns that a person was
+suspended or deleted, or signed out everywhere: the stack cannot end a session that
+lives in your app.
 
 ```js
-const payload = decodeJwtPayload(req.session.accessToken); // an unverified read of a
-if (payload && isExpiring(payload, 30)) {                  // token you only CARRY
-  const t = await oidc.refresh(req.session.refreshToken);
-  req.session.accessToken = t.access_token;
-  req.session.refreshToken = t.refresh_token;              // Keycloak rotates it
-}
+app.use(async (req, res, next) => {
+  const { user, signedInAt, accessToken, refreshToken } = req.session;
+  if (!user) return next();
+  let over = Date.now() - signedInAt > 10 * 3600_000;      // as long as the realm's own
+  const payload = decodeJwtPayload(accessToken);           // an unverified read of a
+  if (!over && payload && isExpiring(payload, 30)) {       // token you only CARRY
+    try {
+      const t = await oidc.refresh(refreshToken);
+      req.session.accessToken = t.access_token;
+      req.session.refreshToken = t.refresh_token;          // Keycloak rotates it
+    } catch (err) {
+      // `invalid_grant` is the realm's no. A 429, a 5xx or a timeout is no answer:
+      // the session goes on, for at most an hour.
+      over = err.oauthError === 'invalid_grant' || isExpiring(payload, -3600);
+    }
+  }
+  if (over) return req.session.destroy(() => res.redirect('/auth/login'));
+  next();
+});
 ```
+
+The .NET SDK does this by itself, because the session is its own.
 
 #### How to actually get the package
 
@@ -242,8 +264,11 @@ more things to know:
 
 **The redirect.** Generate three random values per login — `state`, `nonce` and
 a PKCE `code_verifier` (43–128 characters from the unreserved set; 32 random
-bytes, base64url, is exactly 43). Store all three server-side, bound to that
-browser, one-shot.
+bytes, base64url, is exactly 43). Store all three, one-shot, **bound to the browser
+that began the login**: in its session, or in a signed, short-lived cookie
+(`HttpOnly`, `Secure`, `SameSite=Lax`, `__Host-`). A store that finds a login by its
+`state` alone is not enough: the callback is a link, and whoever opens somebody
+else's would be signed in to that person's account.
 
 ```
 GET <authorization_endpoint>
@@ -261,10 +286,12 @@ The verifier itself never leaves your process.
 
 **The callback.** `?code=…&state=…`, or `?error=…&error_description=…`.
 
-1. Look up the stored triple by `state` and **delete it whether or not it
-   matched** — a transaction that can be read twice can be replayed.
-2. No stored transaction, or a `state` that does not match: refuse. Do not
-   proceed to the exchange.
+1. Look up the stored triple of **this browser** by `state`, before you read
+   anything else on the address. None, or a `state` that does not match: refuse, and
+   show nothing of what the address says. A login in flight stays as it is.
+2. **Delete it** the moment it matches: a transaction that can be read twice can be
+   replayed. An `?error=…` carries no code; keep the login for the callback that
+   does, because the realm may send a second tab.
 3. Exchange the code, sending the verifier:
 
 ```
@@ -277,10 +304,11 @@ POST <token_endpoint>          (Content-Type: application/x-www-form-urlencoded)
   code_verifier=<the stored verifier>
 ```
 
-Point this at
-`https://auth-gw.saas-stack.<BASE_DOMAIN>/api/v1/<app_id>/protocol/openid-connect/token`
-instead of the realm if you want the gateway's per-app registration control and
-the `app_access_<appId>` stamp. It proxies the realm's response verbatim, so
+`<token_endpoint>` is the gateway's,
+`https://auth-gw.saas-stack.<BASE_DOMAIN>/api/v1/<app_id>/protocol/openid-connect/token`,
+not the realm's. The gateway refuses a person who has not accepted the terms, or whom
+your app does not take in, and it stamps `app_access_<appId>`; the realm knows none of
+these rules. It proxies the realm's response verbatim, so
 everything below is unchanged. A refusal there is `403` with
 `{"error":"access_denied","error_description":"…"}` — show the description; it
 means registration is closed for your app, not that the user typed the wrong
@@ -328,8 +356,9 @@ gateway stamps the attribute after it has proxied that token response.
 
 **Refresh.** `grant_type=refresh_token`, same endpoint, same client
 credentials. Keycloak returns a **new** refresh token; store it, or the next
-refresh fails on a consumed one. A `4xx` with `invalid_grant` means the session
-is over — end yours rather than retrying.
+refresh fails on a consumed one. `invalid_grant` means the session is over: end
+yours rather than retrying. Nothing else means that: a `429`, a `5xx`, a timeout or
+an `invalid_client` says nothing about the person.
 
 **Logout — it has to reach the realm.** Clearing your own cookie is not a
 sign-out: the realm's SSO session is still there, and the next sign-in hands
@@ -393,6 +422,27 @@ branding; `referrer_uri` must match one of your client's registered redirect
 URIs or Keycloak silently drops it. The second is the hosted manage-my-plan page
 ([Hosted user surfaces](authentication.md#hosted-user-surfaces)).
 
+**Who keeps which rule.** The four SDKs behave the same; what is left to the app is what
+only the app can do, and each README shows the code.
+
+| Rule | Node | Go | Python | .NET |
+|---|---|---|---|---|
+| A login ends in the browser that began it | `cookieStore`, or a store of its session | `NewCookieStore`, or `FuncStore` over its session | `CookieTransactionStore`, or `mapping_store` over its session | the handler's correlation cookie |
+| `state` before anything else on the address; one-shot; PKCE; nonce | SDK | SDK | SDK | SDK |
+| After a sign-in, only a path of the app's own origin | SDK, `safeReturnTo` | SDK, `SafeReturnTo` | SDK, `safe_return_to` | SDK, `StackUrls.SafeReturnTo` |
+| A new session at every sign-in | app | app | app | SDK |
+| The realm is asked again when the access token has ended | app, `refresh` | app, `Refresh` | app, `refresh` | SDK, `RefreshSession` |
+| The session ends ten hours after the sign-in | app | app | app | SDK, `SessionLifetime` |
+| Sign-out ends the app's session first, then the realm's | app, `logoutUrl` | app, `LogoutURL` | app, `logout_url` | app, `Results.SignOut` with both schemes |
+
+The last word on a session is the app's in all four: the stack makes no call to an app
+when a realm session ends (OIDC back-channel logout). An app that has to know at once
+declares a [suspension webhook](gdpr.md#suspend-user-endpoint-optional).
+
+What a browser may read as another site is not a path of your app: `//host`, `/\host`,
+the same with a control character or an encoded slash in between, an absolute address,
+`javascript:`. An SDK turns each of them into `/`.
+
 **Registered redirect URIs are written once.** They are set when your app is
 onboarded and a later domain change does not revisit them, so moving `APP_URL`
 without updating the client leaves every sign-in dying on Keycloak's
@@ -424,33 +474,80 @@ See [Widget library](widgets.md) for full widget documentation.
 
 #### Step 1: Add OIDC authentication (same for both approaches)
 
-Use any OIDC library for your framework. Configure it with the credentials from the onboarding response.
+Use any OIDC library for your framework. Configure it with the credentials and the
+addresses from onboarding ([§ 8.3](onboarding.md#83-put-credentials-in-your-saas-app)): people are sent to the gateway, and the code is
+exchanged there. A ready-made Keycloak provider that is given only the issuer goes
+straight to the realm instead, and then nobody is asked for consent and a closed
+registration is open.
 
 **Next.js (next-auth) example:**
 
 ```typescript
 // app/api/auth/[...nextauth]/route.ts
-import NextAuth from 'next-auth';
-import KeycloakProvider from 'next-auth/providers/keycloak';
+import NextAuth from 'next-auth'; // version 4
 
-export default NextAuth({
+const handler = NextAuth({
   providers: [
-    KeycloakProvider({
+    {
+      id: 'saas-stack',
+      name: 'My App',
+      type: 'oauth',
       clientId: process.env.OIDC_CLIENT_ID!,
       clientSecret: process.env.OIDC_CLIENT_SECRET!,
+      // No `wellKnown`: next-auth would take every address from that document,
+      // the token endpoint too, and leave out the ones below.
       issuer: process.env.OIDC_ISSUER!,
-    }),
+      jwks_endpoint: `${process.env.OIDC_ISSUER}/protocol/openid-connect/certs`,
+      authorization: {
+        url: process.env.OIDC_AUTHORIZATION_URL!,
+        params: { scope: 'openid email profile' },
+      },
+      token: process.env.OIDC_TOKEN_URL!,
+      idToken: true,
+      checks: ['pkce', 'state', 'nonce'],
+      profile: (claims) => ({ id: claims.sub, name: claims.name, email: claims.email }),
+    },
   ],
   callbacks: {
     async jwt({ token, account }) {
-      // Store the access token for PayGate calls
       if (account) {
-        token.accessToken = account.access_token;
+        // The access token is for the PayGate calls.
+        return {
+          ...token,
+          accessToken: account.access_token,
+          refreshToken: account.refresh_token,
+          expiresAt: account.expires_at,
+          signedInAt: Date.now() / 1000,
+        };
+      }
+      // Ask the realm again when the access token has ended ("Refresh" above),
+      // and end the session after ten hours. An error thrown here ends it.
+      const now = Date.now() / 1000;
+      if (now - Number(token.signedInAt) > 10 * 3600) throw new Error('session over');
+      if (now < Number(token.expiresAt) - 30) return token;
+      const answer = await fetch(process.env.OIDC_TOKEN_URL!, {
+        method: 'POST',
+        body: new URLSearchParams({
+          grant_type: 'refresh_token',
+          refresh_token: String(token.refreshToken),
+          client_id: process.env.OIDC_CLIENT_ID!,
+          client_secret: process.env.OIDC_CLIENT_SECRET!,
+        }),
+      }).catch(() => undefined);
+      const fresh = await answer?.json().catch(() => undefined);
+      if (fresh?.access_token) {
+        token.accessToken = fresh.access_token;
+        token.refreshToken = fresh.refresh_token;
+        token.expiresAt = now + fresh.expires_in;
+      } else if (fresh?.error === 'invalid_grant' || now - Number(token.expiresAt) > 3600) {
+        throw new Error('session over');
       }
       return token;
     },
   },
 });
+
+export { handler as GET, handler as POST };
 ```
 
 #### Step 2: Call PayGate from your backend

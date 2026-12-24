@@ -15,9 +15,10 @@ export { OidcClient } from './client.js';
 export type { OidcClientConfig } from './client.js';
 export { OidcError, isOidcError } from './errors.js';
 export type { OidcErrorCode } from './errors.js';
-export { objectStore, MemoryTransactionStore } from './store.js';
+export { cookieStore, objectStore, MemoryTransactionStore } from './store.js';
+export type { CookieStoreOptions } from './store.js';
 export { readUser, appAccess, hasAppAccess, realmRoles, isExpiring } from './claims.js';
-export { accountUrl, planUrl, cancelUrl, deleteAccountUrl } from './urls.js';
+export { accountUrl, planUrl, cancelUrl, deleteAccountUrl, safeReturnTo } from './urls.js';
 export type { AccountUrlOptions } from './urls.js';
 export { Registrar, BackgroundRegistration, registrationPayload, MAIL_TEMPLATE_KEYS, MAIL_LOCALES, LEGAL_LANGUAGES } from './registration.js';
 export type {

@@ -1,5 +1,5 @@
 import { lookup } from 'node:dns/promises';
-import { isIP } from 'node:net';
+import { isIP, type LookupFunction } from 'node:net';
 import { Agent, request, type Dispatcher } from 'undici';
 import { AppError, ValidationError } from './errors.js';
 
@@ -154,32 +154,23 @@ export function refuseBlockedPort(url: URL, label: string): void {
   }
 }
 
-/** Validate a URL and resolve it ONCE; the addresses come back so the connection can be pinned to them. */
-export async function resolveOutboundTarget(
-  rawUrl: string,
+/**
+ * The addresses of a host, looked up ONCE, so that the connection can be
+ * pinned to them. Unless `allowPrivate`, a host that is internal by name or
+ * has an address that is not public is refused.
+ */
+export async function resolveHost(
+  hostname: string,
   label: string,
-  options: { allowPrivate: boolean; httpsOnly?: boolean },
-): Promise<OutboundTarget> {
-  let url: URL;
-  try {
-    url = new URL(rawUrl);
-  } catch {
-    throw new ValidationError(`${label} is not a valid URL`);
-  }
-  if (url.protocol !== 'https:' && (options.httpsOnly || url.protocol !== 'http:')) {
-    throw new ValidationError(`${label} must use ${options.httpsOnly ? 'https' : 'http(s)'}`);
-  }
-  if (url.username || url.password) {
-    throw new ValidationError(`${label} must not carry credentials`);
-  }
-  refuseBlockedPort(url, label);
-  const host = url.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  options: { allowPrivate: boolean },
+): Promise<OutboundTarget['addresses']> {
+  const host = hostname.replace(/^\[|\]$/g, '').toLowerCase();
   if (!options.allowPrivate) {
     if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.internal') || host.endsWith('.arpa')) {
       throw new ValidationError(`${label} points at a disallowed host`);
     }
   }
-  let addresses: Array<{ address: string; family: 4 | 6 }>;
+  let addresses: OutboundTarget['addresses'];
   const literal = isIP(host);
   if (literal) {
     addresses = [{ address: host, family: literal as 4 | 6 }];
@@ -199,7 +190,44 @@ export async function resolveOutboundTarget(
       }
     }
   }
-  return { url, addresses };
+  return addresses;
+}
+
+/** A `lookup` for a socket that knows the vetted addresses and asks nobody. */
+export function pinnedLookup(vetted: OutboundTarget['addresses']): LookupFunction {
+  const lookupPinned = (
+    _hostname: string,
+    opts: { all?: boolean; family?: number } | undefined,
+    callback: (...args: unknown[]) => void,
+  ) => {
+    const wanted = opts?.family && opts.family !== 0 ? vetted.filter((a) => a.family === opts.family) : vetted;
+    const list = wanted.length > 0 ? wanted : vetted;
+    if (opts?.all) callback(null, list.map((a) => ({ address: a.address, family: a.family })));
+    else callback(null, list[0].address, list[0].family);
+  };
+  return lookupPinned as unknown as LookupFunction;
+}
+
+/** Validate a URL and resolve it ONCE; the addresses come back so the connection can be pinned to them. */
+export async function resolveOutboundTarget(
+  rawUrl: string,
+  label: string,
+  options: { allowPrivate: boolean; httpsOnly?: boolean },
+): Promise<OutboundTarget> {
+  let url: URL;
+  try {
+    url = new URL(rawUrl);
+  } catch {
+    throw new ValidationError(`${label} is not a valid URL`);
+  }
+  if (url.protocol !== 'https:' && (options.httpsOnly || url.protocol !== 'http:')) {
+    throw new ValidationError(`${label} must use ${options.httpsOnly ? 'https' : 'http(s)'}`);
+  }
+  if (url.username || url.password) {
+    throw new ValidationError(`${label} must not carry credentials`);
+  }
+  refuseBlockedPort(url, label);
+  return { url, addresses: await resolveHost(url.hostname, label, options) };
 }
 
 export interface OutboundResponse {
@@ -225,19 +253,8 @@ export async function outboundRequest(
   label: string,
   init: { method?: Dispatcher.HttpMethod; headers?: Record<string, string>; body?: string; timeoutMs: number; maxBytes?: number },
 ): Promise<OutboundResponse> {
-  const vetted = target.addresses;
-  const lookupPinned = (
-    _hostname: string,
-    opts: { all?: boolean; family?: number } | undefined,
-    callback: (...args: unknown[]) => void,
-  ) => {
-    const wanted = opts?.family && opts.family !== 0 ? vetted.filter((a) => a.family === opts.family) : vetted;
-    const list = wanted.length > 0 ? wanted : vetted;
-    if (opts?.all) callback(null, list.map((a) => ({ address: a.address, family: a.family })));
-    else callback(null, list[0].address, list[0].family);
-  };
   const agent = new Agent({
-    connect: { lookup: lookupPinned as unknown as import('node:net').LookupFunction, timeout: init.timeoutMs },
+    connect: { lookup: pinnedLookup(target.addresses), timeout: init.timeoutMs },
   });
   try {
     const res = await request(target.url, {

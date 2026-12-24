@@ -70,6 +70,14 @@ function uuid(): string {
   return `00000000-0000-4000-8000-${n}`;
 }
 
+export interface StubIdentityProvider {
+  alias: string;
+  providerId: string;
+  trustEmail?: boolean;
+  config?: Record<string, string>;
+  [key: string]: unknown;
+}
+
 export class KeycloakStub {
   readonly users = new Map<string, StubUser>();
   readonly sessions = new Map<string, StubSession>();
@@ -107,6 +115,8 @@ export class KeycloakStub {
     { id: 'exec-create', providerId: 'idp-create-user-if-unique', requirement: 'ALTERNATIVE' },
   ];
   /** config id -> authenticator config. */
+  /** The realm's identity providers, by alias, with their secrets masked as Keycloak answers them. */
+  readonly identityProviders = new Map<string, StubIdentityProvider>();
   readonly authConfigs = new Map<string, { id: string; alias: string; config: Record<string, string> }>([
     ['cfg-review', { id: 'cfg-review', alias: 'review profile config', config: { 'update.profile.on.first.login': 'missing' } }],
   ]);
@@ -128,6 +138,8 @@ export class KeycloakStub {
   // a client-policies PUT replaces the whole list.
   readonly clientScopes = new Map<string, StubClientScope>();
   readonly defaultOptionalScopes = new Set<string>();
+  /** The realm's default-DEFAULT scopes, which a new client holds without asking. */
+  readonly defaultDefaultScopes = new Set<string>();
   /** client internal id -> the scope ids attached to it as optional. */
   readonly clientOptionalScopes = new Map<string, Set<string>>();
   /** client internal id -> the scope ids attached to it as default. */
@@ -135,6 +147,8 @@ export class KeycloakStub {
   readonly components: StubComponent[] = [];
   clientProfiles: Array<Record<string, unknown>> = [];
   clientPolicies: Array<Record<string, unknown>> = [];
+  /** Whether this Keycloak runs with `--features=cimd`. */
+  cimdFeature = true;
   /**
    * The realm's localization texts: locale -> key -> text, as
    * `/admin/realms/{realm}/localization` serves them. A text is stored as it
@@ -200,6 +214,25 @@ export class KeycloakStub {
     return this.addClient(id, id);
   }
 
+  /**
+   * A client as Keycloak's CIMD feature leaves it: an internal id of its own,
+   * the document's URL as its clientId, and when the document has to be
+   * fetched again. It holds the scopes that were the realm's default-optional
+   * ones at that moment.
+   */
+  addDocumentClient(url: string, state: Record<string, unknown> = {}): string {
+    const id = this.addClient(url);
+    this.clientState.set(id, {
+      publicClient: true,
+      consentRequired: true,
+      fullScopeAllowed: false,
+      attributes: { 'cimd.cache.expiry.time.in.sec': '1797907515' },
+      ...state,
+    });
+    this.clientOptionalScopes.set(id, new Set(this.defaultOptionalScopes));
+    return id;
+  }
+
   addSession(userId: string, clientIds: string[]): StubSession {
     const clients: Record<string, string> = {};
     for (const c of clientIds) clients[this.clients.get(c) ?? uuid()] = c;
@@ -249,6 +282,22 @@ export class KeycloakStub {
     if (p === '/realms/master/protocol/openid-connect/token') {
       return this.json(200, { access_token: 'stub-admin-token', expires_in: 300 });
     }
+    if (p.match(/^\/realms\/[^/]+\/\.well-known\/oauth-authorization-server$/)) {
+      return this.json(200, {
+        issuer: `${url.origin}${p.slice(0, p.indexOf('/.well-known'))}`,
+        ...(this.cimdFeature ? { client_id_metadata_document_supported: true } : {}),
+      });
+    }
+    if (p === '/realms/master') return this.json(200, { realm: 'master' });
+    if (p.match(/^\/admin\/realms\/[^/]+\/client-session-stats$/) && method === 'GET') {
+      const stats = [...this.clients].map(([clientId, id]) => ({
+        id,
+        clientId,
+        active: String([...this.sessions.values()].filter((s) => id in s.clients).length),
+        offline: String(this.offlineSessions.get(id) ?? 0),
+      }));
+      return this.json(200, stats.filter((s) => s.active !== '0' || s.offline !== '0'));
+    }
     if (p === '/admin/serverinfo') {
       return this.json(200, { themes: { login: [{ name: 'saas-stack' }, { name: 'keycloak' }] } });
     }
@@ -280,10 +329,14 @@ export class KeycloakStub {
       if (!user) return this.json(404, { error: 'User not found' });
       if (method === 'GET') return this.json(200, user);
       if (method === 'PUT') {
-        const rep = body as Partial<StubUser>;
-        // Keycloak replaces the representation it is given; attributes are
-        // replaced as a whole when present.
-        Object.assign(user, rep);
+        // What the body does not name stays. With attributes in it, the map is
+        // replaced as a whole, and the name and the address count as part of
+        // it: one that is missing is cleared.
+        const { attributes, email, firstName, lastName, ...account } = body as Partial<StubUser>;
+        Object.assign(user, account);
+        const profile = { email, firstName, lastName };
+        if (attributes) Object.assign(user, profile, { attributes });
+        else Object.assign(user, Object.fromEntries(Object.entries(profile).filter(([, v]) => v !== undefined)));
         return new Response(null, { status: 204 });
       }
       if (method === 'DELETE') {
@@ -314,8 +367,9 @@ export class KeycloakStub {
     }
     if ((m = p.match(/^\/admin\/realms\/[^/]+\/users\/([^/]+)\/consents\/([^/]+)$/)) && method === 'DELETE') {
       const set = this.consents.get(m[1]);
-      if (!set?.has(m[2])) return this.json(404, { error: 'Consent nor offline token not found' });
-      set.delete(m[2]);
+      const clientId = decodeURIComponent(m[2]);
+      if (!set?.has(clientId)) return this.json(404, { error: 'Consent nor offline token not found' });
+      set.delete(clientId);
       return new Response(null, { status: 204 });
     }
     if (p.match(/^\/admin\/realms\/[^/]+\/users\/[^/]+\/federated-identity$/) && method === 'GET') {
@@ -335,8 +389,10 @@ export class KeycloakStub {
     }
     if ((m = p.match(/^\/admin\/realms\/[^/]+$/))) {
       if (method === 'PUT') {
-        // Keycloak's realm PUT is partial: only the fields sent change.
-        Object.assign(this.realm, body as Record<string, unknown>);
+        // Keycloak's realm PUT is partial: only the fields sent change. The
+        // device flow's lifetimes are the exception: unsent, they go back to
+        // Keycloak's default (DefaultExportImportManager.updateRealm).
+        Object.assign(this.realm, { oauth2DeviceCodeLifespan: 600 }, body as Record<string, unknown>);
         return new Response(null, { status: 204 });
       }
       if (method === 'GET') return this.json(200, { id: 'realm-uuid', realm: m[0].split('/').pop(), enabled: true, ...this.realm });
@@ -409,7 +465,8 @@ export class KeycloakStub {
         const q = url.searchParams.get('q');
         const [qKey, qValue] = q ? [q.slice(0, q.indexOf(':')), q.slice(q.indexOf(':') + 1)] : [];
         const list = [...this.clients.entries()]
-          .filter(([clientId]) => !wanted || clientId === wanted)
+          .filter(([clientId]) => !wanted
+            || (url.searchParams.get('search') === 'true' ? clientId.toLowerCase().includes(wanted.toLowerCase()) : clientId === wanted))
           .filter(([, id]) =>
             !qKey || ((this.clientState.get(id)?.attributes as Record<string, string> | undefined)?.[qKey] === qValue))
           .map(([clientId, id]) => this.clientRepresentation(clientId, id));
@@ -424,14 +481,17 @@ export class KeycloakStub {
         if (this.clients.has(rep.clientId)) return this.json(409, { errorMessage: 'Client already exists' });
         const id = this.addClient(rep.clientId);
         this.clientState.set(id, { ...rep });
-        // As Keycloak does: a client created WITHOUT scope lists gets the
-        // realm's default-optional scopes (every MCP app's, in a shared
-        // realm); one created with lists gets exactly those.
+        // As Keycloak does (AbstractLoginProtocolFactory hands a new client the
+        // realm's lists, RepresentationToModel.updateClientScopes then replaces
+        // them): a client created WITHOUT scope lists gets the realm's default
+        // and default-optional scopes (every MCP app's, in a shared realm); one
+        // created with either list gets exactly what the lists name.
         const named = (names: string[]) =>
           new Set([...this.clientScopes.values()].filter((sc) => names.includes(sc.name)).map((sc) => sc.id));
         const asked = body as { defaultClientScopes?: string[]; optionalClientScopes?: string[] };
-        this.clientOptionalScopes.set(id, asked.optionalClientScopes ? named(asked.optionalClientScopes) : new Set(this.defaultOptionalScopes));
-        this.clientDefaultScopes.set(id, asked.defaultClientScopes ? named(asked.defaultClientScopes) : new Set());
+        const listed = asked.optionalClientScopes !== undefined || asked.defaultClientScopes !== undefined;
+        this.clientOptionalScopes.set(id, listed ? named(asked.optionalClientScopes ?? []) : new Set(this.defaultOptionalScopes));
+        this.clientDefaultScopes.set(id, listed ? named(asked.defaultClientScopes ?? []) : new Set(this.defaultDefaultScopes));
         return this.json(201, undefined, { location: `${url.origin}${p}/${id}` });
       }
     }
@@ -530,6 +590,9 @@ export class KeycloakStub {
       scope.protocolMappers[index] = { ...(body as StubMapper), id: m[2] };
       return new Response(null, { status: 204 });
     }
+    if (p.match(/^\/admin\/realms\/[^/]+\/default-default-client-scopes$/) && method === 'GET') {
+      return this.json(200, [...this.defaultDefaultScopes].map((id) => ({ id, name: this.clientScopes.get(id)?.name })));
+    }
     if (p.match(/^\/admin\/realms\/[^/]+\/default-optional-client-scopes$/) && method === 'GET') {
       return this.json(200, [...this.defaultOptionalScopes].map((id) => ({ id, name: this.clientScopes.get(id)?.name })));
     }
@@ -597,6 +660,9 @@ export class KeycloakStub {
     if (p.match(/^\/admin\/realms\/[^/]+\/client-policies\/profiles$/)) {
       if (method === 'GET') return this.json(200, { profiles: this.clientProfiles });
       if (method === 'PUT') {
+        const { profiles } = body as { profiles: Array<Record<string, unknown>> };
+        const alien = profiles.find((profile) => !this.cimdFeature && JSON.stringify(profile).includes('client-id-metadata-document'));
+        if (alien) return this.json(400, { errorMessage: `Profile ${String(alien.name)} contains invalid executor` });
         this.clientProfiles = (body as { profiles: Array<Record<string, unknown>> }).profiles;
         return new Response(null, { status: 204 });
       }
@@ -604,7 +670,16 @@ export class KeycloakStub {
     if (p.match(/^\/admin\/realms\/[^/]+\/client-policies\/policies$/)) {
       if (method === 'GET') return this.json(200, { policies: this.clientPolicies });
       if (method === 'PUT') {
-        this.clientPolicies = (body as { policies: Array<Record<string, unknown>> }).policies;
+        const { policies } = body as { policies: Array<Record<string, unknown>> };
+        // As measured on 26.8.4: a policy may only name conditions this
+        // server has, and `client-id-uri` comes with the CIMD feature.
+        const alien = policies.find((policy) => !this.cimdFeature && JSON.stringify(policy).includes('client-id-uri'));
+        if (alien) return this.json(400, { errorMessage: `Policy ${String(alien.name)} contains invalid condition client-id-uri` });
+        const profiles = new Set(this.clientProfiles.map((profile) => profile.name));
+        if (policies.some((policy) => (policy.profiles as string[]).some((name) => !profiles.has(name)))) {
+          return this.json(400, { errorMessage: 'Policy refers to a profile that does not exist' });
+        }
+        this.clientPolicies = policies;
         return new Response(null, { status: 204 });
       }
     }
@@ -637,8 +712,23 @@ export class KeycloakStub {
 
     // ── identity providers ──
     if (p.match(/^\/admin\/realms\/[^/]+\/identity-provider\/instances$/)) {
-      if (method === 'GET') return this.json(200, []);
-      if (method === 'POST') return new Response(null, { status: 201 });
+      if (method === 'GET') return this.json(200, [...this.identityProviders.values()]);
+      if (method === 'POST') {
+        const idp = body as StubIdentityProvider;
+        this.identityProviders.set(idp.alias, idp);
+        return new Response(null, { status: 201 });
+      }
+    }
+    const idpMatch = p.match(/^\/admin\/realms\/[^/]+\/identity-provider\/instances\/([^/]+)$/);
+    if (idpMatch) {
+      const alias = decodeURIComponent(idpMatch[1]);
+      const idp = this.identityProviders.get(alias);
+      if (!idp) return this.json(404, { error: 'HTTP 404 Not Found' });
+      if (method === 'GET') return this.json(200, idp);
+      if (method === 'PUT') {
+        this.identityProviders.set(alias, body as StubIdentityProvider);
+        return new Response(null, { status: 204 });
+      }
     }
 
     return this.json(404, { error: `stub has no route for ${method} ${p}` });

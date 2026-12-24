@@ -96,8 +96,9 @@ const referrer = new URLSearchParams(window.location.search).get('referrer');
 
 // The same rules as the login theme's branding.ftl: a URL is used only when
 // it is http(s), a data: image or a path on this origin, and custom CSS may
-// restyle but not load — @import and url() are stripped so no stylesheet an
-// app supplies can carry data off this page.
+// restyle but not load: @import, url(), src(), image() and image-set() are
+// taken out however they are written, so no stylesheet an app supplies can
+// carry data off this page.
 function safeUrl(u) {
   if (typeof u !== 'string') return null;
   const v = u.trim();
@@ -106,9 +107,18 @@ function safeUrl(u) {
 }
 function safeCss(css) {
   if (typeof css !== 'string') return '';
+  // CSS lets an escape stand for any character: `\75 rl(` is `url(`. Escaped
+  // letters are written out first, so that what follows sees every name.
+  const letter = /\\(?:(0{0,3}(?:4[1-9a-f]|5[0-9a]|6[1-9a-f]|7[0-9a])(?![0-9a-f])|0{4}(?:4[1-9a-f]|5[0-9a]|6[1-9a-f]|7[0-9a]))(?:\r\n|[ \t\r\n\f])?|([g-z]))/gi;
+  for (let round = 0, before = null; css !== before; round += 1) {
+    if (round > 10) return '';
+    before = css;
+    css = css.replace(letter, (_escape, hex, char) => char || String.fromCharCode(Number.parseInt(hex, 16)));
+  }
   return css
-    .replace(/@import[^;]*;?/gi, '')
-    .replace(/url\s*\([^)]*\)/gi, 'none')
+    .replace(/@import/gi, '@x-removed')
+    .replace(/url\s*\([^)]*\)?/gi, 'none')
+    .replace(/(?:src|image(?:(?:-|\\-|\\0{0,4}2d(?:\r\n|[ \t\r\n\f])?)set)?)\(/gi, '-x-removed(')
     .replace(/expression\s*\(/gi, 'none(')
     .replace(/-moz-binding\s*:/gi, '-x-removed:')
     .replace(/behavior\s*:/gi, '-x-removed:');

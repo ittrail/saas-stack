@@ -7,7 +7,7 @@ const {
 } = require('./config');
 const crypto = require('crypto');
 
-const { setClientSecret, getClientSecret } = require('./state');
+const { setClientSecret } = require('./state');
 const { sleep } = require('./util');
 const { getKeycloakAdminToken, keycloakRealmApi } = require('./api');
 
@@ -148,7 +148,7 @@ async function bootstrap() {
   );
   const secretData = await secretRes.json();
   setClientSecret(secretData.value);
-  console.log(`[bootstrap] Client secret: ${getClientSecret().slice(0, 8)}...`);
+  console.log('[bootstrap] Client secret read');
 
   // 5. Create super-admin realm role (idempotent)
   const roleRes = await fetch(`${KEYCLOAK_URL}/admin/realms/${REALM}/roles`, {

@@ -1,4 +1,5 @@
 using System.Text;
+using System.Text.RegularExpressions;
 
 namespace SaasStack.AspNetCore;
 
@@ -33,8 +34,47 @@ public sealed class AccountUrlOptions
 /// once a user is signed in, "manage my account", "manage my plan", "cancel my contract"
 /// and "delete my account" are links, not screens.
 /// </remarks>
-public static class StackUrls
+public static partial class StackUrls
 {
+    /// <summary>Longer than any page's own address; the path travels in a cookie.</summary>
+    private const int MaxReturnTo = 2048;
+
+    [GeneratedRegex(@"^/(?!/|%2f|%5c)[^\\\p{Cc}]*\z", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex OwnPath();
+
+    /// <summary>
+    /// Where to go after a sign-in: a path on the app's own origin, or <c>/</c>.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// A login is started by a link that anybody can write, so the path is read the way a
+    /// browser reads it: a browser takes <c>\</c> for <c>/</c>, drops tabs and line breaks,
+    /// and goes to another site for <c>//host</c>. An encoded slash at the start is refused
+    /// as well, because a proxy may decode it.
+    /// </para>
+    /// <para>
+    /// The sign-in applies this to <c>AuthenticationProperties.RedirectUri</c> before it
+    /// redirects. An app that keeps the path somewhere else applies it itself.
+    /// </para>
+    /// </remarks>
+    /// <param name="returnTo">The page asked for.</param>
+    /// <param name="appOrigins">
+    /// Origins of this app, e.g. <c>https://myapp.example.com</c>. An absolute address on one
+    /// of them is taken for its path.
+    /// </param>
+    public static string SafeReturnTo(string? returnTo, params string?[] appOrigins)
+    {
+        if (returnTo is null) return "/";
+        var path = returnTo;
+        foreach (var origin in appOrigins)
+        {
+            if (string.IsNullOrEmpty(origin) || !returnTo.StartsWith(origin + "/", StringComparison.Ordinal)) continue;
+            path = returnTo[origin.Length..];
+            break;
+        }
+        return path.Length <= MaxReturnTo && OwnPath().IsMatch(path) ? path : "/";
+    }
+
     /// <summary>
     /// Keycloak's Account Console for a realm — password, sessions and devices,
     /// second factors, linked identity providers, personal data, data export and

@@ -7,7 +7,30 @@ plan", "cancel my contract" and "delete my account" are links, not screens.
 
 from __future__ import annotations
 
+import re
 from urllib.parse import quote, urlencode
+
+#: Longer than any page's own address; the path travels in a session or a cookie.
+_MAX_RETURN_TO = 2048
+_OWN_PATH = re.compile(r"/(?!/|%2f|%5c)[^\\\x00-\x1f\x7f-\x9f]*", re.IGNORECASE)
+
+
+def safe_return_to(return_to: object, app_origin: str | None = None) -> str:
+    """Where to go after a sign-in: a path on the app's own origin, or ``/``.
+
+    A login is started by a link that anybody can write, so the path is read the
+    way a browser reads it: a browser takes ``\\`` for ``/``, drops tabs and line
+    breaks, and goes to another site for ``//host``. An encoded slash at the start
+    is refused as well, because a proxy may decode it.
+
+    :meth:`~saas_stack_oidc.client.OidcClient.create_authorization_request`
+    applies this to ``return_to``. An app that keeps the path somewhere else
+    applies it itself. An absolute address on ``app_origin`` is taken for its path.
+    """
+    if not isinstance(return_to, str):
+        return "/"
+    path = return_to.removeprefix(app_origin) if app_origin and return_to.startswith(f"{app_origin}/") else return_to
+    return path if len(path) <= _MAX_RETURN_TO and _OWN_PATH.fullmatch(path) else "/"
 
 
 def account_url(

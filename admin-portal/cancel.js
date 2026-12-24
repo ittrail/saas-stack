@@ -26,7 +26,8 @@
 
 const crypto = require('crypto');
 const { escapeHtml } = require('./util');
-const { themeVars, isLightColor, FOOTER_STRINGS } = require('./plan');
+const { createRateLimiter, visitorKey } = require('./visitor-limit');
+const { themeColors, themeVars, isLightColor, FOOTER_STRINGS } = require('./plan');
 
 const LANGUAGES = ['en', 'de', 'fr', 'es'];
 const TOKEN_TTL_MS = 30 * 60 * 1000;
@@ -125,7 +126,25 @@ const T = {
     fr: 'Votre résiliation n’a pas pu être transmise et n’a donc PAS été reçue. Veuillez réessayer{mail}.',
     es: 'No se ha podido enviar su cancelación, por lo que NO se ha recibido. Inténtelo de nuevo{mail}.',
   },
+  errAddress: {
+    en: 'This email address was not accepted, so your cancellation has NOT been received. Please enter another address{mail}.',
+    de: 'Diese E-Mail-Adresse wurde nicht angenommen, Ihre Kündigung ist daher NICHT eingegangen. Bitte geben Sie eine andere Adresse an{mail}.',
+    fr: 'Cette adresse e-mail n’a pas été acceptée, votre résiliation n’a donc PAS été reçue. Veuillez indiquer une autre adresse{mail}.',
+    es: 'No se ha aceptado esta dirección de correo electrónico, por lo que su cancelación NO se ha recibido. Indique otra dirección{mail}.',
+  },
+  errUnsure: {
+    en: 'We received no answer, so it is not certain whether your cancellation has arrived. If it has, the confirmation is on its way by email to {address}. If no email comes within a few minutes, please try again{mail}.',
+    de: 'Wir haben keine Antwort erhalten. Es ist daher nicht sicher, ob Ihre Kündigung eingegangen ist. Wenn ja, ist die Bestätigung per E-Mail an {address} unterwegs. Kommt in den nächsten Minuten keine E-Mail, versuchen Sie es bitte erneut{mail}.',
+    fr: 'Nous n’avons pas reçu de réponse : il n’est donc pas certain que votre résiliation soit arrivée. Si c’est le cas, la confirmation est en route par e-mail vers {address}. Si aucun e-mail n’arrive dans les prochaines minutes, veuillez réessayer{mail}.',
+    es: 'No hemos recibido respuesta, así que no es seguro que su cancelación haya llegado. Si ha llegado, la confirmación va de camino por correo electrónico a {address}. Si en unos minutos no recibe ningún correo, inténtelo de nuevo{mail}.',
+  },
   errSendMail: { en: ', or write to {email}', de: ' oder schreiben Sie an {email}', fr: ', ou écrivez à {email}', es: ' o escriba a {email}' },
+  unavailable: {
+    en: 'This page cannot be shown just now. Please try again in a moment.',
+    de: 'Diese Seite kann gerade nicht angezeigt werden. Bitte versuchen Sie es gleich noch einmal.',
+    fr: 'Cette page ne peut pas être affichée pour le moment. Veuillez réessayer dans un instant.',
+    es: 'Esta página no se puede mostrar en este momento. Vuelva a intentarlo en un instante.',
+  },
   notFound: { en: 'No such application.', de: 'Diese Anwendung gibt es nicht.', fr: 'Cette application n’existe pas.', es: 'Esta aplicación no existe.' },
   footerCancel: {
     en: 'Cancel contracts here', de: 'Verträge hier kündigen', fr: 'Résilier un contrat ici', es: 'Cancelar contratos aquí',
@@ -180,17 +199,24 @@ function verifyToken(secret, token, now = Date.now()) {
   return payload;
 }
 
+/** One line of text: a mail repeats it, and its layout is not the sender's to write. */
+function oneLine(value, maxLength) {
+  return String(value || '').replace(/[\s\p{C}]+/gu, ' ').trim().slice(0, maxLength).trim();
+}
+
 /** What the form sent, trimmed, and what is wrong with it (in the page's language). */
 function parseForm(body, lang) {
   const form = {
     kind: body.kind === 'extraordinary' ? 'extraordinary' : 'ordinary',
     reason: String(body.reason || '').trim().slice(0, 4000),
-    name: String(body.name || '').trim().slice(0, 255),
+    name: oneLine(body.name, 120),
     email: String(body.email || '').trim().slice(0, 320),
-    contractRef: String(body.contractRef || '').trim().slice(0, 255),
+    contractRef: oneLine(body.contractRef, 255),
   };
   const errors = [];
   if (!form.name) errors.push(t('errName', lang));
+  // Any address a person can have, umlauts included: a stricter rule here would
+  // keep somebody from cancelling.
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(form.email)) errors.push(t('errEmail', lang));
   if (form.kind === 'extraordinary' && !form.reason) errors.push(t('errReason', lang));
   return { form, errors };
@@ -198,48 +224,12 @@ function parseForm(body, lang) {
 
 // ── Rate limit ──────────────────────────────────────────────────────────────
 
-/** A sliding window per client address, in memory: one portal process serves this page. */
-function createRateLimiter(limit, windowMs) {
-  const hits = new Map();
-  return function allow(key, now = Date.now()) {
-    const recent = (hits.get(key) || []).filter((at) => now - at < windowMs);
-    if (recent.length >= limit) {
-      hits.set(key, recent);
-      return false;
-    }
-    recent.push(now);
-    hits.set(key, recent);
-    if (hits.size > 10_000) hits.clear();
-    return true;
-  };
-}
-
-/**
- * The client a request came from. Behind the gate the hops are Caddy (which
- * writes X-Forwarded-For as the one real client) and Traefik (which appends
- * Caddy's container address), so Express's `trust proxy 1` sees Caddy — one
- * address for every visitor, and one shared rate-limit bucket. Walk the list
- * from the right past private and loopback hops instead, as paygate does.
- */
-function clientIp(req) {
-  const isPrivate = (ip) => /^(10\.|127\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|::1$|f[cd][0-9a-f]{2}:|fe80:|::ffff:(10|127|192\.168|172\.(1[6-9]|2\d|3[01]))\.)/i.test(ip);
-  const chain = String(req.headers['x-forwarded-for'] || '')
-    .split(',')
-    .map((part) => part.trim())
-    .filter(Boolean);
-  for (let i = chain.length - 1; i >= 0; i -= 1) {
-    if (!isPrivate(chain[i])) return chain[i];
-  }
-  return chain[0] || req.socket?.remoteAddress || req.ip || 'unknown';
-}
-
 // ── Pages ───────────────────────────────────────────────────────────────────
 
 function page({ lang, app, theme, legalUrls, legalName, platformName, body }) {
-  const bg = theme.backgroundColor || '#1b1f22';
+  const { bg, primary } = themeColors(theme);
   const light = isLightColor(bg);
   const ink = light ? '17,24,39' : '255,255,255';
-  const primary = theme.primaryColor || '#4F46E5';
   const footerLinks = [
     ['legalNotice', legalUrls && legalUrls.imprint],
     ['privacyPolicy', legalUrls && legalUrls.privacy],
@@ -323,7 +313,7 @@ ${errors.length ? `<div class="errors" role="alert" data-testid="cancel-errors">
   <label for="name">${escapeHtml(t('name', lang))}</label>
   <input type="text" id="name" name="name" required maxlength="255" autocomplete="name" value="${escapeHtml(form.name || '')}">
   <label for="email">${escapeHtml(t('email', lang))}</label>
-  <input type="email" id="email" name="email" required maxlength="320" autocomplete="email" value="${escapeHtml(form.email || '')}">
+  <input type="text" inputmode="email" id="email" name="email" required maxlength="320" autocomplete="email" value="${escapeHtml(form.email || '')}">
   <label>${escapeHtml(t('contract', lang))}</label>
   <div class="fixed">${escapeHtml(t('contractName', lang, { app: app.name }))}</div>
   <label for="contractRef">${escapeHtml(t('contractRef', lang))}</label>
@@ -380,11 +370,13 @@ function registerCancelRoutes(app, deps) {
 
   async function loadApp(appId) {
     const [appRes, themeRes] = await Promise.all([
-      platformApi('GET', `/api/v1/apps/${encodeURIComponent(appId)}`),
-      authGatewayApi('GET', `/api/v1/${encodeURIComponent(appId)}/theme`),
+      platformApi('GET', `/api/v1/apps/${encodeURIComponent(appId)}`, undefined, { timeoutMs: 5_000 }),
+      // The colours: without them the page looks plainer, and that is all.
+      authGatewayApi('GET', `/api/v1/${encodeURIComponent(appId)}/theme`, undefined, { timeoutMs: 3_000 }).catch(() => null),
     ]);
+    if (!appRes.ok && appRes.status !== 404) throw new Error(`the app lookup answered ${appRes.status}`);
     if (!appRes.ok || !appRes.data || (appRes.data.status && appRes.data.status !== 'active')) return null;
-    const theme = (themeRes.ok && (themeRes.data?.data || themeRes.data)) || {};
+    const theme = (themeRes?.ok && (themeRes.data?.data || themeRes.data)) || {};
     return { app: { id: appId, name: theme.displayName || appRes.data.displayName || appId }, theme };
   }
 
@@ -394,20 +386,35 @@ function registerCancelRoutes(app, deps) {
     }));
   }
 
+  /** The app of the page, or null once the visitor has been told why there is none. */
+  async function appFor(req, res, lang) {
+    let loaded = null;
+    try {
+      loaded = await loadApp(req.params.appId);
+    } catch (err) {
+      // A person who wants to cancel must not read that there is nothing to cancel.
+      console.error('[cancel] No app to show:', err.message);
+      res.status(503).set('Retry-After', '60').send(escapeHtml(t('unavailable', lang)));
+      return null;
+    }
+    if (!loaded) res.status(404).send(escapeHtml(t('notFound', lang)));
+    return loaded;
+  }
+
   const base = (appId) => `/apps/${encodeURIComponent(appId)}/cancel`;
 
   app.get('/apps/:appId/cancel', async (req, res) => {
     const lang = resolveLanguage(req.query.lang, req.get('accept-language'));
-    const loaded = await loadApp(req.params.appId).catch(() => null);
-    if (!loaded) return res.status(404).send(escapeHtml(t('notFound', lang)));
+    const loaded = await appFor(req, res, lang);
+    if (!loaded) return;
     render(res, 200, lang, loaded, formBody({ lang, app: loaded.app, action: base(req.params.appId) }));
   });
 
   app.post('/apps/:appId/cancel', async (req, res) => {
     const lang = resolveLanguage(req.body.lang, req.get('accept-language'));
-    const loaded = await loadApp(req.params.appId).catch(() => null);
-    if (!loaded) return res.status(404).send(escapeHtml(t('notFound', lang)));
-    if (!allowView(clientIp(req))) {
+    const loaded = await appFor(req, res, lang);
+    if (!loaded) return;
+    if (!allowView(visitorKey(req))) {
       return render(res, 429, lang, loaded, formBody({ lang, app: loaded.app, action: base(req.params.appId), errors: [t('errRate', lang)] }));
     }
     const { form, errors } = parseForm(req.body, lang);
@@ -425,15 +432,18 @@ function registerCancelRoutes(app, deps) {
   app.post('/apps/:appId/cancel/confirm', async (req, res) => {
     const appId = req.params.appId;
     const lang = resolveLanguage(req.body.lang, req.get('accept-language'));
-    const loaded = await loadApp(appId).catch(() => null);
-    if (!loaded) return res.status(404).send(escapeHtml(t('notFound', lang)));
 
     const payload = verifyToken(secret, req.body.token, now());
     if (!payload || payload.appId !== appId) {
+      const loaded = await appFor(req, res, lang);
+      if (!loaded) return;
       return render(res, 400, lang, loaded, formBody({ lang, app: loaded.app, action: base(appId), errors: [t('errExpired', lang)] }));
     }
+    // The summary is signed, so its application was there. Who takes the
+    // cancellation is PayGate: nothing else has to answer for it to arrive.
+    const loaded = (await loadApp(appId).catch(() => null)) || { app: { id: appId, name: appId }, theme: {} };
     const pageLang = LANGUAGES.includes(payload.lang) ? payload.lang : lang;
-    if (!allowConfirm(clientIp(req))) {
+    if (!allowConfirm(visitorKey(req))) {
       return render(res, 429, pageLang, loaded, reviewBody({
         lang: pageLang, app: loaded.app, form: payload, token: req.body.token,
         action: `${base(appId)}/confirm`, editUrl: `${base(appId)}?lang=${pageLang}`,
@@ -449,19 +459,29 @@ function registerCancelRoutes(app, deps) {
         ...(payload.reason ? { reason: payload.reason } : {}),
         ...(payload.contractRef ? { contractRef: payload.contractRef } : {}),
         locale: pageLang,
-      });
+      }, { timeoutMs: 30_000 });
     } catch (err) {
       result = { ok: false, status: 0, data: { message: err.message } };
     }
     if (!result.ok) {
-      // NOT received: saying otherwise would be the one lie this page must
-      // never tell. The person can press the button again.
+      // Refused is NOT received: saying otherwise would be the one lie this page
+      // must never tell. Without an answer, or with an error on the way, it may
+      // have been: PayGate cancels first and writes the mail after that. The
+      // person can press the button again either way.
+      const refused = result.status > 0 && result.status < 500;
       console.error('[cancel] paygate refused a cancellation:', result.status, JSON.stringify(result.data).slice(0, 300));
       const mail = brandEmail ? t('errSendMail', pageLang, { email: brandEmail }) : '';
+      if (result.status === 400) {
+        // Everything else on the form is within PayGate's limits by now, so it is
+        // the address. The same button would only be refused again.
+        return render(res, 400, pageLang, loaded, formBody({
+          lang: pageLang, app: loaded.app, action: base(appId), form: payload, errors: [t('errAddress', pageLang, { mail })],
+        }));
+      }
       return render(res, 502, pageLang, loaded, reviewBody({
         lang: pageLang, app: loaded.app, form: payload, token: req.body.token,
         action: `${base(appId)}/confirm`, editUrl: `${base(appId)}?lang=${pageLang}`,
-      }).replace('<dl', `<div class="errors" role="alert" data-testid="cancel-send-error">${escapeHtml(t('errSend', pageLang, { mail }))}</div><dl`));
+      }).replace('<dl', `<div class="errors" role="alert" data-testid="cancel-send-error">${escapeHtml(t(refused ? 'errSend' : 'errUnsure', pageLang, { mail, address: payload.email }))}</div><dl`));
     }
     const receivedAt = result.data?.data?.receivedAt || new Date(now()).toISOString();
     console.log(`[cancel] ${appId}: cancellation ${result.data?.data?.id} received (${result.data?.data?.outcome})`);
@@ -475,8 +495,6 @@ module.exports = {
   signToken,
   verifyToken,
   parseForm,
-  createRateLimiter,
-  clientIp,
   CANCEL_STRINGS: T,
   LANGUAGES,
 };

@@ -389,7 +389,7 @@ curl -X POST https://platform.saas-stack.${BASE_DOMAIN}/api/v1/apps/myapp/api-ke
 
 | Scope | Grants |
 |---|---|
-| `app_admin` | Auth Gateway user management **within the app** (create/update users, reset-password mail, the app's own attributes, leave-app). In shared-realm mode it does **not** grant `set-password`, an email change, enable/disable or deleting the identity — those are the platform's ([§ 11.2](auth-gateway-api.md#112-user-management)). |
+| `app_admin` | Auth Gateway user management **within the app** (create/update users, reset-password mail, the app's own attributes, leave-app). In shared-realm mode it does **not** grant creating a user with a password or a verified address, `set-password`, an email change, enable/disable or deleting the identity — those are the platform's ([§ 11.2](auth-gateway-api.md#112-user-management)). |
 | `auth` | Carried by the default onboarding key; auth-scoped marker (Auth Gateway management endpoints are gated specifically by `app_admin`) |
 | `billing` | PayGate billing-admin routes **and** user billing routes |
 | `credits` | PayGate user credit routes (deduct, balance, history) |
@@ -456,7 +456,12 @@ curl -X POST https://platform.saas-stack.${BASE_DOMAIN}/api/v1/apps/myapp/users/
     "creditTransactions": [],
     "financialTransactions": [{ "amountValue": "9.99", "amountCurrency": "EUR", "…": "…" }],
     "licenses": [{ "holder": "Max Muster", "licenseKey": "…", "…": "…" }],
-    "mailDeliveries": []
+    "mailDeliveries": [],
+    "customerSettings": [],
+    "entitlementGrants": [],
+    "checkoutOrders": [],
+    "cancellationRequests": [],
+    "appWebhookOutbox": []
   },
   "warning": "GDPR export endpoint not configured for this app"
 }
@@ -469,12 +474,17 @@ collected; `billing` is `null` when PayGate was the one that failed.
 
 #### `POST /api/v1/apps/{app_id}/users/{user_id}/delete`
 
-Delete a user (GDPR Art. 17). The order is placed through one app — which has to hold the user — and, like the export, **spans every app the person is a member of**, in four steps that stop at the first failure: every member app's delete webhook (each signed with that app's own secret; an app with none configured is reported as `not_configured` and skipped), then **PayGate's erasure** of everything the billing database holds for each of those apps, then the consent records, then the Keycloak identity. If any app refuses, or PayGate cannot erase, the identity is **not** deleted (`502`, with `details.apps[]` saying which apps did succeed) — the Keycloak identity is what makes the remaining rows findable by the person they describe, so destroying it first would leave personal data nobody could locate again. Every step is idempotent, so the order is simply given again once the failing endpoint answers. What is erased, what is anonymised and what is retained under statutory bookkeeping obligation is in [Hosted user surfaces](authentication.md#hosted-user-surfaces).
+Delete a user (GDPR Art. 17). The order is placed through one app — which has to hold the user, or any app when the account carries no membership at all — and, like the export, **spans every app the person is a member of**, in steps that stop at the first failure: every member app's delete webhook (each signed with that app's own secret; an app with none configured is reported as `not_configured` and skipped), then **PayGate's erasure** of everything the billing database holds, then the consent records, then the Keycloak identity. **The other apps are asked as well**: an account carries no marker of an app it has left, or that it reached without passing the consent gate. Every app that declares a `deleteUserUrl` gets the user id, with an empty `email`, and PayGate erases for every app record there is, soft-deleted apps included. A soft-deleted app is asked only if the account carries its marker, and gets the id alone as well. None of these answers stops the erasure; `unconfirmed` names the apps that did not confirm. If any app refuses, or PayGate cannot erase, the identity is **not** deleted (`502`, with `details.apps[]` saying which apps did succeed) — the Keycloak identity is what makes the remaining rows findable by the person they describe, so destroying it first would leave personal data nobody could locate again. Every step is idempotent, so the order is simply given again once the failing endpoint answers. What is erased, what is anonymised and what is retained under statutory bookkeeping obligation is in [Hosted user surfaces](authentication.md#hosted-user-surfaces).
 
 ```bash
 curl -X POST https://platform.saas-stack.${BASE_DOMAIN}/api/v1/apps/myapp/users/550e8400.../delete \
   -H "Authorization: Bearer ${PLATFORM_ADMIN_KEY}"
 ```
+
+A [suspended](#104a-suspending-a-user) account answers `409 USER_SUSPENDED` before anything is erased: with
+the account the suspension would be gone, and the person could register again at once. That also
+holds for the person's own order on the account page. To erase it all the same, send
+`{"evenIfSuspended": true}` as the body.
 
 **Response `200`:**
 
@@ -493,23 +503,51 @@ curl -X POST https://platform.saas-stack.${BASE_DOMAIN}/api/v1/apps/myapp/users/
     "financialTransactionsAnonymised": 3,
     "mailDeliveriesAnonymised": 5,
     "webhookPayloadsRedacted": 6,
+    "entitlementGrantsDeleted": 1,
+    "checkoutOrdersDeleted": 0,
+    "checkoutOrdersAnonymised": 1,
+    "cancellationRequestsAnonymised": 0,
     "providerCancellations": [{ "subscriptionId": "sub_…", "cancelled": true }],
     "providerCustomerDeletions": [{ "customerId": "cus_…", "deleted": true }],
+    "storeSubscriptions": [{ "store": "apple", "productId": "pro_monthly" }],
     "retained": { "financialTransactions": "…", "…": "…" }
   },
   "keycloakDeletion": "success"
 }
 ```
 
-`appDeletion` and `billingErasure` are the requesting app's; `apps[]` carries the same two for every app the person belonged to, the requesting app first (`appDeletion` is `success`, `not_configured`, or `unknown_app` for a marker naming an app the platform no longer has). `billingErasure` is PayGate's own report — counts per table, the outcome of ending every provider subscription the rows named (the live one and the one an operator's plan change detached the row from; one the provider had already ended reads `cancelled: true, alreadyEnded: true`), the outcome of deleting the provider's customer object afterwards (`deleted: false` with a reason when the provider offers no delete, as a merchant of record does not, or refused it — the id is in the log too, so the operator can finish it in the provider's dashboard), and a `retained` block naming what was kept and under what obligation. `keycloakDeletion` is always `success` on a `200`: an identity that will not delete is a `502 GDPR_IDENTITY_DELETION_FAILED`, never a `200` with a footnote — by then every app and PayGate have erased their halves, so the response carries them and the order is given again. A repeat call reports zeroes on the PayGate side rather than failing, though the route itself then answers `404` because the Keycloak user is gone.
+`storeSubscriptions` names what the App Store or Google Play goes on charging for: nobody
+but the person can end it, in the store.
+
+`appDeletion` and `billingErasure` are the requesting app's; `apps[]` carries the same two for every app the person belonged to, the requesting app first (`appDeletion` is `success`, `not_configured`, or `unknown_app` for a marker naming an app the platform no longer has), and `otherApps[]` for every other app on the platform (`app_deleted` for a soft-deleted one that was not asked). An app that was asked and did not confirm without stopping the erasure reads `held` (it answered `409`: it keeps the data for now on purpose), `failed:<status>` or `unreachable`, and `unconfirmed` lists it: **it may still hold data under this user id**, so [give the order again](#an-app-that-has-not-confirmed). `billingErasure` is PayGate's own report — counts per table, the outcome of ending every provider subscription the rows named (the live one and the one an operator's plan change detached the row from; one the provider had already ended reads `cancelled: true, alreadyEnded: true`), the outcome of deleting the provider's customer object afterwards (`deleted: false` with a reason when the provider offers no delete, as a merchant of record does not, or refused it — the id is in the log too, so the operator can finish it in the provider's dashboard), and a `retained` block naming what was kept and under what obligation. `keycloakDeletion` is `success` on a `200`, or `already_deleted` on a repeat: an identity that will not delete is a `502 GDPR_IDENTITY_DELETION_FAILED`, never a `200` with a footnote — by then every app and PayGate have erased their halves, so the response carries them and the order is given again. Once the identity is gone and no app is open any more, the route answers `404`.
 
 > **A `200` means the erasure finished; anything less is a `502`.** The error
 > code names the failed step (`GDPR_APP_DELETION_FAILED`,
 > `GDPR_BILLING_ERASURE_FAILED`, `GDPR_CONSENT_ERASURE_FAILED`,
-> `GDPR_IDENTITY_DELETION_FAILED`) and `details.apps[]` says what succeeded.
+> `GDPR_OPEN_APPS_NOT_RECORDED`, `GDPR_IDENTITY_DELETION_FAILED`) and `details.apps[]`
+> says what succeeded. One answer is no failure: `409 GDPR_APP_DELETION_HELD`, an app of
+> the person holds the deletion back for now, and the identity stays until it lets go.
 > Give the order again once the failing endpoint answers: every step is
 > idempotent, and the integration guide requires an app to answer `200` for a
 > user it has already deleted.
+
+##### An app that has not confirmed
+
+The apps in `unconfirmed` stay on a list, by user id alone, and the same call can be given
+again although the identity is gone. It then asks **only the apps still open**, erases their
+PayGate rows once more, and answers `200` with `"keycloakDeletion": "already_deleted"`, an
+empty `apps[]`, the asked apps in `otherApps[]` and whoever is still open in `unconfirmed`.
+`appDeletion` is `not_asked` when the app in the URL was not among them; any app id will do.
+An app leaves the list when it confirms, or when it is hard-deleted.
+
+#### `GET /api/v1/erasures/open`
+
+Which apps still have to confirm an erasure, the oldest first. Also the only place that shows
+the ones left by a person who deleted their own account.
+
+```json
+{ "open": [{ "userId": "550e8400-e29b-41d4-a716-446655440000", "appId": "other", "since": "2026-12-23T10:00:00.000Z" }] }
+```
 
 ---
 
@@ -531,9 +569,10 @@ Body: `{"actor": "<the acting operator's email>", "reason": "<optional, at most 
    account holding the `super-admin` role or named by
    `BOOTSTRAP_SUPER_ADMIN_EMAIL` (`PROTECTED_ACCOUNT`) and for the actor's own
    account (`SELF_SUSPENSION`).
-2. **Every app the person is a member of** (the `app_access_*` markers, the
-   GDPR fan-out's membership) that declared `gdpr.suspendUserUrl` is told —
-   the webhook below.
+2. **Every app** that declared `gdpr.suspendUserUrl` is told — the webhook
+   below. That includes the ones the account carries no membership marker of: a
+   sign-in that did not pass the consent gate leaves none, and the app may hold
+   an account all the same. Such an app gets the user id, with an empty `email`.
 
 **Failure is the opposite of erasure's, on purpose.** The Keycloak half
 **stands** whatever an app answers — it fails closed against the abuser — and
@@ -552,8 +591,8 @@ one. Only the disable itself failing is an error (`502`, and no app is told).
   "suspension": { "at": "2026-09-28T10:00:00.000Z", "by": "ops@example.com", "reason": "phishing page" },
   "keycloak": { "enabled": false, "sessionsEnded": 2, "consentsRevoked": ["a-dcr-client-id"], "warnings": [] },
   "apps": [
-    { "appId": "myapp", "outcome": "confirmed", "status": 200 },
-    { "appId": "other", "outcome": "failed", "status": 500, "message": "Suspension webhook of app 'other' answered 500" }
+    { "appId": "myapp", "outcome": "confirmed", "status": 200, "member": true },
+    { "appId": "other", "outcome": "failed", "status": 500, "message": "Suspension webhook of app 'other' answered 500", "member": false }
   ],
   "unconfirmed": ["other"]
 }
@@ -562,9 +601,10 @@ one. Only the disable itself failing is an error (`502`, and no app is told).
 `apps[].outcome` is `confirmed` (any `2xx`), `not_configured` (the app declares
 no `suspendUserUrl` and is not told), `failed` (another status, a refused URL
 or a redirect), `unreachable`, or `unknown_app` (a marker naming an app the
-platform no longer has). `unconfirmed` lists the apps to retry.
-`keycloak.warnings` names a logout or a revocation that did not complete — the
-disable stands regardless.
+platform no longer has). `member` says whether the account carries the app's
+membership marker. `unconfirmed` lists the apps to retry.
+`keycloak.warnings` names a logout or a revocation that did not complete, or
+that the platform's apps could not be listed — the disable stands regardless.
 
 #### `POST /api/v1/users/{user_id}/unsuspend`
 
@@ -587,7 +627,9 @@ Byte for byte the GDPR webhooks' signing scheme ([§ 10.4](#104-gdpr--user-data-
 rules: public addresses only, the connection pinned, no redirect followed. On
 unsuspend `"suspended"` is `false` and `"reason"` is `""`. Any `2xx` is a
 confirmation; the platform waits 15 s. **Answer `200` for a user you do not
-know** — the retry depends on it. What an app does with it is its own business:
+know** — the retry depends on it, and your app is asked about people who never
+used it. Find the person by `userId`; `email` and `reason` are empty when the account carries no
+membership of your app. What an app does with it is its own business:
 end the person's sessions and API tokens, take their content offline, and
 reverse that on `"suspended": false`.
 

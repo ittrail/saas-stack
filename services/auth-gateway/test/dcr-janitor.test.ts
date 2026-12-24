@@ -187,6 +187,69 @@ describe('isDcrClient', () => {
   });
 });
 
+/**
+ * A client Keycloak made from a metadata document is shared by everybody who
+ * uses that product, so it is not cleaned up for want of use. What must not
+ * stay is one the gateway would never let in (keycloak/keycloak#50532).
+ */
+describe('the DCR janitor and the clients made from metadata documents', () => {
+  const LISTED = 'https://chatgpt.com/oauth/client.json';
+  const STRAY = 'https://chatgpt.com/oauth/made-up/client.json';
+  const documentIds = new Set([LISTED]);
+  const clientIds = () => [...stub.clients.keys()];
+
+  it('keeps a listed one for good, and never enters it in its register', async () => {
+    stub.addDocumentClient(LISTED);
+    const report = await janitor({ documentIds }).runOnce();
+    assert.ok(clientIds().includes(LISTED));
+    assert.equal(redis.state(LISTED), undefined);
+    assert.equal(report?.documents, 1);
+    assert.equal(report?.dcr, 0);
+    assert.equal(report?.candidates, 0);
+    assert.equal(sessionCountCalls().length, 0);
+  });
+
+  it('deletes one that is not listed, unless somebody is still signed in with it', async () => {
+    stub.addDocumentClient(STRAY);
+    const inUse = stub.addDocumentClient('https://agent.example.com/client.json');
+    stub.offlineSessions.set(inUse, 1);
+    const report = await janitor({ documentIds }).runOnce();
+    assert.equal(clientIds().includes(STRAY), false);
+    assert.ok(clientIds().includes('https://agent.example.com/client.json'));
+    assert.equal(report?.deleted, 1);
+    assert.equal(report?.keptActive, 1);
+    assert.equal(report?.documents, 1);
+    assert.equal(report?.total, 5);
+  });
+
+  it('leaves a client whose URL id an operator chose alone', async () => {
+    stub.addClient('https://intranet.example.com/');
+    await janitor({ documentIds }).runOnce();
+    assert.ok(clientIds().includes('https://intranet.example.com/'));
+    assert.equal(deleteCalls().length, 0);
+  });
+
+  it('keeps the per-run bound and the dry run for them too', async () => {
+    for (let i = 0; i < 3; i += 1) stub.addDocumentClient(`https://chatgpt.com/oauth/${i}/client.json`);
+    const dry = await janitor({ documentIds, dryRun: true }).runOnce();
+    assert.equal(dry?.wouldDelete, 3);
+    assert.equal(deleteCalls().length, 0);
+    const bounded = await janitor({ documentIds, maxDeletionsPerRun: 2 }).runOnce();
+    assert.equal(bounded?.deleted, 2);
+    assert.equal(bounded?.deferred, 1);
+  });
+
+  it('counts them in the capacity mail beside the registered ones', async () => {
+    stub.addDcrClient();
+    stub.addDocumentClient(LISTED);
+    const mailer = fakeMailer();
+    await janitor({ documentIds, maxClients: 6, alertRecipients: ['ops@example.test'] }, mailer as unknown as Mailer).runOnce();
+    assert.equal(mailer.sent.length, 1);
+    assert.match(mailer.sent[0].text ?? '', /Registered dynamically \(MCP\): +1\n/);
+    assert.match(mailer.sent[0].text ?? '', /Made from a metadata document \(MCP\): +1\n/);
+  });
+});
+
 describe('the DCR janitor', () => {
   it('records a client it sees for the first time, and deletes nothing', async () => {
     const id = stub.addDcrClient();

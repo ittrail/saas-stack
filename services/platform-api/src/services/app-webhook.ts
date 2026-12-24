@@ -26,6 +26,8 @@ export function postSignedWebhook(
   secret: string,
   body: string,
   timeoutMs: number,
+  /** Read the answer in full, up to this many bytes (`callWebhook`). */
+  wholeUpTo?: number,
 ): Promise<WebhookResponse> {
   const timestamp = Math.floor(Date.now() / 1000).toString();
   return callWebhook(target, label, {
@@ -36,5 +38,6 @@ export function postSignedWebhook(
     },
     body,
     timeoutMs,
+    wholeUpTo,
   });
 }

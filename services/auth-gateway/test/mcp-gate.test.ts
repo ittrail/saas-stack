@@ -15,6 +15,7 @@ import { consentFormValue } from '@saas-stack/shared';
 import type { AuthProvider, ConsentDocument, RedisClient } from '@saas-stack/shared';
 import {
   consentGateRoutes,
+  mcpAppsFrom,
   redirectUriMatches,
   resolveMcpApp,
   type McpApp,
@@ -22,6 +23,7 @@ import {
 import type { AuthGatewayConfig } from '../src/config.js';
 import type { ConsentStore } from '../src/services/consent-store.js';
 import { registerErrorHandler } from '../src/http/error-handler.js';
+import { cimdClients } from '../src/services/cimd-clients.js';
 import { DCR_STATE_KEY } from '../src/services/dcr-janitor.js';
 import { silentLogger } from './harness.js';
 
@@ -30,12 +32,13 @@ const KEYCLOAK = 'http://auth.test';
 const REALM = 'saas-stack';
 const USER = '11111111-2222-4333-8444-555555555555';
 const DCR_CLIENT = '5b0c9a1e-7c1f-4d8e-9a55-0c0ffee00001';
+const CLAUDE_CODE = 'https://claude.ai/oauth/claude-code-client-metadata';
 const CALLBACK = 'http://localhost:33418/callback';
 const RESOURCE = 'https://example.test/mcp';
 
 const MCP_APPS: McpApp[] = [
-  { appId: 'example', resourceUrl: RESOURCE, scopes: ['example:sites:read', 'example:sites:write'] },
-  { appId: 'other', resourceUrl: 'https://other.test/mcp/', scopes: ['other:things:read'] },
+  { appId: 'example', resourceUrl: RESOURCE, scopes: ['example:sites:read', 'example:sites:write'], openToStrangers: true },
+  { appId: 'other', resourceUrl: 'https://other.test/mcp/', scopes: ['other:things:read'], openToStrangers: false },
 ];
 
 const platformDoc: ConsentDocument = {
@@ -44,6 +47,29 @@ const platformDoc: ConsentDocument = {
 const appDoc: ConsentDocument = {
   scope: 'example', key: 'terms', version: '2026', url: 'https://example.test/terms', title: {}, source: 'app', required: true,
 };
+
+describe('mcpAppsFrom', () => {
+  const row = (appId: string, resourceUrl?: string, scopes: string[] = [], extra: Partial<{ status: string; deletedAt: Date }> = {}) => ({
+    appId, status: 'active', deletedAt: null, config: resourceUrl ? { mcp: { resourceUrl, scopes: scopes.map((name) => ({ name })), dcr: { enabled: true } } } : {}, ...extra,
+  });
+
+  it('lists the active apps with MCP', () => {
+    const apps = mcpAppsFrom([
+      row('plain'), row('notes', RESOURCE, ['notes:a:read']),
+      row('later', 'https://later.test/mcp', [], { status: 'pending' }), row('gone', 'https://gone.test/mcp', [], { deletedAt: new Date() }),
+    ]);
+    assert.deepEqual(apps, [{ appId: 'notes', resourceUrl: RESOURCE, scopes: ['notes:a:read'], openToStrangers: true }]);
+  });
+
+  it("gives a name two records declare to its owner alone, so the owner's sign-ins go on", () => {
+    const apps = mcpAppsFrom([
+      row('shop', 'https://shop.test/mcp', ['shop:orders:read', 'notes:a:read']),
+      row('notes', RESOURCE, ['notes:a:read']),
+      row('copy', `${RESOURCE}/`, ['copy:a:read']),
+    ]);
+    assert.deepEqual(apps.map((app) => [app.appId, app.scopes]), [['shop', ['shop:orders:read']], ['notes', ['notes:a:read']]]);
+  });
+});
 
 describe('resolveMcpApp', () => {
   it('matches the resource against an app\'s resourceUrl, trailing slash ignored either way', () => {
@@ -104,6 +130,10 @@ function fakeRedis(opts: { broken?: boolean } = {}): RedisClient {
       store.set(k, v);
     },
     del: async (k: string) => { store.delete(k); },
+    delIfValue: async (k: string, v: string) => {
+      if (opts.broken) throw new Error('redis is down');
+      return store.get(k) === v && store.delete(k);
+    },
     hget: async (k: string, f: string) => hash(k).get(f) ?? null,
     hset: async (k: string, f: string, v: string) => { hash(k).set(f, v); },
   } as unknown as RedisClient;
@@ -121,9 +151,11 @@ async function gateway(opts: {
   brokenApps?: boolean;
   registeredRedirects?: string[];
   sharedRealmName?: string;
+  cimd?: boolean;
 } = {}) {
   const recorded: Array<{ userId: string; decisions: Array<{ decision: string }> }> = [];
   const stamped: Array<{ userId: string; attrs: Record<string, string> }> = [];
+  const themeReads: string[] = [];
   const consent = opts.consent === false
     ? null
     : ({
@@ -132,14 +164,17 @@ async function gateway(opts: {
         record: async (userId: string, decisions: Array<{ decision: string }>) => { recorded.push({ userId, decisions }); },
       } as unknown as ConsentStore);
   const authProvider = {
-    getTheme: async () => ({ displayName: 'Example', primaryColor: '#fff' }),
+    getTheme: async (appId: string) => {
+      themeReads.push(appId);
+      return { displayName: 'Example', primaryColor: '#fff' };
+    },
     getUserAttributes: async () => ({}),
     setUserAttributes: async (_t: string, userId: string, attrs: Record<string, string>) => { stamped.push({ userId, attrs }); },
     getClient: async (_appId: string, clientId: string) => ({
       clientId,
       name: clientId,
       enabled: true,
-      redirectUris: clientId === DCR_CLIENT ? (opts.registeredRedirects ?? [CALLBACK]) : [],
+      redirectUris: clientId === DCR_CLIENT || clientId === CLAUDE_CODE ? (opts.registeredRedirects ?? [CALLBACK]) : [],
     }),
     endUserSessions: async () => {},
   } as unknown as AuthProvider;
@@ -163,6 +198,7 @@ async function gateway(opts: {
     keycloakPublicBase: KEYCLOAK,
     gatewayPublicUrl: GATEWAY,
     sharedRealmName: opts.sharedRealmName ?? REALM,
+    cimdClients: cimdClients(opts.cimd ?? true, []),
     fetch: fetchImpl,
     appRecord: async (appId: string) => (['example', 'other'].includes(appId) ? { displayName: appId } : null),
     mcpApps: async () => {
@@ -173,6 +209,7 @@ async function gateway(opts: {
   const fastify: FastifyInstance = Fastify({ logger: false });
   registerErrorHandler(fastify, silentLogger);
   await fastify.register(gate.plugin);
+  await fastify.register(gate.edge);
   // The first-party front door, as oidc.ts mounts it: the gate takes the
   // sign-in over, or it would go to Keycloak.
   fastify.get<{ Params: { appId: string } }>('/api/v1/:appId/protocol/openid-connect/auth', async (request, reply) => {
@@ -181,7 +218,7 @@ async function gateway(opts: {
     if (!taken) reply.status(500).send({ error: 'not taken' });
   });
   await fastify.ready();
-  return { fastify, recorded, stamped };
+  return { fastify, recorded, stamped, themeReads };
 }
 
 /** What an MCP client sends: PKCE, a resource, its own loopback callback. */
@@ -448,6 +485,48 @@ describe('GET /api/v1/_mcp/realms/:realm/auth', () => {
     assert.equal(res.headers.location, undefined);
   });
 
+  // The gate reads the first of a repeated parameter and Keycloak may read
+  // another: the person would accept one app's terms and get a code for a
+  // second client.
+  it('refuses a request that says anything twice', async () => {
+    const { fastify } = await gateway();
+    for (const [name, value] of [
+      ['client_id', 'example-app'], ['client_id', DCR_CLIENT], ['scope', 'other:things:read'],
+      ['redirect_uri', 'https://evil.example/cb'], ['prompt', 'login'], ['state', 'x'],
+    ]) {
+      const query = clientQuery({ prompt: 'consent' });
+      query.append(name, value);
+      const res = await authorize(fastify, query);
+      assert.equal(res.statusCode, 400, name);
+      assert.equal(res.headers['set-cookie'], undefined, name);
+    }
+  });
+
+  it('a client may name more than one resource (RFC 8707); the first that is an app\'s decides', async () => {
+    const { fastify } = await gateway();
+    const query = clientQuery();
+    query.append('resource', 'https://unknown.test/mcp');
+    assert.equal((await authorize(fastify, query)).statusCode, 302);
+  });
+
+  // Keycloak reads `prompt` as a list, so a rule that compared the whole
+  // value let `login consent` through to the final hop, with a login form
+  // behind the gate.
+  it('honours login and create inside a prompt list on the login hop, and keeps only the rest for the final one', async () => {
+    for (const [prompt, hop] of [['consent login', 'login'], ['login consent', 'login'], ['create consent', 'create']]) {
+      const { fastify } = await gateway({ outstanding: [] });
+      const start = await authorize(fastify, clientQuery({ prompt }));
+      const login = new URL(start.headers.location as string);
+      assert.equal(login.searchParams.get('client_id'), 'example-app', prompt);
+      assert.equal(login.searchParams.get('prompt'), hop, prompt);
+      const flowId = login.searchParams.get('state')!;
+      const cookie = String(start.headers['set-cookie']).split(';')[0];
+      await fastify.inject({ method: 'GET', url: `/api/v1/_gate/return?state=${flowId}&code=x`, headers: { cookie } });
+      const back = await fastify.inject({ method: 'GET', url: `/api/v1/_session-check/callback?state=${flowId}&code=abc`, headers: { cookie } });
+      assert.equal(new URL(back.headers.location as string).searchParams.get('prompt'), 'consent', prompt);
+    }
+  });
+
   it('with no gate built, goes straight to Keycloak with the original parameters', async () => {
     const { fastify } = await gateway({ consent: false });
     const query = clientQuery();
@@ -462,5 +541,182 @@ describe('GET /api/v1/_mcp/realms/:realm/auth', () => {
     const { fastify } = await gateway();
     assert.equal((await authorize(fastify, clientQuery(), 'master')).statusCode, 404);
     assert.equal((await authorize(fastify, clientQuery(), 'other-realm')).statusCode, 404);
+  });
+});
+
+/**
+ * A client that signs in by its metadata document (docs/mcp.md, "Client ID
+ * Metadata Documents"): its `client_id` is a public URL, so nobody has to
+ * register anything to write an authorization link for it. Traefik asks the
+ * gateway about every request to Keycloak's authorization endpoint, and one
+ * for a document gets there only with a pass from the gate.
+ */
+describe('a client metadata document', () => {
+  const EDGE = '/api/v1/_edge/keycloak-auth';
+  const documentQuery = (extra: Record<string, string> = {}) => clientQuery({ client_id: CLAUDE_CODE, ...extra });
+  const authPath = (query: URLSearchParams | string, realm = REALM) => `/realms/${realm}/protocol/openid-connect/auth?${query.toString()}`;
+
+  /** What Traefik asks before it lets a request through to Keycloak. */
+  function edge(fastify: FastifyInstance, uri: string, opts: { method?: 'GET' | 'POST' | 'HEAD'; body?: string; type?: string } = {}) {
+    const method = opts.method ?? 'GET';
+    return fastify.inject({
+      method,
+      url: EDGE,
+      headers: {
+        'x-forwarded-uri': uri,
+        'x-forwarded-method': method,
+        ...(opts.body === undefined ? {} : { 'content-type': opts.type ?? 'application/x-www-form-urlencoded' }),
+      },
+      ...(opts.body === undefined ? {} : { payload: opts.body }),
+    });
+  }
+  const pathOf = (location: unknown) => String(location).slice(KEYCLOAK.length);
+
+  it('signs in through the gate, and the request the gate sends on reaches Keycloak once', async () => {
+    const { fastify, recorded } = await gateway();
+    const query = documentQuery();
+    const { flowId, cookie } = await throughProbe(fastify, query);
+    const done = await acceptGate(fastify, flowId, cookie);
+    assert.equal(done.statusCode, 302, done.body);
+    const final = new URL(done.headers.location as string);
+    assert.deepEqual(Object.fromEntries(final.searchParams), Object.fromEntries(query));
+    assert.equal(recorded.length, 1);
+
+    assert.equal((await edge(fastify, pathOf(done.headers.location))).statusCode, 204);
+    const again = await edge(fastify, pathOf(done.headers.location));
+    assert.equal(again.statusCode, 302, 'the pass is used up');
+  });
+
+  it('sent straight to Keycloak, is sent back to the gate with everything it asked for', async () => {
+    const { fastify } = await gateway();
+    const query = documentQuery({ ui_locales: 'de' });
+    const res = await edge(fastify, authPath(query));
+    assert.equal(res.statusCode, 302, res.body);
+    const to = new URL(res.headers.location as string);
+    assert.equal(`${to.origin}${to.pathname}`, `${GATEWAY}/api/v1/_mcp/realms/${REALM}/auth`);
+    assert.deepEqual(Object.fromEntries(to.searchParams), Object.fromEntries(query));
+  });
+
+  it('a pass is for the request the gate saw, not for the client', async () => {
+    const { fastify } = await gateway({ outstanding: [] });
+    const { back } = await throughProbe(fastify, documentQuery({ prompt: 'none' }));
+    const other = pathOf(back.headers.location).replace('example%3Asites%3Aread', 'other%3Athings%3Aread');
+    assert.notEqual(other, pathOf(back.headers.location));
+    assert.equal((await edge(fastify, other)).statusCode, 302);
+    assert.equal((await edge(fastify, pathOf(back.headers.location))).statusCode, 204);
+  });
+
+  it('the account selector\'s continue link carries a pass too', async () => {
+    const { fastify } = await gateway({ outstanding: [] });
+    const { back } = await throughProbe(fastify, documentQuery());
+    assert.equal(back.statusCode, 200, 'the selector page');
+    const link = [...back.body.matchAll(/href="([^"]+)"/g)].map((m) => m[1].replace(/&amp;/g, '&')).find((h) => h.startsWith(`${KEYCLOAK}/realms/`));
+    assert.ok(link);
+    assert.equal((await edge(fastify, pathOf(link))).statusCode, 204);
+  });
+
+  // The door an app's own sign-ins use asks for that app's documents, whatever
+  // client the request names.
+  it('gets no pass from an app\'s first-party door', async () => {
+    const { fastify } = await gateway({ outstanding: [] });
+    const start = await fastify.inject({ method: 'GET', url: `/api/v1/other/protocol/openid-connect/auth?${documentQuery({ prompt: 'none' }).toString()}` });
+    const flowId = new URL(start.headers.location as string).searchParams.get('state')!;
+    const cookie = String(start.headers['set-cookie']).split(';')[0];
+    const back = await fastify.inject({ method: 'GET', url: `/api/v1/_session-check/callback?state=${flowId}&code=abc`, headers: { cookie } });
+    assert.equal(back.statusCode, 302, back.body);
+    const res = await edge(fastify, pathOf(back.headers.location));
+    assert.equal(res.statusCode, 302);
+    assert.match(String(res.headers.location), /\/_mcp\/realms\//);
+  });
+
+  it('that is not listed never reaches Keycloak, by link or through the gate', async () => {
+    const { fastify } = await gateway();
+    for (const id of ['https://claude.ai/oauth/made-up', 'https://chatgpt.com/oauth/x/client.json', `${CLAUDE_CODE}?x=1`]) {
+      const res = await edge(fastify, authPath(documentQuery({ client_id: id })));
+      assert.equal(res.statusCode, 403, id);
+      assert.match(String(res.headers['content-type']), /text\/html/);
+      const gate = await authorize(fastify, documentQuery({ client_id: id }));
+      assert.equal(gate.statusCode, 403, id);
+      assert.equal(gate.headers['set-cookie'], undefined);
+    }
+  });
+
+  it('is refused for an app that takes no clients it does not know', async () => {
+    const { fastify } = await gateway();
+    const res = await authorize(fastify, documentQuery({ resource: 'https://other.test/mcp', scope: 'other:things:read' }));
+    assert.equal(res.statusCode, 403, res.body);
+  });
+
+  it('switched off, is refused at both doors', async () => {
+    const { fastify } = await gateway({ cimd: false });
+    assert.equal((await authorize(fastify, documentQuery())).statusCode, 403);
+    assert.equal((await edge(fastify, authPath(documentQuery()))).statusCode, 403);
+  });
+
+  it('fails closed when the pass cannot be looked up', async () => {
+    const { fastify } = await gateway({ brokenRedis: true });
+    const res = await edge(fastify, authPath(documentQuery()));
+    assert.equal(res.statusCode, 403, res.body);
+  });
+
+  it('with no gate built, a listed one goes to Keycloak and any other still does not', async () => {
+    const { fastify } = await gateway({ consent: false });
+    assert.equal((await edge(fastify, authPath(documentQuery()))).statusCode, 204);
+    assert.equal((await edge(fastify, authPath(documentQuery({ client_id: 'https://claude.ai/x' })))).statusCode, 403);
+  });
+
+  it('leaves every other client\'s request alone, posted ones and a dead Redis included', async () => {
+    const { fastify } = await gateway({ brokenRedis: true });
+    assert.equal((await edge(fastify, authPath(clientQuery()))).statusCode, 204);
+    assert.equal((await edge(fastify, authPath(clientQuery({ client_id: 'example-app' }), 'master'))).statusCode, 204);
+    assert.equal((await edge(fastify, authPath(clientQuery()), { method: 'HEAD' })).statusCode, 204);
+    assert.equal((await edge(fastify, authPath(''), { method: 'POST', body: clientQuery().toString() })).statusCode, 204);
+  });
+
+  it('is found in a posted form, and a form that cannot be read is refused', async () => {
+    const { fastify } = await gateway();
+    assert.equal((await edge(fastify, authPath(''), { method: 'POST', body: documentQuery().toString() })).statusCode, 403);
+    assert.equal((await edge(fastify, authPath(''), { method: 'POST', body: '{"a":', type: 'application/json' })).statusCode, 400);
+  });
+
+  it('refuses a question that does not say what is asked for', async () => {
+    const { fastify } = await gateway();
+    assert.equal((await fastify.inject({ method: 'GET', url: EDGE })).statusCode, 400);
+  });
+
+  // Keycloak finds a client_id in each of these; URLSearchParams does not.
+  it('cannot be hidden from the gateway in a query Keycloak reads differently', async () => {
+    const { fastify } = await gateway({ consent: false });
+    for (const id of [CLAUDE_CODE, 'https://claude.ai/oauth/made-up']) {
+      for (const query of [
+        `=client_id=${encodeURIComponent(id)}`,
+        `==client_id=${encodeURIComponent(id)}`,
+        `a=1&=client_id=${encodeURIComponent(id)}`,
+        `a=1;client_id=${encodeURIComponent(id)}`,
+        `a=1#&client_id=${encodeURIComponent(id)}`,
+      ]) {
+        const res = await edge(fastify, authPath(query));
+        assert.equal(res.statusCode, 400, query);
+        assert.match(String(res.headers['content-type']), /text\/html/);
+        assert.match(res.body, /invalid_request/);
+        const gate = await fastify.inject({ method: 'GET', url: `/api/v1/_mcp/realms/${REALM}/auth?${query}` });
+        assert.equal(gate.statusCode, 400, query);
+        assert.equal(gate.headers.location, undefined, query);
+      }
+    }
+  });
+
+  it('is turned away without a call to Keycloak', async () => {
+    const { fastify, themeReads } = await gateway();
+    await edge(fastify, authPath('=client_id=x'));
+    await edge(fastify, authPath(documentQuery({ client_id: 'https://claude.ai/oauth/made-up' })));
+    assert.deepEqual(themeReads, []);
+  });
+
+  it('is not entered in the register of clients that registered themselves', async () => {
+    const { fastify } = await gateway();
+    const { flowId, cookie } = await throughProbe(fastify, documentQuery());
+    await acceptGate(fastify, flowId, cookie);
+    assert.equal(hashes.get(DCR_STATE_KEY)?.get(CLAUDE_CODE), undefined);
   });
 });

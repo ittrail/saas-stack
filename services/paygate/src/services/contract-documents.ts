@@ -6,7 +6,8 @@ import { normalizeMailLocale, operatorIdentity, outboundRequest, resolveOutbound
 import type { Logger, MailAttachment, MailLocale } from '@saas-stack/shared';
 import type { PaygateConfig } from '../config.js';
 import type { CheckoutLegalTexts } from './checkout-legal-texts.js';
-import { documentBlocks, renderPdf, textBlocks } from './pdf-document.js';
+import { convertDocument } from './document-conversion.js';
+import { renderPdf, textBlocks } from './pdf-document.js';
 
 /**
  * THE CONTRACT ON A DURABLE MEDIUM (order S22: Art. 8(7) Consumer Rights
@@ -199,7 +200,15 @@ export interface DocumentFetcher {
   (url: string): Promise<{ contentType: string | null; body: Buffer }>;
 }
 
+/** How long a document version that could not be set as a PDF is not tried again. */
+const RETRY_AFTER_MS = 3_600_000;
+
 export class ContractDocuments {
+  /** Per app, the conversion that is running: one at a time. */
+  private readonly converting = new Map<string, Promise<unknown>>();
+  /** Per app and document, the version that could not be set, and when. */
+  private readonly unset = new Map<string, { version: string; url: string; at: number }>();
+
   constructor(
     private readonly db: PaygateDb,
     private readonly platformDb: PlatformDb,
@@ -356,6 +365,8 @@ export class ContractDocuments {
     try {
       let row = await stored();
       if (!row) {
+        const given = this.unset.get(`${appId}/${doc.key}`);
+        if (given && given.version === doc.version && given.url === doc.documentUrl && Date.now() - given.at < RETRY_AFTER_MS) return null;
         const fetched = await this.fetchDocument(doc.documentUrl!);
         const type = String(fetched.contentType ?? '').split(';')[0].trim().toLowerCase();
         const ext = ALLOWED_TYPES[type];
@@ -363,7 +374,7 @@ export class ContractDocuments {
         if (fetched.body.length === 0) throw new Error('documentUrl served an empty file');
         if (ext === 'pdf' && !fetched.body.subarray(0, 1024).includes('%PDF-')) throw new Error('documentUrl served application/pdf, but the file is no PDF');
         const contentType = ext === 'pdf' ? type : `${type}; charset=utf-8`;
-        const pdf = ext === 'pdf' ? null : await this.setAsPdf(doc, contentType, fetched.body, doc.documentUrl!);
+        const pdf = ext === 'pdf' ? null : await this.setAsPdf(appId, doc, contentType, fetched.body, doc.documentUrl!);
         const values = {
           appId,
           docKey: doc.key,
@@ -384,7 +395,7 @@ export class ContractDocuments {
       if (row.contentType.startsWith('application/pdf')) return { pdf: row.content, sha256: row.sha256 };
       if (!row.pdf || !row.pdfSha256) {
         // Archived before S25 in another format: set as a PDF once; the original stays.
-        const pdf = await this.setAsPdf(doc, row.contentType, row.content, row.sourceUrl);
+        const pdf = await this.setAsPdf(appId, doc, row.contentType, row.content, row.sourceUrl);
         await this.db.update(legalDocumentArchive)
           .set({ pdf, pdfSha256: sha256(pdf), pdfRenderedAt: new Date() })
           .where(and(where, isNull(legalDocumentArchive.pdf)));
@@ -403,14 +414,22 @@ export class ContractDocuments {
   }
 
   /** A text, Markdown or HTML original as an A4 PDF, its version and source at the foot of each page. */
-  private async setAsPdf(doc: DeclaredDocument, contentType: string, body: Buffer, sourceUrl: string): Promise<Buffer> {
-    const blocks = documentBlocks(contentType, body);
-    if (blocks.length === 0) throw new Error(`documentUrl served ${contentType.split(';')[0]} without any text`);
-    return renderPdf(blocks, {
+  private async setAsPdf(appId: string, doc: DeclaredDocument, contentType: string, body: Buffer, sourceUrl: string): Promise<Buffer> {
+    const before = this.converting.get(appId) ?? Promise.resolve();
+    const run = before.catch(() => undefined).then(() => convertDocument(contentType, body, {
       title: `${titleIn(doc, 'en')} (${doc.version})`,
       footer: `${doc.version} · ${sourceUrl}`,
       author: this.config.BRAND_NAME || '',
-    });
+    }));
+    this.converting.set(appId, run);
+    try {
+      return await run;
+    } catch (err) {
+      this.unset.set(`${appId}/${doc.key}`, { version: doc.version, url: sourceUrl, at: Date.now() });
+      throw err;
+    } finally {
+      if (this.converting.get(appId) === run) this.converting.delete(appId);
+    }
   }
 
   /** When this customer last pressed "order with obligation to pay" (order S21), within two days. */

@@ -33,11 +33,11 @@ afterEach(() => { globalThis.fetch = realFetch; });
 /** Every URL the gateway fetched from Keycloak, in order. */
 let fetched: string[] = [];
 
-async function gateway(opts: { gate?: boolean; status?: number; cacheControl?: string } = {}) {
+async function gateway(opts: { gate?: boolean; status?: number; cacheControl?: string; cimd?: boolean; publicUrl?: string; realmPerApp?: boolean; keycloak?: Record<string, unknown> } = {}) {
   fetched = [];
   globalThis.fetch = (async (input: string | URL | Request) => {
     fetched.push(String(input));
-    return new Response(opts.status && opts.status !== 200 ? '{"error":"Realm does not exist"}' : JSON.stringify(kcDoc), {
+    return new Response(opts.status && opts.status !== 200 ? '{"error":"Realm does not exist"}' : JSON.stringify({ ...kcDoc, ...opts.keycloak }), {
       status: opts.status ?? 200,
       headers: {
         'content-type': 'application/json',
@@ -48,8 +48,8 @@ async function gateway(opts: { gate?: boolean; status?: number; cacheControl?: s
   const config = {
     KEYCLOAK_BASE_URL: INTERNAL,
     KEYCLOAK_PUBLIC_URL: PUBLIC,
-    AUTH_GATEWAY_PUBLIC_URL: GATEWAY,
-    SHARED_REALM_NAME: 'saas-stack',
+    AUTH_GATEWAY_PUBLIC_URL: opts.publicUrl ?? GATEWAY,
+    SHARED_REALM_NAME: opts.realmPerApp ? undefined : 'saas-stack',
   } as unknown as AuthGatewayConfig;
   const fastify = Fastify({ logger: false });
   await fastify.register(oidcRoutes({
@@ -58,11 +58,31 @@ async function gateway(opts: { gate?: boolean; status?: number; cacheControl?: s
     // do not matter to discovery.
     consent: opts.gate ? ({} as ConsentStore) : null,
     startConsentFlow: async () => false,
+    advertiseCimd: () => opts.cimd === true,
   }));
   return fastify;
 }
 
 describe('the discovery document', () => {
+  // An app's own document names the app's front door, and no document client
+  // gets through that one.
+  it('never offers client metadata documents to an app, whether they are on or off', async () => {
+    const keycloak = { client_id_metadata_document_supported: true };
+    for (const cimd of [true, false]) {
+      const gw = await gateway({ gate: true, cimd, keycloak });
+      for (const host of ['auth-gw.stack.test', 'auth-gateway:3000']) {
+        const res = await gw.inject({ method: 'GET', url: '/api/v1/example/.well-known/openid-configuration', headers: { host } });
+        assert.equal(res.statusCode, 200);
+        assert.equal('client_id_metadata_document_supported' in res.json(), false, `${host} ${cimd}`);
+      }
+    }
+    const without = await gateway({ keycloak, publicUrl: '' });
+    const doc = (await without.inject({ method: 'GET', url: '/api/v1/example/.well-known/openid-configuration' })).json();
+    assert.equal('client_id_metadata_document_supported' in doc, false);
+    assert.equal(doc.authorization_endpoint, kcDoc.authorization_endpoint, 'nothing else changes without a public address');
+    assert.equal(doc.token_endpoint, kcDoc.token_endpoint);
+  });
+
   it('names public back-channel endpoints to an app asking over the public hostname', async () => {
     const gw = await gateway();
     const res = await gw.inject({ method: 'GET', url: '/api/v1/example/.well-known/openid-configuration', headers: { host: 'auth-gw.stack.test' } });
@@ -75,6 +95,19 @@ describe('the discovery document', () => {
     assert.equal(doc.mtls_endpoint_aliases.token_endpoint, `${PUBLIC}/realms/saas-stack/protocol/openid-connect/token`);
     assert.equal(doc.issuer, kcDoc.issuer);
     assert.deepEqual(doc.grant_types_supported, ['authorization_code']);
+  });
+
+  it('asks Keycloak for a realm of that name and nothing else, with a realm per app', async () => {
+    const gw = await gateway({ realmPerApp: true });
+    await gw.inject({ method: 'GET', url: '/api/v1/example/.well-known/openid-configuration' });
+    assert.deepEqual(fetched, [`${INTERNAL}/realms/example/.well-known/openid-configuration`]);
+
+    fetched.length = 0;
+    await gw.inject({ method: 'GET', url: '/api/v1/..%2Fadmin%2Frealms%2Fexample%3Fx/.well-known/openid-configuration' });
+    for (const url of fetched) assert.match(url, /^http:\/\/keycloak:8080\/realms\/\.\.%2Fadmin%2Frealms%2Fexample%3Fx\/\.well-known\//);
+    fetched.length = 0;
+    await gw.inject({ method: 'GET', url: '/api/v1/%2E%2E/.well-known/openid-configuration' });
+    assert.deepEqual(fetched, []);
   });
 
   it('keeps the internal endpoints for an app on the stack network', async () => {
@@ -129,6 +162,30 @@ describe('the path-insertion discovery documents', () => {
       assert.match(String(res.headers['content-type']), /^application\/json/);
     });
   }
+
+  // A client picks its metadata document over registering dynamically when
+  // the document says `true` and lists `none`, and then never registers.
+  it('offers client metadata documents when they work here, with the method a public client needs', async () => {
+    const keycloak = { client_id_metadata_document_supported: true, token_endpoint_auth_methods_supported: ['private_key_jwt'] };
+    const gw = await gateway({ gate: true, cimd: true, keycloak });
+    const doc = (await gw.inject({ method: 'GET', url: '/.well-known/oauth-authorization-server/realms/saas-stack' })).json();
+    assert.equal(doc.client_id_metadata_document_supported, true);
+    assert.deepEqual(doc.token_endpoint_auth_methods_supported, ['private_key_jwt', 'none']);
+  });
+
+  it('does not repeat Keycloak\'s offer of them when they do not', async () => {
+    const keycloak = { client_id_metadata_document_supported: true, token_endpoint_auth_methods_supported: ['private_key_jwt', 'none'] };
+    const off = (await (await gateway({ gate: true, keycloak })).inject({ method: 'GET', url: '/.well-known/oauth-authorization-server/realms/saas-stack' })).json();
+    assert.equal('client_id_metadata_document_supported' in off, false);
+    const otherRealm = (await (await gateway({ gate: true, cimd: true, keycloak })).inject({ method: 'GET', url: '/.well-known/oauth-authorization-server/realms/tenant-a' })).json();
+    assert.equal('client_id_metadata_document_supported' in otherRealm, false);
+  });
+
+  it('does not offer them when Keycloak does not', async () => {
+    const gw = await gateway({ gate: true, cimd: true });
+    const doc = (await gw.inject({ method: 'GET', url: '/.well-known/oauth-authorization-server/realms/saas-stack' })).json();
+    assert.equal('client_id_metadata_document_supported' in doc, false);
+  });
 
   it('passes the document through, back channel public, when the stack runs no gate', async () => {
     const gw = await gateway({ gate: false });

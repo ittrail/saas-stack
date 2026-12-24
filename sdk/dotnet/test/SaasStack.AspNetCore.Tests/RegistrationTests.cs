@@ -546,6 +546,7 @@ public class RegistrationTests
             {
                 DeleteUserUrl = "https://myapp.example.com/gdpr/delete",
                 ExportUserDataUrl = "https://myapp.example.com/gdpr/export",
+                SuspendUserUrl = "https://myapp.example.com/gdpr/suspend",
                 WebhookSecret = new string('s', 40),
             },
             Consents =
@@ -560,15 +561,18 @@ public class RegistrationTests
 
         var json = StackRegistrationClient.SerializeDeclaration(declaration);
         Assert.Contains("\"deleteUserUrl\":\"https://myapp.example.com/gdpr/delete\"", json);
+        Assert.Contains("\"suspendUserUrl\":\"https://myapp.example.com/gdpr/suspend\"", json);
         Assert.Contains("\"webhookSecret\":\"" + new string('s', 40) + "\"", json);
         Assert.Contains("\"consents\":[{\"key\":\"terms\"", json);
         Assert.Contains("\"required\":true", json);
 
         // An omitted secret keeps the stored one; an empty consents list reaches the stack.
         declaration.Gdpr.WebhookSecret = null;
+        declaration.Gdpr.SuspendUserUrl = null;
         declaration.Consents = [];
         var again = StackRegistrationClient.SerializeDeclaration(declaration);
         Assert.DoesNotContain("webhookSecret", again);
+        Assert.DoesNotContain("suspendUserUrl", again);
         Assert.Contains("\"consents\":[]", again);
     }
 
@@ -583,10 +587,30 @@ public class RegistrationTests
             WebhookSecret = "short",
         };
         Assert.Throws<SaasStackException>(() => shortSecret.Validate());
+        shortSecret.Declaration.Gdpr.WebhookSecret = null;
+        shortSecret.Declaration.Gdpr.SuspendUserUrl = "suspend";
+        Assert.Throws<SaasStackException>(() => shortSecret.Validate());
 
         var badKey = Options();
         badKey.Declaration.Consents = [new ConsentDeclaration { Key = "Terms", Version = "1", Url = "https://myapp.example.com/t" }];
         Assert.Throws<SaasStackException>(() => badKey.Validate());
+    }
+
+    [Theory]
+    [InlineData("ssk_test_made_up\n")]
+    [InlineData("ssk_test_made_up\r\n")]
+    public async Task RegisterAsync_TakesAKeyWithTheLineBreakOfTheFileItCameFrom(string key)
+    {
+        string? sent = null;
+        var client = new StackRegistrationClient(new HttpClient(new StubHandler(request =>
+        {
+            sent = request.Headers.Authorization?.ToString();
+            return new HttpResponseMessage(HttpStatusCode.Created) { Content = new StringContent(CreatedBody) };
+        })));
+        var options = Options();
+        options.AppKey = key;
+        Assert.True((await client.RegisterAsync(options)).Succeeded);
+        Assert.Equal("Bearer ssk_test_made_up", sent);
     }
 
     [Fact]

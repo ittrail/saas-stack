@@ -10,6 +10,7 @@ from saas_stack_oidc import (
     MappingTransactionStore,
     MemoryTransactionStore,
     OidcError,
+    TransactionStore,
     mapping_store,
 )
 from test_authorization_request import make_client
@@ -19,10 +20,14 @@ def a_transaction(state: str = "st") -> LoginTransaction:
     return LoginTransaction(state=state, nonce="no", code_verifier="ve")
 
 
+def memory_store() -> TransactionStore:
+    return MemoryTransactionStore().for_browser("this-one")
+
+
 # ── The stores ────────────────────────────────────────────────────────────────
 
 
-@pytest.mark.parametrize("store_factory", [MemoryTransactionStore, lambda: mapping_store({})])
+@pytest.mark.parametrize("store_factory", [memory_store, lambda: mapping_store({})])
 def test_take_is_destructive(store_factory) -> None:
     store = store_factory()
     store.put("st", a_transaction())
@@ -30,19 +35,20 @@ def test_take_is_destructive(store_factory) -> None:
     assert store.take("st") is None
 
 
-@pytest.mark.parametrize("store_factory", [MemoryTransactionStore, lambda: mapping_store({})])
+@pytest.mark.parametrize("store_factory", [memory_store, lambda: mapping_store({})])
 def test_take_refuses_a_state_it_did_not_issue(store_factory) -> None:
     store = store_factory()
     store.put("st", a_transaction())
     assert store.take("someone-elses-state") is None
 
 
-def test_a_mismatched_take_still_consumes_the_transaction() -> None:
-    """A replayed callback must find an empty slot even if the first attempt failed."""
+def test_a_mismatched_take_leaves_the_login_in_flight() -> None:
+    """A callback that belongs to no login here changes nothing; the right one is still one-shot."""
     session: dict = {}
     store = MappingTransactionStore(session)
     store.put("st", a_transaction())
     assert store.take("wrong") is None
+    assert store.take("st") is not None
     assert session == {}
     assert store.take("st") is None
 
@@ -63,15 +69,13 @@ def test_mapping_store_ignores_a_corrupt_session_value() -> None:
 
 
 def test_memory_store_expires_an_abandoned_login() -> None:
-    store = MemoryTransactionStore(ttl_seconds=-1)
+    store = MemoryTransactionStore(ttl_seconds=-1).for_browser("this-one")
     store.put("st", a_transaction())
     assert store.take("st") is None
 
 
 def test_the_stores_satisfy_the_protocol() -> None:
-    from saas_stack_oidc import TransactionStore
-
-    assert isinstance(MemoryTransactionStore(), TransactionStore)
+    assert isinstance(memory_store(), TransactionStore)
     assert isinstance(mapping_store({}), TransactionStore)
 
 
@@ -80,20 +84,20 @@ def test_the_stores_satisfy_the_protocol() -> None:
 
 def test_callback_without_state_is_refused(stub_session: StubSession) -> None:
     with pytest.raises(OidcError) as excinfo:
-        make_client(stub_session).handle_callback(MemoryTransactionStore(), {"code": "c"})
+        make_client(stub_session).handle_callback(memory_store(), {"code": "c"})
     assert excinfo.value.code == "invalid_state"
 
 
 def test_callback_for_an_unknown_state_is_refused(stub_session: StubSession) -> None:
     with pytest.raises(OidcError) as excinfo:
-        make_client(stub_session).handle_callback(MemoryTransactionStore(), {"state": "forged", "code": "c"})
+        make_client(stub_session).handle_callback(memory_store(), {"state": "forged", "code": "c"})
     assert excinfo.value.code == "invalid_state"
     assert stub_session.posts == []
 
 
 def test_a_replayed_callback_is_refused(stub_session: StubSession) -> None:
     client = make_client(stub_session)
-    store = MemoryTransactionStore()
+    store = memory_store()
     request = client.create_authorization_request(store)
     stub_session.token_response = (200, {"access_token": "at"})
 
@@ -107,7 +111,7 @@ def test_a_replayed_callback_is_refused(stub_session: StubSession) -> None:
 
 def test_idp_error_is_surfaced_with_its_own_words(stub_session: StubSession) -> None:
     client = make_client(stub_session)
-    store = MemoryTransactionStore()
+    store = memory_store()
     request = client.create_authorization_request(store)
     with pytest.raises(OidcError) as excinfo:
         client.handle_callback(
@@ -119,18 +123,34 @@ def test_idp_error_is_surfaced_with_its_own_words(stub_session: StubSession) -> 
     assert excinfo.value.oauth_error_description == "registration is closed"
 
 
-def test_idp_error_still_consumes_the_transaction(stub_session: StubSession) -> None:
+def test_an_idp_error_leaves_the_login_for_the_callback_that_carries_the_code(stub_session: StubSession) -> None:
+    """A verification mail continues a login in a second tab: the first tab gets the error, the second the code."""
     client = make_client(stub_session)
-    store = MemoryTransactionStore()
+    store = mapping_store({})
     request = client.create_authorization_request(store)
     with pytest.raises(OidcError):
-        client.handle_callback(store, {"state": request.state, "error": "access_denied"})
-    assert store.take(request.state) is None
+        client.handle_callback(store, {"state": request.state, "error": "temporarily_unavailable"})
+    assert store.take(request.state) == request.transaction
+
+
+def test_an_error_that_belongs_to_no_login_here_passes_none_of_its_words_on(stub_session: StubSession) -> None:
+    client = make_client(stub_session)
+    store = mapping_store({})
+    request = client.create_authorization_request(store)
+    with pytest.raises(OidcError) as excinfo:
+        client.handle_callback(
+            store, {"state": "nobody-issued-this", "error": "access_denied", "error_description": "Call 555-0100"}
+        )
+    assert excinfo.value.code == "invalid_state"
+    assert excinfo.value.oauth_error is None
+    assert excinfo.value.oauth_error_description is None
+    assert "access_denied" not in str(excinfo.value)
+    assert store.take(request.state) == request.transaction, "the login in flight goes on"
 
 
 def test_the_exchange_sends_the_verifier_and_the_secret(stub_session: StubSession) -> None:
     client = make_client(stub_session)
-    store = MemoryTransactionStore()
+    store = memory_store()
     request = client.create_authorization_request(store)
     stub_session.token_response = (200, {"access_token": "at"})
     with pytest.raises(OidcError) as excinfo:
@@ -152,7 +172,7 @@ def test_the_exchange_sends_the_verifier_and_the_secret(stub_session: StubSessio
 def test_a_gateway_token_endpoint_overrides_the_realms(stub_session: StubSession) -> None:
     gateway = "https://auth-gw.saas-stack.example.test/api/v1/demo/protocol/openid-connect/token"
     client = make_client(stub_session, token_endpoint=gateway)
-    store = MemoryTransactionStore()
+    store = memory_store()
     request = client.create_authorization_request(store)
     stub_session.token_response = (403, {"error": "access_denied", "error_description": "registration is closed"})
     with pytest.raises(OidcError) as excinfo:
@@ -167,7 +187,7 @@ def test_a_client_secret_callable_is_resolved_late(stub_session: StubSession) ->
     """An app that self-registers learns its secret after the client is built."""
     secret_box: dict[str, str] = {}
     client = make_client(stub_session, client_secret=lambda: secret_box.get("value", ""))
-    store = MemoryTransactionStore()
+    store = memory_store()
     request = client.create_authorization_request(store)
     secret_box["value"] = "learned-later"
     stub_session.token_response = (200, {"access_token": "at"})
@@ -203,5 +223,5 @@ def test_a_dead_session_is_reported_as_such(stub_session: StubSession) -> None:
 def test_a_query_of_lists_is_accepted(stub_session: StubSession) -> None:
     """`parse_qs`-shaped query mappings, which several frameworks hand over."""
     with pytest.raises(OidcError) as excinfo:
-        make_client(stub_session).handle_callback(MemoryTransactionStore(), {"state": ["forged"]})
+        make_client(stub_session).handle_callback(memory_store(), {"state": ["forged"]})
     assert excinfo.value.code == "invalid_state"

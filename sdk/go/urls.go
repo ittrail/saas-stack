@@ -7,7 +7,48 @@ import (
 	"encoding/base64"
 	"net/url"
 	"strings"
+	"unicode"
 )
+
+// maxReturnTo is longer than any page's own address; the path travels in a
+// session or a cookie.
+const maxReturnTo = 2048
+
+// SafeReturnTo is where to go after a sign-in: a path on the app's own origin,
+// or "/".
+//
+// A login is started by a link that anybody can write, so the path is read the
+// way a browser reads it: a browser takes `\` for `/`, drops tabs and line
+// breaks, and goes to another site for `//host`. An encoded slash at the start
+// is refused as well, because a proxy may decode it.
+//
+// CreateAuthorizationRequest applies this to AuthOptions.ReturnTo. An app that
+// keeps the path somewhere else applies it itself.
+func SafeReturnTo(returnTo string) string {
+	if len(returnTo) > maxReturnTo || !strings.HasPrefix(returnTo, "/") ||
+		strings.ContainsFunc(returnTo, func(r rune) bool { return r == '\\' || unicode.IsControl(r) }) {
+		return "/"
+	}
+	rest := strings.ToLower(returnTo[1:])
+	for _, slash := range []string{"/", "%2f", "%5c"} {
+		if strings.HasPrefix(rest, slash) {
+			return "/"
+		}
+	}
+	return returnTo
+}
+
+// ownPath is SafeReturnTo for a value that may also be an absolute address on
+// this app's own origin, the redirect URI's: that is taken for its path.
+func (c *Client) ownPath(returnTo string) string {
+	if u, err := url.Parse(c.cfg.RedirectURI); err == nil {
+		origin := u.Scheme + "://" + u.Host
+		if strings.HasPrefix(returnTo, origin+"/") {
+			returnTo = strings.TrimPrefix(returnTo, origin)
+		}
+	}
+	return SafeReturnTo(returnTo)
+}
 
 // AccountURLOptions configure the account-console link.
 type AccountURLOptions struct {

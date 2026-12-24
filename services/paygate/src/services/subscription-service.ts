@@ -1,12 +1,13 @@
-import { eq, and } from 'drizzle-orm';
+import { eq, and, isNull, lt, or, sql } from 'drizzle-orm';
 import { subscriptions, billingConfig } from '@saas-stack/db';
-import { NotFoundError, ProviderError } from '@saas-stack/shared';
+import { AppError, NotFoundError, ProviderError } from '@saas-stack/shared';
 import type { PaygateDb } from '@saas-stack/db';
 import type { BillingProvider, ProrationMode, SubscriptionResult } from '@saas-stack/shared';
 import type { Logger } from '@saas-stack/shared';
 import type { CreditService } from './credit-service.js';
 import { planTierChange, type TierChangeOptions } from './tier-change.js';
 import { germanNoticeEnd } from './german-notice.js';
+import { givesPaidTier } from './purchase-guard.js';
 
 export interface SubscriptionRecord {
   id: string;
@@ -251,6 +252,11 @@ export class SubscriptionService {
       cancelledAt: data.cancelledAt ?? null,
       updatedAt: now,
     };
+    // The German notice belongs to the subscription and the cancellation it
+    // was given for; a row that says anything else has no notice.
+    const deNoticeEnd = values.providerSubscriptionId && values.cancelAtPeriodEnd && values.status !== 'cancelled'
+      ? sql`CASE WHEN ${subscriptions.providerSubscriptionId} = ${values.providerSubscriptionId} THEN ${subscriptions.deNoticeEnd} END`
+      : null;
     const detached = data.detachedProviderSubscriptionId === undefined ? {} : { detachedProviderSubscriptionId: data.detachedProviderSubscriptionId };
 
     // Upsert: insert if not exists, update if exists
@@ -259,7 +265,7 @@ export class SubscriptionService {
       .values({ ...values, detachedProviderSubscriptionId: data.detachedProviderSubscriptionId ?? null, createdAt: now })
       .onConflictDoUpdate({
         target: [subscriptions.appId, subscriptions.userId],
-        set: { ...values, ...detached },
+        set: { ...values, deNoticeEnd, ...detached },
       });
 
     this.notifyChanged(appId, userId);
@@ -502,59 +508,114 @@ export class SubscriptionService {
     });
   }
 
+  /**
+   * Pause a plan. A customer pauses the provider subscription they pay
+   * through; a plan nobody pays for is the operator's to stop.
+   */
   async pause(
     appId: string,
     userId: string,
     billingProvider: BillingProvider,
+    options: { byOperator?: boolean } = {},
   ): Promise<SubscriptionRecord> {
     const sub = await this.getSubscription(appId, userId);
 
     if (!sub.id) {
       throw new NotFoundError('Subscription', `${appId}/${userId}`);
     }
-
-    if (sub.providerSubscriptionId) {
-      await billingProvider.pauseSubscription(sub.providerSubscriptionId);
+    if (sub.status === 'paused') return sub;
+    if (!(options.byOperator || sub.providerSubscriptionId) || !['active', 'trialing', 'past_due'].includes(sub.status)) {
+      throw new AppError('There is no running subscription to pause.', 409, 'NO_SUBSCRIPTION_TO_PAUSE');
     }
 
-    await this.db
-      .update(subscriptions)
-      .set({
-        status: 'paused',
-        updatedAt: new Date(),
-      })
-      .where(
-        and(
-          eq(subscriptions.appId, appId),
-          eq(subscriptions.userId, userId),
-        ),
-      );
+    // The provider says what it did: Stripe pauses at once, Paddle at the end
+    // of the paid period, and until then the customer keeps the plan.
+    const paused = sub.providerSubscriptionId
+      ? await billingProvider.pauseSubscription(sub.providerSubscriptionId)
+      : null;
 
-    this.notifyChanged(appId, userId);
-    return this.getSubscription(appId, userId);
+    return this.writeStatus(appId, userId, { status: paused?.status ?? 'paused' });
   }
 
+  /**
+   * Resume a PAUSED plan, and nothing else: a subscription that is over is
+   * not brought back by it, and one that runs is left as it is. The status
+   * and the period are what the provider answers, because resuming may start
+   * (and charge) a new period. A plan without a provider subscription was
+   * paused by the operator and is resumed by the operator.
+   */
   async resume(
     appId: string,
     userId: string,
     billingProvider: BillingProvider,
+    options: { byOperator?: boolean } = {},
+  ): Promise<SubscriptionRecord> {
+    const opKey = `resume:${appId}:${userId}`;
+    // Two presses are one resume: a second one could charge a second period.
+    const pending = this.pendingOps.get(opKey);
+    if (pending) return pending;
+
+    const promise = this.doResume(appId, userId, billingProvider, options);
+    this.pendingOps.set(opKey, promise);
+    try {
+      return await promise;
+    } finally {
+      this.pendingOps.delete(opKey);
+    }
+  }
+
+  private async doResume(
+    appId: string,
+    userId: string,
+    billingProvider: BillingProvider,
+    options: { byOperator?: boolean },
   ): Promise<SubscriptionRecord> {
     const sub = await this.getSubscription(appId, userId);
 
     if (!sub.id) {
       throw new NotFoundError('Subscription', `${appId}/${userId}`);
     }
-
-    if (sub.providerSubscriptionId) {
-      await billingProvider.resumeSubscription(sub.providerSubscriptionId);
+    if (givesPaidTier(sub)) return sub;
+    if (sub.status !== 'paused' || !(options.byOperator || sub.providerSubscriptionId)) {
+      throw new AppError('There is no paused subscription to resume; a plan that has ended is bought again.', 409, 'NOT_PAUSED');
     }
 
+    const resumed = sub.providerSubscriptionId
+      ? await billingProvider.resumeSubscription(sub.providerSubscriptionId)
+      : null;
+
+    return this.writeStatus(appId, userId, {
+      status: resumed?.status ?? 'active',
+      ...(resumed?.currentPeriodStart ? { currentPeriodStart: new Date(resumed.currentPeriodStart) } : {}),
+      ...(resumed?.currentPeriodEnd ? { currentPeriodEnd: new Date(resumed.currentPeriodEnd) } : {}),
+    });
+  }
+
+  /** The period a paid invoice bills, on the row that holds its subscription. Never backwards. */
+  async movePeriod(appId: string, userId: string, providerSubscriptionId: string, period: { start?: Date; end: Date }): Promise<void> {
+    const moved = await this.db
+      .update(subscriptions)
+      .set({ ...(period.start ? { currentPeriodStart: period.start } : {}), currentPeriodEnd: period.end, updatedAt: new Date() })
+      .where(
+        and(
+          eq(subscriptions.appId, appId),
+          eq(subscriptions.userId, userId),
+          eq(subscriptions.providerSubscriptionId, providerSubscriptionId),
+          or(isNull(subscriptions.currentPeriodEnd), lt(subscriptions.currentPeriodEnd, period.end)),
+        ),
+      )
+      .returning({ id: subscriptions.id });
+    if (moved.length > 0) this.notifyChanged(appId, userId);
+  }
+
+  private async writeStatus(
+    appId: string,
+    userId: string,
+    set: { status: string; currentPeriodStart?: Date; currentPeriodEnd?: Date },
+  ): Promise<SubscriptionRecord> {
     await this.db
       .update(subscriptions)
-      .set({
-        status: 'active',
-        updatedAt: new Date(),
-      })
+      .set({ ...set, updatedAt: new Date() })
       .where(
         and(
           eq(subscriptions.appId, appId),

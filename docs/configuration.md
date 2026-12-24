@@ -20,6 +20,7 @@ These settings belong to the installation rather than to a service:
 | `COMPOSE_PROFILES` | `gate` in `env.example` | `gate` runs Caddy on ports 80 and 443, which terminates TLS with certificates from Let's Encrypt for `auth.`, `auth-gw.saas-stack.`, `paygate.saas-stack.` and `platform.saas-stack.` under `BASE_DOMAIN`. Empty runs no gate; see [Without the gate](#without-the-gate). |
 | `ACME_EMAIL` | *(empty)* | Required with the gate: the address Let's Encrypt writes to about the certificates. |
 | `KEYCLOAK_IMAGE` | the pinned `quay.io/keycloak/keycloak` | Another Keycloak image: a Keycloak security release taken before the stack's next release ([Updating Keycloak](upgrading.md#updating-keycloak)), or an image of your own built on the pinned one, for example with a provider added. The stack's theme still comes from the release (`stack-files`), so the image needs none. |
+| `MCP_CIMD_ENABLED` | `true` | Whether MCP clients may sign in by their metadata document ([MCP authorization](mcp.md#client-id-metadata-documents)). Read by the Auth Gateway and by Keycloak, whose experimental feature `cimd` it switches. |
 | `CADDY_MEMORY_LIMIT` | `256m` | The gate's memory limit, like the other `*_MEMORY_LIMIT` settings. |
 
 `compose.yaml` needs **Docker Compose 2.24.4 or later**. The gate's Caddyfile is inline,
@@ -43,8 +44,10 @@ services:
       - "127.0.0.1:8080:80"
 ```
 
-The proxy must pass `X-Forwarded-For`, `X-Forwarded-Proto: https` and the original
-`Host`. Traefik trusts forwarded headers from private addresses only.
+The proxy must pass the original `Host`, `X-Forwarded-Proto: https`, and in
+`X-Forwarded-For` the visitor's address and no other
+([Behind a proxy of your own](install.md#3-choose-the-edge)). Traefik trusts forwarded headers from
+private addresses only.
 
 ### Release files
 
@@ -114,8 +117,8 @@ the right thing when several people or stacks share one Stripe account.
 - `STRIPE_SECRET_KEY` — the secret key (`sk_test_…` / `sk_live_…`), on
   PayGate only. Prefer a **restricted key** with write access to Products,
   Prices, Checkout Sessions, Customers, Subscriptions, Invoices, Billing
-  Portal and read access to Charges and Disputes; a full secret key works
-  and is simpler.
+  Portal and read access to Charges, Disputes, Invoice Payments and
+  PaymentIntents; a full secret key works and is simpler.
 - `STRIPE_PUBLISHABLE_KEY` — `pk_…`, handed to the admin portal and the demo
   app. Not secret; the widgets do not currently use it (checkout is a
   redirect), but it is what a future embedded checkout would take.
@@ -138,7 +141,7 @@ drives:
 | `checkout.session.completed` | One-time credit-pack purchases |
 | `checkout.session.async_payment_succeeded` | Delayed payment methods settling |
 | `customer.subscription.created` / `.updated` / `.deleted` | Subscription lifecycle, pause/resume |
-| `invoice.payment_succeeded` | Every subscription charge: the accounting row, credit reloads at renewal, licence re-issue, the renewal receipt |
+| `invoice.payment_succeeded` | Every subscription charge: the accounting row, the credit reload of a new period, licence re-issue, the renewal receipt |
 | `invoice.payment_failed` | Dunning / past-due state and the payment-failed mail |
 | `charge.refunded` | A **full** refund withdraws what the charge paid for — the credit pack is clawed back, or the subscription is ended and the licence expires; a partial refund is only recorded ([§ 12.7](paygate-api.md#127-webhooks-internal)) |
 | `charge.dispute.created` / `charge.dispute.closed` | A chargeback the bank has taken the money for withdraws the same way; an early-warning inquiry is only recorded; `won`/`lost` are recorded on close |
@@ -425,6 +428,7 @@ After registration, you have access to **two completely separate Paddle environm
      - `transaction.completed`
      - `transaction.payment_failed`
      - `adjustment.created`
+     - `adjustment.updated` (Paddle approves most refunds only after they were created)
 4. After creating, copy the **webhook secret key** (starts with `pdl_ntfset_...`) — this is NOT the notification setting ID
 
 > **Multi-app note:** You only need **one** Paddle webhook destination. PayGate resolves the target app from the `custom_data.app_id` field that is automatically included in every checkout session. Do NOT put the app ID in the webhook URL.

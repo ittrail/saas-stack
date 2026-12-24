@@ -156,7 +156,6 @@ export function changeSubscription(
   body: {
     tier: string;
     billing_cycle: 'monthly' | 'yearly';
-    proration?: 'prorated_immediately' | 'at_next_billing' | 'none';
   },
 ): Promise<ApiResponse> {
   return request(`/public/v1/${appId}/subscription/change`, { method: 'POST', body });

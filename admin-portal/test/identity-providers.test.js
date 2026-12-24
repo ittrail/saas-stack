@@ -145,6 +145,12 @@ describe('the routes', () => {
     assert.equal(calls[0].body.config.prompt, 'select_account');
   });
 
+  it('has a new account confirm its address by mail at Microsoft, where any organisation can enter any address', async () => {
+    const { post, calls } = harness(null);
+    for (const alias of ['microsoft', 'google']) await post(alias, { action: 'create', clientId: 'id', clientSecret: 'secret' });
+    assert.deepEqual(calls.map((c) => c.body.trustEmail), [false, true]);
+  });
+
   it('an update is read-modify-write, and an enable keeps the prompt', async () => {
     const stored = { alias: 'microsoft', providerId: 'microsoft', enabled: false, config: { clientId: 'm', clientSecret: MASK, prompt: 'select_account' } };
     const { post, calls } = harness(stored);

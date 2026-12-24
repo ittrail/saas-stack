@@ -136,10 +136,10 @@ describe('the flash after a suspension', () => {
     assert.match(flash.message, /stays suspended regardless; suspend again/);
   });
 
-  it('carries the refusal the platform gave, escaped', () => {
+  it('carries the refusal the platform gave, as text', () => {
     const flash = suspensionFlash({ ok: false, status: 403, data: { error: 'PROTECTED_ACCOUNT', message: 'holds the <b>super-admin</b> role' } }, false);
     assert.equal(flash.type, 'warning');
-    assert.match(flash.message, /Not suspended: holds the &lt;b&gt;super-admin/);
+    assert.equal(flash.message, 'Not suspended: holds the <b>super-admin</b> role');
   });
 
   it('reports a Keycloak step that did not complete', () => {

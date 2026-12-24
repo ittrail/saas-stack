@@ -24,7 +24,7 @@
 // here, with PayGate's pattern, before PayGate is called at all.
 
 const { escapeHtml } = require('./util');
-const { themeVars, isLightColor, FOOTER_STRINGS } = require('./plan');
+const { themeColors, themeVars, isLightColor, FOOTER_STRINGS } = require('./plan');
 const { resolveLanguage } = require('./cancel');
 const { appStylesheet } = require('./app-css');
 
@@ -73,6 +73,7 @@ const T = {
   notBound: { en: 'The licence was not bound to an installation; nothing to release.', de: 'Die Lizenz war an keine Installation gebunden; es gibt nichts freizugeben.' },
   tooSoon: { en: 'A licence can be moved once every 7 days. The next move is possible from {date}.', de: 'Eine Lizenz kann nur alle 7 Tage umgezogen werden. Der nächste Umzug ist ab {date} möglich.' },
   failed: { en: 'The licence could not be released just now. Try again in a moment.', de: 'Die Lizenz konnte gerade nicht freigegeben werden. Versuchen Sie es gleich noch einmal.' },
+  unavailable: { en: 'The licence could not be read just now. Try again in a moment.', de: 'Die Lizenz konnte gerade nicht gelesen werden. Versuchen Sie es gleich noch einmal.' },
   none: { en: 'There is no licence here.', de: 'Hier gibt es keine Lizenz.' },
 };
 
@@ -97,8 +98,7 @@ function day(value) {
 
 /** The themed document shared by the holder's pages. `body` is trusted HTML. */
 function shell({ title, appName, theme, lang, body, platformName, legalName, legalUrls }) {
-  const bg = theme.backgroundColor || '#1b1f22';
-  const primary = theme.primaryColor || '#4F46E5';
+  const { bg, primary } = themeColors(theme);
   const light = isLightColor(bg);
   const ink = light ? '17,24,39' : '255,255,255';
   const footerLinks = [
@@ -167,7 +167,7 @@ function licensePage({ appId, license, lang = 'en', flash = '', ...chrome }) {
     ? t('bound', lang, { id: `<code>${escapeHtml(shortId(license.cluster_id))}</code>`, date: escapeHtml(day(license.cluster_bound_at)) })
     : t('unbound', lang);
   const body = `
-${flash ? `<div class="alert" role="status" data-testid="license-flash">${flash}</div>` : ''}
+${flash ? `<div class="alert" role="status" data-testid="license-flash">${escapeHtml(flash)}</div>` : ''}
 <h1>${escapeHtml(t('title', lang))}</h1>
 <dl data-testid="license-summary">
   <dt>${escapeHtml(t('plan', lang))}</dt><dd data-testid="license-plan">${escapeHtml(license.plan || '—')}</dd>
@@ -182,13 +182,13 @@ ${bound ? `<a class="btn" href="/apps/${encodeURIComponent(appId)}/license/relea
 
 /**
  * The holder's confirmation: the new installation's id (required), the 7-day
- * rule and what happens to the old installation. `error` is trusted HTML.
+ * rule and what happens to the old installation.
  */
 function releaseConfirmPage({ appId, license, lang = 'en', error = '', ...chrome }) {
   const help = t('targetHelp', lang, { file: '<code>/data/cluster/id</code>', log: '<code>cluster_id=</code>' });
   const body = `
 <h1>${escapeHtml(t('confirmTitle', lang))}</h1>
-${error ? `<div class="alert" role="alert" data-testid="release-error">${error}</div>` : ''}
+${error ? `<div class="alert" role="alert" data-testid="release-error">${escapeHtml(error)}</div>` : ''}
 <div class="box" data-testid="release-rule">
   <p>${t('confirmRule', lang, { id: `<code>${escapeHtml(shortId(license.cluster_id))}</code>` })}</p>
   <p>${escapeHtml(t('confirmOld', lang))}</p>
@@ -239,6 +239,7 @@ function registerLicenseRoutes(app, deps) {
 
   async function readLicense(appId, userId) {
     const res = await paygateApi('GET', licencePath(appId, userId));
+    if (!res.ok && res.status !== 404) throw Object.assign(new Error(t('unavailable', 'en')), { code: 'LICENCE_UNREADABLE' });
     return res.ok && res.data && res.data.data ? res.data.data : null;
   }
 
@@ -257,6 +258,14 @@ function registerLicenseRoutes(app, deps) {
     shell({ title: t('title', lang), lang, body: `<h1>${escapeHtml(t('title', lang))}</h1><p>${escapeHtml(t('none', lang))}</p>`, ...chrome }),
   ));
 
+  /** The holder's page without a licence to show: PayGate gave no answer, or something broke. */
+  const failed = (req, res, lang, err) => {
+    const unread = err.code === 'LICENCE_UNREADABLE';
+    return res.status(unread ? 503 : 500).send(layout(
+      'Licence', `<div class="alert alert-error">${escapeHtml(unread ? t('unavailable', lang) : err.message)}</div>`, req.session.user,
+    ));
+  };
+
   // ── The holder: the session's own `sub`, nothing from the request ─────────
   app.get('/apps/:appId/license', requireAuth, async (req, res) => {
     const lang = langOf(req);
@@ -269,7 +278,7 @@ function registerLicenseRoutes(app, deps) {
       return res.send(licensePage({ appId: req.params.appId, license, lang, flash, ...chrome }));
     } catch (err) {
       console.error('[license] page error:', err);
-      return res.status(500).send(layout('Licence', `<div class="alert alert-error">${escapeHtml(err.message)}</div>`, req.session.user));
+      return failed(req, res, lang, err);
     }
   });
 
@@ -286,7 +295,7 @@ function registerLicenseRoutes(app, deps) {
       return res.send(releaseConfirmPage({ appId: req.params.appId, license, lang, error, ...chrome }));
     } catch (err) {
       console.error('[license] confirm error:', err);
-      return res.status(500).send(layout('Licence', `<div class="alert alert-error">${escapeHtml(err.message)}</div>`, req.session.user));
+      return failed(req, res, lang, err);
     }
   });
 
@@ -297,7 +306,7 @@ function registerLicenseRoutes(app, deps) {
     if (!CLUSTER_ID_RE.test(target)) {
       // Refused here, before PayGate is asked anything: a holder release must
       // name the installation it moves to.
-      req.session.licenseReleaseError = escapeHtml(t('badTarget', lang));
+      req.session.licenseReleaseError = t('badTarget', lang);
       return res.redirect(`/apps/${encodeURIComponent(appId)}/license/release?lang=${encodeURIComponent(lang)}`);
     }
     let message;
@@ -317,7 +326,7 @@ function registerLicenseRoutes(app, deps) {
       console.error('[license] release error:', err);
       message = t('failed', lang);
     }
-    req.session.licenseFlash = escapeHtml(message);
+    req.session.licenseFlash = message;
     return res.redirect(`/apps/${encodeURIComponent(appId)}/license?lang=${encodeURIComponent(lang)}`);
   });
 
@@ -342,7 +351,7 @@ function registerLicenseRoutes(app, deps) {
         req.session.user,
       ));
     } catch (err) {
-      req.session.flash = { type: 'warning', message: escapeHtml(err.message) };
+      req.session.flash = { type: 'warning', message: err.message };
       return res.redirect(back);
     }
   });
@@ -362,21 +371,21 @@ function registerLicenseRoutes(app, deps) {
         req.session.flash = {
           type: 'success',
           message: target
-            ? `The licence is now bound to installation ${escapeHtml(shortId(target))}…; it takes the licence over at its next renewal, and the old installation cannot use it any more.`
+            ? `The licence is now bound to installation ${shortId(target)}…; it takes the licence over at its next renewal, and the old installation cannot use it any more.`
             : 'The licence binding is released; the next installation that renews it takes it over.',
         };
       } else if (result.ok) {
         req.session.flash = { type: 'warning', message: 'The licence was not bound; nothing to release.' };
       } else if (result.status === 409 && result.data?.error === 'ALREADY_BOUND_THERE') {
-        req.session.flash = { type: 'warning', message: `The licence is already bound to installation ${escapeHtml(shortId(target))}…; nothing changed.` };
+        req.session.flash = { type: 'warning', message: `The licence is already bound to installation ${shortId(target)}…; nothing changed.` };
       } else if (result.status === 409 && result.data?.error === 'RELEASE_CONFLICT') {
         req.session.flash = { type: 'warning', message: t('releaseConflict', 'en') };
       } else {
         const msg = result.data?.message || result.data?.error?.message || `paygate answered ${result.status}`;
-        req.session.flash = { type: 'warning', message: `Release failed: ${escapeHtml(msg)}` };
+        req.session.flash = { type: 'warning', message: `Release failed: ${msg}` };
       }
     } catch (err) {
-      req.session.flash = { type: 'warning', message: `Release failed: ${escapeHtml(err.message)}` };
+      req.session.flash = { type: 'warning', message: `Release failed: ${err.message}` };
     }
     return res.redirect(`/users/${encodeURIComponent(userId)}`);
   });

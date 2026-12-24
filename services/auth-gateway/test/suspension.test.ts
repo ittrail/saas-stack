@@ -48,6 +48,9 @@ async function gateway(stub: KeycloakStub) {
   return fastify;
 }
 
+/** An MCP client that signs in by its metadata document: the id in the consent's path is a URL. */
+const DOCUMENT_CLIENT = 'https://chatgpt.com/oauth/client.json';
+
 /** A phisher: in two apps, signed in, with an MCP client's offline token and a consent. */
 function seedAbuser(stub: KeycloakStub): StubUser {
   stub.addClient('example-app');
@@ -61,7 +64,7 @@ function seedAbuser(stub: KeycloakStub): StubUser {
   });
   stub.addSession(user.id, ['example-app']);
   stub.addSession(user.id, ['other-app', 'example-app']);
-  stub.consents.set(user.id, new Set(['example-app', 'mcp-dcr-client']));
+  stub.consents.set(user.id, new Set(['example-app', 'mcp-dcr-client', DOCUMENT_CLIENT]));
   return user;
 }
 
@@ -99,7 +102,7 @@ describe('POST /internal/users/:id/suspend', () => {
     assert.equal(data.email, 'phish@example.test');
     assert.deepEqual(data.apps, ['example', 'other'], 'the apps to tell, from the membership markers');
     assert.equal(data.sessionsEnded, 2);
-    assert.deepEqual([...data.consentsRevoked].sort(), ['example-app', 'mcp-dcr-client']);
+    assert.deepEqual([...data.consentsRevoked].sort(), ['example-app', DOCUMENT_CLIENT, 'mcp-dcr-client']);
     assert.deepEqual(data.warnings, []);
     assert.deepEqual(data.suspension, {
       at: stored.attributes?.suspended_at?.[0],
@@ -180,7 +183,7 @@ describe('POST /internal/users/:id/suspend', () => {
     assert.equal(data.warnings.length, 2, JSON.stringify(data.warnings));
     assert.match(data.warnings.join(' '), /sessions/);
     assert.match(data.warnings.join(' '), /mcp-dcr-client/);
-    assert.deepEqual(data.consentsRevoked, ['example-app'], 'the other client was still revoked');
+    assert.deepEqual(data.consentsRevoked, ['example-app', DOCUMENT_CLIENT], 'the other clients were still revoked');
     await fastify.close();
   });
 
@@ -356,6 +359,129 @@ describe('an app never sees or reaches the record', () => {
     const stored = stub.users.get(user.id)!.attributes!;
     assert.equal(stored.suspended_by?.[0], OPERATOR);
     assert.deepEqual(stored['example.suspended_at'], ['']);
+    await fastify.close();
+  });
+});
+
+describe('a suspension and another write to the same account', () => {
+  const RECORD = { at: '2026-09-28T10:00:00.000Z', by: OPERATOR, reason: 'Phishing page' };
+  type Adapter = ReturnType<typeof adapterFor>;
+  const writes: Array<[string, (adapter: Adapter, userId: string) => Promise<unknown>]> = [
+    ['a new name', (adapter, id) => adapter.updateUser('saas-stack', id, { firstName: 'Max' })],
+    ["an app's attribute", (adapter, id) => adapter.setUserAttributes('example', id, { plan: 'pro' })],
+    ["an app's attributes, replaced", (adapter, id) => adapter.updateUser('example', id, { attributes: { plan: 'pro' } })],
+    ['leaving an app', (adapter, id) => adapter.leaveApp('example', id)],
+  ];
+
+  for (const [what, write] of writes) {
+    it(`${what} at the same moment leaves the suspension in place`, async () => {
+      const stub = new KeycloakStub();
+      const user = seedAbuser(stub);
+      // The first write to the account is slow: it has read the account and
+      // not written it back yet when the suspension starts.
+      const direct = stub.fetch;
+      let slowed = false;
+      const slow: typeof direct = async (input, init) => {
+        if (init?.method === 'PUT' && String(input).endsWith(`/users/${user.id}`) && !slowed) {
+          slowed = true;
+          await new Promise((resolve) => setTimeout(resolve, 60));
+        }
+        return direct(input, init);
+      };
+      const adapter = adapterFor(Object.assign(Object.create(stub) as KeycloakStub, { fetch: slow }), 'saas-stack');
+
+      const written = write(adapter, user.id);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      await Promise.all([written, adapter.suspendUser('saas-stack', user.id, RECORD)]);
+
+      const stored = stub.users.get(user.id)!;
+      assert.equal(stored.enabled, false);
+      assert.deepEqual(stored.attributes?.suspended_at, [RECORD.at]);
+      assert.deepEqual(stored.attributes?.suspended_by, [RECORD.by]);
+      assert.equal(stored.email, 'phish@example.test');
+      assert.equal(stored.username, 'phish@example.test');
+    });
+  }
+
+  it('an enable, or a deletion that does not name the suspension, is refused when the suspension comes first', async () => {
+    for (const write of [
+      (adapter: Adapter, id: string) => adapter.updateUser('saas-stack', id, { enabled: true }),
+      (adapter: Adapter, id: string) => adapter.deleteUser('saas-stack', id),
+    ]) {
+      const stub = new KeycloakStub();
+      const user = seedAbuser(stub);
+      const adapter = adapterFor(stub, 'saas-stack');
+      const suspended = adapter.suspendUser('saas-stack', user.id, RECORD);
+      await assert.rejects(write(adapter, user.id), { statusCode: 409, code: 'USER_SUSPENDED' });
+      await suspended;
+      assert.equal(stub.users.get(user.id)!.enabled, false);
+    }
+  });
+
+  it('are refused with 503 while too many wait for one account, and go on once Keycloak answers', async () => {
+    const stub = new KeycloakStub();
+    const user = seedAbuser(stub);
+    const other = stub.addUser({ username: 'other@example.test', email: 'other@example.test' });
+    const direct = stub.fetch;
+    let answer = (): void => {};
+    const hangs = new Promise<void>((resolve) => { answer = resolve; });
+    const slow: typeof direct = async (input, init) => {
+      if (String(input).endsWith(`/users/${user.id}`)) await hangs;
+      return direct(input, init);
+    };
+    const adapter = adapterFor(Object.assign(Object.create(stub) as KeycloakStub, { fetch: slow }), 'saas-stack');
+
+    const waiting = Array.from({ length: 10 }, (_, i) => adapter.updateUser('saas-stack', user.id, { firstName: `Max ${i}` }));
+    await assert.rejects(adapter.updateUser('saas-stack', user.id, { firstName: 'Late' }), { statusCode: 503 });
+    await adapter.updateUser('saas-stack', other.id, { firstName: 'Eva' });
+    answer();
+    await Promise.all(waiting);
+    await adapter.updateUser('saas-stack', user.id, { firstName: 'Again' });
+    assert.equal(stub.users.get(user.id)!.firstName, 'Again');
+  });
+
+  it('a write says only what it changes, so nothing else can go back to what it was', async () => {
+    const stub = new KeycloakStub();
+    const user = seedAbuser(stub);
+    const adapter = adapterFor(stub, 'saas-stack');
+    for (const [, write] of writes) await write(adapter, user.id);
+    await adapter.updateUser('saas-stack', user.id, {});
+    const bodies = stub.callsTo('PUT', new RegExp(`/users/${user.id}$`)).map((c) => c.body as Record<string, unknown>);
+    assert.equal(bodies.length, writes.length, 'a write that changes nothing is none');
+    assert.deepEqual(bodies[0], { firstName: 'Max' });
+    for (const body of bodies) {
+      assert.equal('enabled' in body, false);
+      assert.equal('emailVerified' in body, false);
+    }
+    const stored = stub.users.get(user.id)!;
+    assert.deepEqual([stored.firstName, stored.email, stored.enabled], ['Max', 'phish@example.test', true]);
+  });
+});
+
+describe('deleting a suspended account', () => {
+  it('takes an order that says so: without the account the person could sign up again at once', async () => {
+    const stub = new KeycloakStub();
+    const user = seedAbuser(stub);
+    const internal = await gateway(stub);
+    assert.equal((await suspend(internal, user.id, { actor: OPERATOR })).statusCode, 200);
+    const { fastify } = await buildGateway(stub);
+    const doors = [
+      (query: string) => internal.inject({ method: 'DELETE', url: `/internal/users/${user.id}${query}`, headers: PLATFORM }),
+      (query: string) => fastify.inject({ method: 'DELETE', url: `/api/v1/example/users/${user.id}${query}`, headers: asPlatform() }),
+    ];
+    for (const door of doors) {
+      const refused = await door('');
+      assert.equal(refused.statusCode, 409, refused.body);
+      assert.equal(refused.json().error.code, 'USER_SUSPENDED');
+      assert.ok(stub.users.has(user.id));
+    }
+    for (const door of doors) {
+      const account = structuredClone(stub.users.get(user.id)!);
+      assert.equal((await door('?evenIfSuspended=true')).statusCode, 204);
+      assert.equal(stub.users.has(user.id), false);
+      stub.users.set(user.id, account);
+    }
+    await internal.close();
     await fastify.close();
   });
 });

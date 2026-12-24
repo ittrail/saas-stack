@@ -4,6 +4,7 @@ import { apps } from '@saas-stack/db';
 import { AppError, ProviderError } from '@saas-stack/shared';
 import type { PlatformDb } from '@saas-stack/db';
 import type { AuthProvider, RedisClient } from '@saas-stack/shared';
+import { pathSegment } from '../http/path-segment.js';
 import type { AuthGatewayConfig } from '../config.js';
 import type { ConsentStore } from '../services/consent-store.js';
 
@@ -37,6 +38,8 @@ export interface OidcRouteDeps {
     realm: string,
     queryString: string,
   ) => Promise<boolean>;
+  /** Whether MCP clients are offered to sign in by their metadata document. Not when not given. */
+  advertiseCimd?: () => boolean;
 }
 
 export function oidcRoutes(deps: OidcRouteDeps) {
@@ -119,7 +122,7 @@ export function oidcRoutes(deps: OidcRouteDeps) {
       method: string,
       realm = resolveRealm((request.params as OidcRouteParams).appId),
     ): Promise<KeycloakResponse> {
-      const targetUrl = `${keycloakBase}/realms/${realm}${realmPath}`;
+      const targetUrl = `${keycloakBase}/realms/${pathSegment(realm)}${realmPath}`;
 
       try {
         // Bounded: a Keycloak that stops answering must not hold a sign-in
@@ -310,16 +313,22 @@ export function oidcRoutes(deps: OidcRouteDeps) {
       '/api/v1/:appId/.well-known/openid-configuration',
       async (request, reply) => {
         const kcRes = await fetchFromKeycloak(request, '/.well-known/openid-configuration', 'GET');
-        if (kcRes.status !== 200 || !gatewayPublicUrl) {
+        if (kcRes.status !== 200) {
           sendKeycloakResponse(reply, kcRes);
           return;
         }
         try {
           const doc = JSON.parse(kcRes.body) as Record<string, unknown>;
-          doc.authorization_endpoint =
-            `${gatewayPublicUrl}/api/v1/${encodeURIComponent(request.params.appId)}` +
-            '/protocol/openid-connect/auth';
-          if (askedOverPublicHost(request)) rewriteBackchannel(doc);
+          if (gatewayPublicUrl) {
+            doc.authorization_endpoint =
+              `${gatewayPublicUrl}/api/v1/${encodeURIComponent(request.params.appId)}` +
+              '/protocol/openid-connect/auth';
+            if (askedOverPublicHost(request)) rewriteBackchannel(doc);
+          }
+          // Keycloak says this for every realm as soon as its feature is on.
+          // It is for MCP clients, which read the path-insertion documents
+          // below; nothing signs in by a metadata document at an app's door.
+          delete doc.client_id_metadata_document_supported;
           if (kcRes.cacheControl) reply.header('cache-control', kcRes.cacheControl);
           reply
             .status(200)
@@ -399,6 +408,17 @@ export function oidcRoutes(deps: OidcRouteDeps) {
             doc.request_parameter_supported = false;
             doc.request_uri_parameter_supported = false;
           }
+          // Client ID Metadata Documents. Keycloak offers them to every realm
+          // as soon as its feature is on; whether they work here is the
+          // gateway's to say. A client that reads `true` stops registering
+          // dynamically, so an offer that does not hold locks it out. Claude
+          // also wants to see `none` before it signs in as a public client.
+          if (doc.client_id_metadata_document_supported === true && deps.advertiseCimd?.() && realm === config.SHARED_REALM_NAME) {
+            const methods = Array.isArray(doc.token_endpoint_auth_methods_supported) ? doc.token_endpoint_auth_methods_supported : [];
+            if (!methods.includes('none')) doc.token_endpoint_auth_methods_supported = [...methods, 'none'];
+          } else {
+            delete doc.client_id_metadata_document_supported;
+          }
           // Keycloak's own caching rule (no-store today) travels with the
           // document: the steering is only as fresh as what is cached of it.
           if (kcRes.cacheControl) reply.header('cache-control', kcRes.cacheControl);
@@ -433,7 +453,7 @@ export function oidcRoutes(deps: OidcRouteDeps) {
           if (taken) return;
         }
 
-        const targetUrl = new URL(`${keycloakPublicBase}/realms/${realm}/protocol/openid-connect/auth`);
+        const targetUrl = new URL(`${keycloakPublicBase}/realms/${pathSegment(realm)}/protocol/openid-connect/auth`);
         for (const [key, value] of new URLSearchParams(queryString)) {
           targetUrl.searchParams.set(key, value);
         }

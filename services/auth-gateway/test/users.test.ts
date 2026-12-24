@@ -35,7 +35,6 @@ describe('F-01: a create cannot plant a user into another app', () => {
       headers: asApp('a'),
       payload: {
         email: 'x@example.test',
-        password: 'longenoughpassword',
         attributes: { app_access_b: '1', app_access_a: '1', role: 'admin' },
       },
     });
@@ -156,6 +155,46 @@ describe('F-02: the shared identity belongs to the platform, not to an app', () 
     });
   }
 
+  it('an app key creates an account without a password, unverified and enabled, and sends its owner to choose one', async () => {
+    const stub = new KeycloakStub();
+    const { fastify } = await buildGateway(stub);
+    const create = (payload: Record<string, unknown>, headers = asApp('a')) =>
+      fastify.inject({ method: 'POST', url: '/api/v1/a/users', headers, payload: { email: 'max@example.test', ...payload } });
+
+    for (const payload of [{ password: 'anotherlongpassword' }, { emailVerified: true }, { enabled: false }]) {
+      const res = await create(payload);
+      assert.equal(res.statusCode, 403, res.body);
+      assert.equal(res.json().error.code, 'SHARED_IDENTITY');
+      assert.match(res.json().error.message, /Leave out .*reset-password/, 'and says what the app does instead');
+    }
+    assert.equal(stub.users.size, 0, 'nothing was created');
+
+    const made = await create({ firstName: 'Max', emailVerified: false, enabled: true, attributes: { plan: 'pro' } });
+    assert.equal(made.statusCode, 201, made.body);
+    const user = [...stub.users.values()][0];
+    assert.equal(user.emailVerified, false);
+    assert.equal(user.enabled, true);
+    assert.equal(user.credentials, undefined);
+    assert.deepEqual(user.attributes, { app_access_a: ['1'], 'a.plan': ['pro'] });
+    const mail = await fastify.inject({ method: 'POST', url: `/api/v1/a/users/${user.id}/reset-password`, headers: asApp('a') });
+    assert.equal(mail.statusCode, 200, mail.body);
+    await fastify.close();
+  });
+
+  it('the platform key creates an account as it likes, and so does an app key with a realm per app', async () => {
+    const payload = { email: 'max@example.test', password: 'anotherlongpassword', emailVerified: true };
+    for (const [headers, options] of [[asPlatform(), undefined], [asApp('a'), { sharedRealm: undefined }]] as const) {
+      const stub = new KeycloakStub();
+      const { fastify } = await buildGateway(stub, options);
+      const res = await fastify.inject({ method: 'POST', url: '/api/v1/a/users', headers, payload });
+      assert.equal(res.statusCode, 201, res.body);
+      const user = [...stub.users.values()][0];
+      assert.equal(user.emailVerified, true);
+      assert.equal(user.credentials?.length, 1);
+      await fastify.close();
+    }
+  });
+
   it('an app key may not change the address, the verified flag or the enabled flag', async () => {
     const stub = new KeycloakStub();
     const user = seedMember(stub, ['a']);
@@ -241,6 +280,62 @@ describe('F-02: the shared identity belongs to the platform, not to an app', () 
     // Gone from the app: the membership fence now refuses it.
     const gone = await fastify.inject({ method: 'GET', url: `/api/v1/a/users/${user.id}`, headers: asApp('a') });
     assert.equal(gone.statusCode, 404);
+    await fastify.close();
+  });
+
+  it('takes a user id and nothing but a user id', async () => {
+    // The router decodes these before a route sees them: an id with a query,
+    // a fragment or a longer path behind it.
+    for (const suffix of ['%3Fx', '%23x', '%2Fsessions', '%2F..', '%20']) {
+      const stub = new KeycloakStub();
+      stub.addClient('a-app');
+      const user = seedMember(stub, ['a', 'b']);
+      const before = JSON.stringify(user);
+      const { fastify } = await buildGateway(stub);
+      for (const headers of [asApp('a'), asPlatform()]) {
+        for (const method of ['GET', 'PATCH', 'DELETE'] as const) {
+          const res = await fastify.inject({
+            method, url: `/api/v1/a/users/${user.id}${suffix}`, headers,
+            ...(method === 'PATCH' ? { payload: { firstName: 'X' } } : {}),
+          });
+          assert.equal(res.statusCode, 404, `${method} ${suffix}: ${res.body}`);
+        }
+      }
+      assert.equal(JSON.stringify(stub.users.get(user.id)), before);
+      assert.deepEqual(stub.calls.filter((c) => c.path.includes('/users/')), [], 'Keycloak was not even asked');
+      await fastify.close();
+    }
+  });
+
+  it('with a realm per app, a user id does not lead out of the app\'s realm', async () => {
+    const stub = new KeycloakStub();
+    const { fastify } = await buildGateway(stub, { sharedRealm: undefined });
+    for (const id of ['..%2F..%2Fb', '%2E%2E', '..%2F..%2Fb%2Fusers%2F11111111-2222-4333-8444-555555555555']) {
+      for (const method of ['GET', 'PATCH', 'DELETE'] as const) {
+        const res = await fastify.inject({
+          method, url: `/api/v1/a/users/${id}`, headers: asApp('a'),
+          ...(method === 'PATCH' ? { payload: { enabled: false } } : {}),
+        });
+        assert.equal(res.statusCode, 404, `${method} ${id}: ${res.body}`);
+      }
+    }
+    assert.deepEqual(stub.calls.filter((c) => c.path.startsWith('/admin/realms/')), []);
+    await fastify.close();
+  });
+
+  it('the adapter encodes what it puts into a path, so an id stays an id', async () => {
+    const stub = new KeycloakStub();
+    stub.addClient('a-app');
+    const user = seedMember(stub, ['a']);
+    const { adapter, fastify } = await buildGateway(stub);
+    for (const id of [`${user.id}?x`, `${user.id}#x`, `x/../${user.id}`]) {
+      await assert.rejects(adapter.leaveApp('a', id));
+      await assert.rejects(adapter.deleteUser('a', id));
+      await assert.rejects(adapter.updateUser('a', id, { firstName: 'X' }));
+    }
+    for (const id of ['', '.', '..']) await assert.rejects(adapter.deleteUser('a', id), { statusCode: 400 });
+    await assert.rejects(adapter.removeIdentityProvider('a', `../../users/${user.id}`));
+    assert.ok(stub.users.has(user.id));
     await fastify.close();
   });
 

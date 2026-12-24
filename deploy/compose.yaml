@@ -57,7 +57,11 @@ services:
       - "--providers.docker.exposedByDefault=false"
       - "--providers.docker.constraints=Label(`com.docker.compose.project`, `${COMPOSE_PROJECT_NAME}`)"
       - "--log.level=${LOG_LEVEL:-info}"
+      # The path of a request, never its query: sign-in codes, the keys in
+      # password-reset links and webhook tokens travel there
+      # (scripts/check-proxy-logs.sh).
       - "--accesslog"
+      - "--accesslog.fields.queryparameters.defaultmode=drop"
       # For the healthcheck below; the ping endpoint answers on the internal
       # API listener only, never on the web entrypoint.
       - "--ping=true"
@@ -143,6 +147,11 @@ services:
       # an app by `stack.mcp.cli.app`, on every registration that carries an
       # `mcp` block; without this line every such registration fails.
       KC_SPI_CLIENT__JPA__SEARCHABLE_ATTRIBUTES: stack.mcp.cli.app
+      # Client ID Metadata Documents, an experimental feature of Keycloak: MCP
+      # clients sign in by the document that describes them instead of
+      # registering. One setting switches it here (the entrypoint below) and in
+      # the auth-gateway, which decides about the documents (docs/mcp.md).
+      MCP_CIMD_ENABLED: ${MCP_CIMD_ENABLED:-true}
       # The PLATFORM terms of service the TERMS_AND_CONDITIONS required
       # action links to — the terms every user of every app on this Keycloak
       # accepts once, not any single product's terms. Read by the stack's login
@@ -174,6 +183,19 @@ services:
       # Temporary bootstrap admin (KC 26) — used only to provision the service account.
       KC_BOOTSTRAP_ADMIN_USERNAME: ${KEYCLOAK_ADMIN_USER}
       KC_BOOTSTRAP_ADMIN_PASSWORD: ${KEYCLOAK_ADMIN_PASSWORD}
+    # Keycloak's own entrypoint, with its `cimd` feature as MCP_CIMD_ENABLED says:
+    # Keycloak wants `enabled` or `disabled`, and offers documents in its own
+    # discovery whenever the feature is on.
+    entrypoint:
+      - /bin/bash
+      - -c
+      - |
+        case "$${MCP_CIMD_ENABLED,,}" in
+          false|0|no|off) export KC_FEATURE_CIMD=disabled ;;
+          *) export KC_FEATURE_CIMD=enabled ;;
+        esac
+        exec /opt/keycloak/bin/kc.sh "$$@"
+      - kc.sh
     command: ${KEYCLOAK_COMMAND}
     volumes:
       # This release's theme, handed over by stack-files. A theme of your own is a
@@ -200,6 +222,13 @@ services:
         condition: service_healthy
       stack-files:
         condition: service_completed_successfully
+      # Every sign-in asks the gateway first (the `keycloak-authorize` router
+      # below), so the gateway of this release has to be there before the
+      # Keycloak of this release is: `docker compose up -d keycloak` replaces
+      # them in that order. The gateway in turn does not wait for Keycloak's
+      # container; it asks until Keycloak answers.
+      auth-gateway:
+        condition: service_started
     healthcheck:
       # The image ships no curl or wget; bash's /dev/tcp is what there is.
       test: ["CMD-SHELL", "exec 3<>/dev/tcp/127.0.0.1/9000 && printf 'GET /health/ready HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n' >&3 && grep -q '\"UP\"' <&3"]
@@ -211,7 +240,7 @@ services:
       # The image the theme comes from. Keycloak reads its theme at start, so a new
       # release must restart it: the label changes with the release, and Compose
       # recreates a container whose labels changed.
-      - "saas-stack.theme-from=ghcr.io/ittrail/saas-stack/auth-gateway:v1.2.2"
+      - "saas-stack.theme-from=ghcr.io/ittrail/saas-stack/auth-gateway:v1.3.0"
       - "traefik.enable=true"
       # ── Rate-limit middleware definitions ──
       # ipStrategy depth=1 keys buckets on the client IP the gate recorded in
@@ -276,6 +305,32 @@ services:
       - "traefik.http.routers.keycloak-saml-deny.service=keycloak"
       - "traefik.http.routers.keycloak-saml-deny.middlewares=saml-deny"
       - "traefik.http.middlewares.saml-deny.ipallowlist.sourcerange=127.0.0.1/32"
+      # ── The authorization endpoint: the auth-gateway is asked first ──
+      # Keycloak keeps a client for every client metadata document it is ever
+      # pointed at, fetches it from the server's own network, and does both on
+      # a GET nobody has to be signed in for. Its own policy can only name
+      # hosts. So the gateway sees every such request before Keycloak does: it
+      # refuses a document that is not on its list, sends a listed one through
+      # the consent gate, and passes everything else at once (docs/mcp.md,
+      # "Client ID Metadata Documents"). The two other paths start a sign-in
+      # for a `client_id` in the same way. Traefik cannot decide this itself:
+      # its query matchers drop what they cannot parse, and see no form.
+      # The gateway being down closes these three paths, as it closes the
+      # sign-ins that start at the gateway itself. It answers this question on a
+      # port of its own, from the first second of its start.
+      - "traefik.http.routers.keycloak-authorize.rule=Host(`auth.${BASE_DOMAIN}`) && PathPrefix(`/realms`) && !PathPrefix(`/realms/master`) && PathRegexp(`^/realms/[^/]+/protocol/openid-connect/(auth|registrations|forgot-credentials)/?$$`)"
+      - "traefik.http.routers.keycloak-authorize.priority=140"
+      - "traefik.http.routers.keycloak-authorize.entrypoints=web"
+      - "traefik.http.routers.keycloak-authorize.service=keycloak"
+      - "traefik.http.routers.keycloak-authorize.middlewares=rate-limit-auth,keycloak-authorize"
+      - "traefik.http.middlewares.keycloak-authorize.forwardauth.address=http://auth-gateway:3010/api/v1/_edge/keycloak-auth"
+      # The form of a posted request, and its real method: without both, a
+      # client_id in the body would go by unseen.
+      - "traefik.http.middlewares.keycloak-authorize.forwardauth.forwardbody=true"
+      - "traefik.http.middlewares.keycloak-authorize.forwardauth.maxbodysize=65536"
+      - "traefik.http.middlewares.keycloak-authorize.forwardauth.preserverequestmethod=true"
+      # No cookie: Keycloak's session is none of the gateway's business here.
+      - "traefik.http.middlewares.keycloak-authorize.forwardauth.authrequestheaders=Accept,Accept-Language,Content-Type,Sec-Fetch-Dest,User-Agent"
       # RFC 8414 discovery at the path-insertion URLs is NOT Keycloak's any
       # more: it is served by the auth-gateway (its labels below), which steers
       # MCP clients through the consent gate. docs/mcp.md, "MCP sign-ins pass the consent gate".
@@ -317,7 +372,7 @@ services:
 
   # ─── Auth Gateway ──────────────────────────────
   auth-gateway:
-    image: ghcr.io/ittrail/saas-stack/auth-gateway:v1.2.2
+    image: ghcr.io/ittrail/saas-stack/auth-gateway:v1.3.0
     environment:
       AUTH_PROVIDER: keycloak
       KEYCLOAK_BASE_URL: http://keycloak:8080
@@ -388,6 +443,12 @@ services:
       # day, through the KEYCLOAK_SMTP_* relay below.
       MCP_DCR_ALERT_EMAIL: ${MCP_DCR_ALERT_EMAIL:-}
       MCP_DCR_ALERT_PERCENT: ${MCP_DCR_ALERT_PERCENT:-80}
+      # MCP clients that sign in by their metadata document. CLIENT_IDS adds
+      # documents, as whole URLs, to the stack's own list (docs/mcp.md has
+      # it). false sends every MCP client back to registering; Keycloak reads
+      # the same setting, above.
+      MCP_CIMD_ENABLED: ${MCP_CIMD_ENABLED:-true}
+      MCP_CIMD_CLIENT_IDS: ${MCP_CIMD_CLIENT_IDS:-}
       # The bootstrap super-admin (the portal's variable below): an account no
       # suspension may touch. Holders of the super-admin role are protected
       # whether or not this is set.
@@ -405,12 +466,14 @@ services:
       KEYCLOAK_MAIL_FROM_NAME: ${KEYCLOAK_MAIL_FROM_NAME:-}
       KEYCLOAK_MAIL_REPLY_TO: ${KEYCLOAK_MAIL_REPLY_TO:-}
       PORT: "3000"
+      # Where Traefik asks before every sign-in to Keycloak (the
+      # `keycloak-authorize` middleware above names it).
+      EDGE_PORT: "3010"
       ENVIRONMENT: ${ENVIRONMENT}
       NODE_ENV: ${NODE_ENV}
       LOG_LEVEL: ${LOG_LEVEL}
+    # Not on Keycloak, which depends on this service (above).
     depends_on:
-      keycloak:
-        condition: service_started
       postgres:
         condition: service_healthy
       valkey:
@@ -453,7 +516,7 @@ services:
 
   # ─── PayGate (Billing Service) ─────────────────
   paygate:
-    image: ghcr.io/ittrail/saas-stack/paygate:v1.2.2
+    image: ghcr.io/ittrail/saas-stack/paygate:v1.3.0
     environment:
       BILLING_PROVIDER: ${BILLING_PROVIDER:-paddle}
       PADDLE_API_KEY: ${PADDLE_API_KEY:-}
@@ -504,6 +567,8 @@ services:
       # refused rather than sent the credential and the mail in the clear.
       # false is for MailHog on a laptop only.
       MAIL_SMTP_REQUIRE_TLS: ${MAIL_SMTP_REQUIRE_TLS:-true}
+      # true lets the mail servers apps name stand in this stack's own network.
+      APP_SMTP_ALLOW_PRIVATE: ${APP_SMTP_ALLOW_PRIVATE:-false}
       MAIL_SMTP_USER: ${MAIL_SMTP_USER:-}
       MAIL_SMTP_PASSWORD: ${MAIL_SMTP_PASSWORD:-}
       MAIL_FROM: ${MAIL_FROM:-}
@@ -618,7 +683,7 @@ services:
 
   # ─── Platform API (Orchestrator) ───────────────
   platform-api:
-    image: ghcr.io/ittrail/saas-stack/platform-api:v1.2.2
+    image: ghcr.io/ittrail/saas-stack/platform-api:v1.3.0
     environment:
       AUTH_GATEWAY_URL: http://auth-gateway:3000
       PAYGATE_URL: http://paygate:3001
@@ -687,9 +752,10 @@ services:
 
   # ─── Admin Portal ─────────────────────────────
   admin-portal:
-    image: ghcr.io/ittrail/saas-stack/admin-portal:v1.2.2
+    image: ghcr.io/ittrail/saas-stack/admin-portal:v1.3.0
     environment:
-      # Express says on an error page what went wrong, and not where in the code.
+      # Always, not NODE_ENV of the .env: without it an error page shows the
+      # visitor where in the code it happened.
       NODE_ENV: production
       PORTAL_URL: https://auth.${BASE_DOMAIN}
       PLATFORM_API_URL: http://platform-api:3002
@@ -803,7 +869,7 @@ services:
   # saas-stack.theme-from names the same image, so a new release recreates Keycloak
   # too, and it reads the new theme.
   stack-files:
-    image: ghcr.io/ittrail/saas-stack/auth-gateway:v1.2.2
+    image: ghcr.io/ittrail/saas-stack/auth-gateway:v1.3.0
     command: ["stack-files", "/out"]
     volumes:
       - keycloak-theme:/out/theme
@@ -948,6 +1014,15 @@ configs:
     content: |
       {
         email ${ACME_EMAIL:-}
+        # What the gate writes about a request it could not pass on: the path, never
+        # the query, which holds sign-in codes, reset-link keys and webhook tokens.
+        log {
+          format filter {
+            wrap json
+            request>uri regexp "[?].*" ""
+            request>headers>Referer delete
+          }
+        }
       }
 
       # A compressed request body is refused. No client of the stack sends one, and here

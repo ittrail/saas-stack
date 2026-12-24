@@ -35,8 +35,8 @@ builder.Services.AddSaasStackAuth(options =>
     options.AppId = config["AppId"];
     options.AppUrl = config["AppUrl"];
 
-    // Optional: send the code exchange through the gateway so it enforces per-app
-    // registration and stamps `app_access_<appId>`.
+    // The gateway, which checks the app's rules for a sign-in (consent, a closed
+    // registration) and stamps `app_access_<appId>`. Without it none of them holds.
     options.AuthGatewayUrl = config["AuthGatewayUrl"];
     options.PortalBaseUrl = config["PortalBaseUrl"];
 });
@@ -150,6 +150,8 @@ app.UseAuthorization();
 
 // ── 3. The three routes any app needs ────────────────────────────────────────
 
+// `returnTo` is whatever the link says; the SDK redirects to it only when it is a path
+// of this app, and to `/` otherwise.
 app.MapGet("/auth/login", (string? returnTo) => Results.Challenge(
     new AuthenticationProperties { RedirectUri = returnTo ?? "/" },
     [SaasStackDefaults.AuthenticationScheme]));

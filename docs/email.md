@@ -43,7 +43,7 @@ schedule for its own sake.
 | `license.bound_elsewhere` | another installation presented a bound licence | `LicenseService.renewFromLicense`, once per holder per day |
 | `license.released` | the holder or the operator moved a licence to another installation (it names the target), or the operator released it without one | `LicenseService.release` |
 | `subscription.renewal_upcoming` | a subscription is about to renew, so the customer can still cancel | the reminder sweep, 14 days before a yearly term ends and not at all for monthly ones unless the app declares otherwise (`billing.renewalReminder`) |
-| `subscription.cancellation_received` | someone cancelled on the public cancellation page | `CancellationService`, at once, to the address that was typed |
+| `subscription.cancellation_received` | someone cancelled on the public cancellation page | `CancellationService`, at once, to the address that was typed. An address no account of the app has gets the stack's own fixed text, without the name and the reason that were typed and without the app's overrides, at most 3 times a day (100 a day for one app); the cancellation itself is always recorded and carried out |
 | `purchase.lifetime` | a one-time purchase unlocked a plan for good | the payment webhook of that purchase |
 | `subscription.changed` | a plan change was ordered on the order page | the order's confirmation, with the contract documents |
 
@@ -251,7 +251,10 @@ Five things this decides, each on purpose:
   keeps the stored password rather than overwriting it; sending a real one
   replaces it; omitting `smtp.password` on a re-registration keeps it too, so
   an app that converges on every boot need not carry the secret in its
-  declaration at all after the first time.
+  declaration at all after the first time. The stored password is kept for the
+  server and login it was given for: a declaration with another `host`, `port`,
+  `user` or `secure`, or with a new `requireTls: false`, has to bring the password
+  and is a `400` without it. One without a `user` drops it.
 - **A failing app transport does NOT fall back to the stack's.** If the app's
   server refuses the message, or its stored password will not open, the mail
   **fails**. It is not re-sent through the stack's relay, because that would do
@@ -295,8 +298,13 @@ both gets you: the two kinds of secret under separate passwords.
 
 With **neither** set, an app declaring an SMTP password is **refused** with a
 400 naming the variable, rather than having its mail credential written to the
-database in the clear. An app declaring an `smtp` block with no password (an
-internal relay that needs no authentication) works either way.
+database in the clear. An app declaring an `smtp` block with no password (a
+relay that needs no authentication) works either way.
+
+**The server has to have a public address.** A host that is, or resolves to, an
+address in a private network is refused when the mail is sent, and the log says
+so. Set `APP_SMTP_ALLOW_PRIVATE=true` on paygate if your apps share a relay in the
+internal network.
 
 If paygate cannot open a stored password — the two services disagree, or the
 value was rotated — that app's mail **fails** and says so in the log. It does
@@ -354,6 +362,10 @@ file, nothing reaches outside the variables it was given — templates are
 operator- and tenant-supplied, and a template language with a runtime is a
 remote code execution waiting for a careless mount.
 
+A list cannot be opened inside itself, and a template that repeats or writes far
+more than a mail holds is given up: the stack's own wording goes out instead, and
+the log says why.
+
 <!-- {% raw %} -->
 | | |
 |---|---|
@@ -396,6 +408,7 @@ On **paygate**:
 | `MAIL_SMTP_SECURE` | `false` | `true` for implicit TLS (465). Otherwise STARTTLS is **required**: a relay that does not offer it is refused before any credential or mail is on the wire. |
 | `MAIL_SMTP_REQUIRE_TLS` | `true` | `false` lifts that for a relay on a trusted network — MailHog on a laptop. An app's own relay says the same with `email.smtp.requireTls: false`. Never `false` for a relay reached across the internet: what an on-path attacker gets from opportunistic STARTTLS is the `AUTH LOGIN` credential and every message. |
 | `MAIL_SMTP_USER` / `MAIL_SMTP_PASSWORD` | *(empty)* | Omit for a relay that needs no authentication. |
+| `APP_SMTP_ALLOW_PRIVATE` | `false` | The mail server an **app** declares has to have a public address. `true` also allows one in the stack's own network, for every app. The stack's own relay (`MAIL_SMTP_HOST`) may stand anywhere. |
 | `MAIL_FROM` | *(empty)* | Required, with `MAIL_SMTP_HOST`, for anything to be sent. |
 | `MAIL_FROM_NAME` | `BRAND_NAME` | |
 | `BRAND_NAME` | `SaaS Stack` | <!-- {% raw %} -->`{{brandName}}`<!-- {% endraw %} --> for an app that declares none of its own. |

@@ -2,6 +2,7 @@ import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { OidcError } from './errors.js';
 import { decodeJws, selectJwk, verifyJwsWithJwk } from './jws.js';
 import { readUser } from './claims.js';
+import { safeReturnTo } from './urls.js';
 import type {
   AuthorizationRequest,
   IdTokenClaims,
@@ -21,16 +22,21 @@ export interface OidcClientConfig {
    */
   issuer: string;
   /**
-   * Where to FETCH discovery from, when that is not the issuer's own origin.
+   * Where to FETCH discovery from: the auth gateway's,
+   * `<gateway>/api/v1/<appId>/.well-known/openid-configuration`. It names the
+   * gateway as the authorization endpoint, which is where the stack asks for
+   * consent, offers the account selector and knows the app. Discovery straight
+   * at Keycloak skips all of it without an error.
    *
-   * Inside the stack it always is not: a container reaches Keycloak at
-   * `http://keycloak:8080` while tokens are issued by the public hostname, and
-   * on a laptop the public hostname resolves to 127.0.0.1 — i.e. to the app's
-   * own container — so fetching the advertised URL would hang or 404. Keycloak
-   * answers discovery with front-channel URLs (authorization, logout) on its
-   * configured hostname and back-channel URLs (token, JWKS) on the origin it
-   * was asked over, which is exactly what is wanted: point this at the internal
-   * address and every URL comes out right.
+   * Use an address this process can reach. Inside the stack that is not the
+   * public one: a container reaches Keycloak at `http://keycloak:8080` while
+   * tokens are issued by the public hostname, and on a laptop the public
+   * hostname resolves to 127.0.0.1 — i.e. to the app's own container — so
+   * fetching the advertised URL would hang or 404. Keycloak answers discovery
+   * with front-channel URLs (authorization, logout) on its configured hostname
+   * and back-channel URLs (token, JWKS) on the origin it was asked over, and the
+   * gateway asks it over the internal one: with `http://auth-gateway:3000/…`
+   * every URL comes out right.
    *
    * Accepts either the realm base (`http://keycloak:8080/realms/saas-stack`) or
    * a complete `.well-known/openid-configuration` URL; the suffix is appended
@@ -38,7 +44,8 @@ export interface OidcClientConfig {
    * `issuer` in the document is still checked against {@link issuer}, so this
    * cannot be used to trust a different realm by accident.
    *
-   * Default: `${issuer}/.well-known/openid-configuration`.
+   * Default: `${issuer}/.well-known/openid-configuration`, which is the realm
+   * without the gateway.
    */
   discoveryUrl?: string;
   clientId: string;
@@ -60,6 +67,10 @@ export interface OidcClientConfig {
    * so it can enforce per-app registration and stamp `app_access_<appId>`. An
    * app that wants that behaviour points here; the response is the realm's own,
    * so the ID token still validates against the realm's keys.
+   *
+   * Default: the gateway's, when {@link discoveryUrl} is the gateway's
+   * (`…/api/v1/<appId>/.well-known/openid-configuration`), so that both halves
+   * of a sign-in pass the app's rules; otherwise the one discovery names.
    */
   tokenEndpoint?: string;
   /** Override the JWKS URL. Normally taken from discovery. */
@@ -105,6 +116,13 @@ const JWKS_MIN_REFETCH_MS = 30 * 1000;
 function discoveryUrlFor(issuer: string, discoveryUrl?: string): string {
   const base = (discoveryUrl?.trim() || issuer).replace(/\/+$/, '');
   return base.endsWith(WELL_KNOWN_PATH) ? base : base + WELL_KNOWN_PATH;
+}
+
+/** The gateway's token endpoint, when that is where discovery is asked for. */
+function gatewayTokenEndpoint(discoveryUrl?: string): string | undefined {
+  if (!discoveryUrl) return undefined;
+  const base = discoveryUrlFor('', discoveryUrl).slice(0, -WELL_KNOWN_PATH.length);
+  return /\/api\/v1\/[^/]+$/.test(base) ? `${base}/protocol/openid-connect/token` : undefined;
 }
 
 function b64url(buf: Buffer): string {
@@ -264,7 +282,11 @@ export class OidcClient {
   async createAuthorizationRequest(
     store: TransactionStore,
     opts: {
-      /** Carried through the round trip and handed back on the callback. */
+      /**
+       * The page of this app to go to after the sign-in, handed back on the
+       * callback. Anything that is not a path of the app (or an address on
+       * the redirect URI's origin) becomes `/`: {@link safeReturnTo}.
+       */
       returnTo?: string;
       scope?: string;
       prompt?: string;
@@ -275,6 +297,11 @@ export class OidcClient {
       extraParams?: Record<string, string>;
     } = {},
   ): Promise<AuthorizationRequest> {
+    if (typeof store?.put !== 'function') {
+      throw new TypeError(
+        'createAuthorizationRequest needs the store of ONE browser: objectStore(req.session), cookieStore({ … }) or memoryStore.forBrowser(sessionId)',
+      );
+    }
     const meta = await this.metadata();
 
     const state = randomToken();
@@ -292,7 +319,9 @@ export class OidcClient {
       );
     }
 
-    const tx: LoginTransaction = { state, nonce, codeVerifier, returnTo: opts.returnTo, createdAt: Date.now() };
+    const returnTo =
+      opts.returnTo === undefined ? undefined : safeReturnTo(opts.returnTo, new URL(this.cfg.redirectUri).origin);
+    const tx: LoginTransaction = { state, nonce, codeVerifier, returnTo, createdAt: Date.now() };
     await store.put(state, tx);
 
     const params = new URLSearchParams({
@@ -339,6 +368,16 @@ export class OidcClient {
     // Consume the transaction FIRST, so a code can never be redeemed twice.
     const tx = await store.take(state);
 
+    // Before anything else is read: the redirect URI is a public address, and
+    // everything on it may come from a link somebody else wrote. A callback
+    // that belongs to no login of this browser gets none of its words passed on.
+    if (!tx) {
+      throw new OidcError('invalid_state', 'no login is in flight for this `state` (expired, replayed, or forged)');
+    }
+    if (!safeEqual(tx.state, state)) {
+      throw new OidcError('invalid_state', '`state` does not match the login this browser started');
+    }
+
     const authError = get('error');
     if (authError) {
       // An error carries no code, so there is nothing in it to replay — and
@@ -347,18 +386,11 @@ export class OidcClient {
       // back with `temporarily_unavailable`. Burning the transaction here made
       // the second tab's good callback fail as well (2026-10-25), so it goes
       // back, for the callback that carries the code.
-      if (tx) await store.put(state, tx);
+      await store.put(state, tx);
       throw new OidcError('authorization_error', `the identity provider refused the request: ${authError}`, {
         oauthError: authError,
         oauthErrorDescription: get('error_description'),
       });
-    }
-
-    if (!tx) {
-      throw new OidcError('invalid_state', 'no login is in flight for this `state` (expired, replayed, or forged)');
-    }
-    if (!safeEqual(tx.state, state)) {
-      throw new OidcError('invalid_state', '`state` does not match the login this browser started');
     }
 
     const code = get('code');
@@ -475,7 +507,7 @@ export class OidcClient {
 
   private async exchange(body: Record<string, string>): Promise<TokenSet> {
     const meta = await this.metadata();
-    const endpoint = this.cfg.tokenEndpoint ?? meta.token_endpoint;
+    const endpoint = this.cfg.tokenEndpoint ?? gatewayTokenEndpoint(this.cfg.discoveryUrl) ?? meta.token_endpoint;
     const params = new URLSearchParams({ client_id: this.cfg.clientId, ...body });
     const secret = await this.resolveSecret();
     if (secret) params.set('client_secret', secret);

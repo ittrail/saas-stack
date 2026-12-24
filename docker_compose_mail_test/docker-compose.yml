@@ -27,10 +27,10 @@ services:
     image: mailhog/mailhog:v1.0.1
     ports:
       # SMTP, for the mailer to submit to.
-      - "18025:1025"
+      - "127.0.0.1:18025:1025"
       # The JSON API the test reads the delivered messages back from, and the
       # web UI for looking at them by hand when one of them looks wrong.
-      - "18080:8025"
+      - "127.0.0.1:18080:8025"
     healthcheck:
       # MailHog's image has no curl or wget; its own binary answering the API
       # port is the only signal available, so use a TCP connect.
@@ -49,8 +49,8 @@ services:
   mailhog-app:
     image: mailhog/mailhog:v1.0.1
     ports:
-      - "18026:1025"
-      - "18081:8025"
+      - "127.0.0.1:18026:1025"
+      - "127.0.0.1:18081:8025"
     healthcheck:
       test: ["CMD-SHELL", "nc -z 127.0.0.1 8025 || exit 1"]
       interval: 2s
@@ -69,7 +69,7 @@ services:
       PAYGATE_DB_PASSWORD: mailtest
       PLATFORM_API_DB_PASSWORD: mailtest
     ports:
-      - "15432:5432"
+      - "127.0.0.1:15432:5432"
     volumes:
       # The real schema, unmodified — the same file the cluster is built from,
       # so a test passing here means the tables the services expect exist.

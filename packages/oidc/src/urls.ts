@@ -6,6 +6,28 @@
  * plan" are links, not screens.
  */
 
+/** Longer than any page's own address; the path travels in a session or a cookie. */
+const MAX_RETURN_TO = 2048;
+
+/**
+ * Where to go after a sign-in: a path on the app's own origin, or `/`.
+ *
+ * A login is started by a link that anybody can write, so the path is read the
+ * way a browser reads it: a browser takes `\` for `/`, drops tabs and line
+ * breaks, and goes to another site for `//host`. An encoded slash at the start
+ * is refused as well, because a proxy may decode it.
+ *
+ * {@link OidcClient.createAuthorizationRequest} applies this to `returnTo`. An
+ * app that keeps the path somewhere else applies it itself.
+ *
+ * @param appOrigin an absolute address on this origin is taken for its path
+ */
+export function safeReturnTo(returnTo: unknown, appOrigin?: string): string {
+  if (typeof returnTo !== 'string') return '/';
+  const path = appOrigin && returnTo.startsWith(`${appOrigin}/`) ? returnTo.slice(appOrigin.length) : returnTo;
+  return path.length <= MAX_RETURN_TO && /^\/(?!\/|%2f|%5c)[^\\\p{Cc}]*$/iu.test(path) ? path : '/';
+}
+
 export interface AccountUrlOptions {
   /**
    * The client id of the app sending the user. Keycloak's own convention: the

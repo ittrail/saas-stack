@@ -22,9 +22,10 @@ import re
 import secrets
 import sys
 import threading
+import time
 from pathlib import Path
 
-from flask import Flask, redirect, render_template_string, request, session, url_for
+from flask import Flask, redirect, render_template_string, request, session
 
 from saas_stack_oidc import (
     AppRegistration,
@@ -64,15 +65,11 @@ APP_PORT = int(os.environ.get("EXAMPLE_PORT", "5001"))
 APP_URL = os.environ.get("EXAMPLE_APP_URL", f"http://localhost:{APP_PORT}")
 
 KEYCLOAK_PUBLIC_URL = os.environ.get("KEYCLOAK_PUBLIC_URL", host("auth"))
-# The issuer split. On a laptop the public hostname resolves to 127.0.0.1 and is
-# reachable, so this is the same URL; in a container it is `http://keycloak:8080`
-# and the two differ. Keycloak answers discovery over the internal address with
-# front-channel URLs still on the public hostname, so one document is right for
-# both halves.
-KEYCLOAK_INTERNAL_URL = os.environ.get("KEYCLOAK_INTERNAL_URL", KEYCLOAK_PUBLIC_URL)
 ISSUER = f"{KEYCLOAK_PUBLIC_URL}/realms/{REALM}"
 
 PLATFORM_URL = os.environ.get("PLATFORM_URL", host("platform.saas-stack"))
+# The issuer split: ISSUER is what the browser sees, this is what the process reaches.
+# On a laptop the public hostname does; in a container it is `http://auth-gateway:3000`.
 AUTH_GATEWAY_URL = os.environ.get("AUTH_GATEWAY_URL", host("auth-gw.saas-stack"))
 PORTAL_BASE_URL = os.environ.get("PORTAL_BASE_URL", host("auth"))
 
@@ -182,7 +179,30 @@ SIGNED_IN: dict[str, dict] = {}
 
 
 def me() -> dict:
-    return SIGNED_IN.get(session.get("sid", ""), {})
+    """What is known about the signed-in person, or nothing once the session is over.
+
+    The stack cannot end a session that lives here, so the app asks: with the refresh
+    token, whenever the access token has ended. `invalid_grant` is the realm's answer
+    for a session that is over, after a sign-out elsewhere, a suspension or a deletion.
+    Anything else is no answer, and the session goes on.
+    """
+    sid = session.get("sid", "")
+    state = SIGNED_IN.get(sid)
+    if state is None:
+        return {}
+    over = time.time() - state["signed_in_at"] > 10 * 3600
+    payload = decode_jwt_payload(state["access_token"])  # an unverified read of a token this app only carries
+    if not over and payload and is_expiring(payload, 30):
+        try:
+            tokens = oidc.refresh(state["refresh_token"])
+            state["access_token"] = tokens.access_token
+            state["refresh_token"] = tokens.refresh_token  # Keycloak rotates it
+        except OidcError as err:
+            over = err.oauth_error == "invalid_grant" or is_expiring(payload, -3600)
+    if over:
+        SIGNED_IN.pop(sid, None)
+        return {}
+    return state
 
 
 @app.get("/")
@@ -207,7 +227,7 @@ def index() -> str:
 
 @app.get("/auth/login")
 def login():
-    request_ = oidc.create_authorization_request(mapping_store(session), return_to="/")
+    request_ = oidc.create_authorization_request(mapping_store(session), return_to=request.args.get("returnTo", "/"))
     return redirect(request_.url)
 
 
@@ -221,6 +241,9 @@ def callback():
         status = 400 if err.code in ("invalid_state", "authorization_error") else 500
         return render_template_string(FAILED, code=err.code, detail=detail), status
 
+    # A new id for the person who has just signed in; what was there before goes.
+    SIGNED_IN.pop(session.get("sid", ""), None)
+    session.clear()
     sid = secrets.token_urlsafe(24)
     session["sid"] = sid
     SIGNED_IN[sid] = {
@@ -229,18 +252,10 @@ def callback():
         "access_token": result.tokens.access_token,  # what PayGate wants
         "refresh_token": result.tokens.refresh_token,
         "id_token": result.tokens.id_token,  # the logout hint
+        "signed_in_at": time.time(),
     }
     log.info("signed in %s (%s)", result.user.email, result.user.sub)
-    return redirect(result.transaction.return_to or "/")
-
-
-@app.get("/auth/refresh")
-def refresh():
-    state = me()
-    tokens = oidc.refresh(state["refresh_token"])
-    state["access_token"] = tokens.access_token
-    state["refresh_token"] = tokens.refresh_token  # Keycloak rotates it
-    return redirect(url_for("index"))
+    return redirect(result.transaction.return_to or "/")  # always a path of this app
 
 
 @app.get("/auth/logout")
@@ -286,7 +301,6 @@ PAGE = """
   </div>
   <a class=btn href="{{ account }}">Manage my account</a>
   <a class=btn href="{{ plan }}">Manage my plan</a>
-  <a class=btn href="/auth/refresh">Refresh</a>
   <a class=btn href="/auth/logout">Sign out</a>
   <p>Neither of the first two is a screen this app builds.</p>
   <details><summary>The claims this SDK verified</summary><pre>{{ claims|tojson(indent=2) }}</pre></details>

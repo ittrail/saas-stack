@@ -1,10 +1,10 @@
-Guten Tag {{holderName}},
+Guten Tag{{#holderName}} {{holderName}}{{/holderName}},
 
 hiermit bestätigen wir den Eingang Ihrer Kündigung am {{receivedAt}}. Unten
 sehen Sie, was wir erhalten haben.
 
-  Name:            {{holderName}}
-  E-Mail-Adresse:  {{email}}
+{{#holderName}}  Name:            {{holderName}}
+{{/holderName}}  E-Mail-Adresse:  {{email}}
   Eingegangen am:  {{receivedAt}}
   Art:             {{#extraordinary}}Außerordentliche Kündigung{{/extraordinary}}{{^extraordinary}}Ordentliche Kündigung{{/extraordinary}}{{#reason}}
   Begründung:      {{reason}}{{/reason}}
@@ -22,7 +22,10 @@ Abonnements in {{storeName}} verwalten: {{manageUrl}}
 {{/manageUrl}}{{/storeContracts}}{{#notFound}}
 Ihre Kündigung ist bei uns eingegangen und wurde erfasst. Wir prüfen sie und
 antworten Ihnen an {{email}}.
-{{/notFound}}{{#extraordinary}}
+{{^holderName}}
+Diese Adresse wurde auf unserer Kündigungsseite eingegeben. Falls Sie das nicht
+waren, können Sie diese Nachricht ignorieren.
+{{/holderName}}{{/notFound}}{{#extraordinary}}
 Sie haben eine außerordentliche Kündigung{{#reason}} mit der oben genannten Begründung{{/reason}}
 erklärt. Wir prüfen sie und melden uns bei Ihnen. In jedem Fall ist Ihr
 Abonnement spätestens zum Ende der laufenden Vertragslaufzeit gekündigt.

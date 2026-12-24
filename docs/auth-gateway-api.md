@@ -7,6 +7,8 @@ nav_order: 16
 
 **Base URL:** `https://auth-gw.saas-stack.{domain}/api/v1`
 **Auth:** `Authorization: Bearer {app_api_key}` (all management endpoints)
+**Limits:** one address may send 100 requests a minute, and 600 more to the token route,
+which an app's server asks for all its users. Above that the answer is `429 RATE_LIMITED`.
 
 ### 11.1 OIDC Endpoints (Proxied)
 
@@ -46,7 +48,7 @@ These are standard OpenID Connect endpoints. Your SaaS app's OIDC library uses t
 >
 > | With an app's `ssk_` key | With `PLATFORM_ADMIN_KEY` |
 > |---|---|
-> | Create, list, get; update `firstName`/`lastName` and the app's own attributes; send the reset-password mail; **`DELETE` = leave this app** (the marker and the app's attributes go, the sessions only this app held end, the account stays) | Everything, plus: `set-password`, changing `email` (the new address starts unverified and is sent a verification mail) or `emailVerified`, `enable`/`disable`, and **`DELETE` = delete the identity** |
+> | Create (without a password, unverified, enabled), list, get; update `firstName`/`lastName` and the app's own attributes; send the reset-password mail; **`DELETE` = leave this app** (the marker and the app's attributes go, the sessions only this app held end, the account stays) | Everything, plus: creating with a `password`, `emailVerified: true` or `enabled: false`; `set-password`, changing `email` (the new address starts unverified and is sent a verification mail) or `emailVerified`, `enable`/`disable`, and **`DELETE` = delete the identity** (`409 USER_SUSPENDED` for a suspended account, unless the query says `evenIfSuspended=true`) |
 >
 > An app key on one of the platform's operations gets `403 SHARED_IDENTITY`.
 > Every attribute an app reads or writes is **its own**: the stack keeps them
@@ -63,16 +65,22 @@ Create a new user. The user is stamped as a member of **this** app; an
 `app_access_*` key in `attributes` is dropped, never stored — membership of
 another app cannot be granted here.
 
+In shared-realm mode the account belongs to the address's owner, not to the app
+that opened it. So an app's key creates it without a password and unverified; follow
+it with [`reset-password`](#post-apiv1app_idusersuser_idreset-password), and the mail
+lets the person choose a password. The address counts as verified once they confirm it,
+which a realm that requires verified addresses asks for at the first sign-in. `password`,
+`emailVerified: true` and `enabled: false` take `PLATFORM_ADMIN_KEY`; from an app key
+they are `403 SHARED_IDENTITY`.
+
 ```bash
 curl -X POST https://auth-gw.saas-stack.${BASE_DOMAIN}/api/v1/myapp/users \
   -H "Authorization: Bearer ssk_test_xxxxxxxxxxxx" \
   -H "Content-Type: application/json" \
   -d '{
     "email": "max@example.com",
-    "password": "securePassword123!",
     "firstName": "Max",
     "lastName": "Mustermann",
-    "emailVerified": false,
     "attributes": {
       "company": "ACME GmbH",
       "locale": "de-AT"
@@ -203,7 +211,8 @@ curl -X DELETE https://auth-gw.saas-stack.${BASE_DOMAIN}/api/v1/myapp/users/550e
 
 #### `POST /api/v1/{app_id}/users/{user_id}/reset-password`
 
-Send a password reset email to the user.
+Send a password reset email to the user. An app key can have 5 mails an hour sent to one person, counted over all
+apps, and 300 an hour in all; beyond that the answer is `429 MAIL_LIMIT`. `PLATFORM_ADMIN_KEY` is not counted.
 
 ```bash
 curl -X POST https://auth-gw.saas-stack.${BASE_DOMAIN}/api/v1/myapp/users/550e8400.../reset-password \
@@ -533,10 +542,11 @@ curl -X PUT https://auth-gw.saas-stack.${BASE_DOMAIN}/api/v1/myapp/theme \
 > custom properties. `logoUrl` and `faviconUrl` are used only when they are
 > `http(s)://`, a `data:image/…` URI or a root-relative path, and only ever
 > quoted — never spliced into a stylesheet. `customCss` may restyle anything
-> but may not **load** anything: `@import` and every `url(…)` are stripped
-> before it is applied (as are the legacy `expression()`/`behavior` vectors),
-> so a stylesheet an app supplies cannot carry what a user types on the sign-in
-> page anywhere. Put images in `logoUrl`/`faviconUrl`, not in custom CSS.
+> but may not **load** anything: `@import` and every `url(…)`, `src(…)`,
+> `image(…)` and `image-set(…)` are taken out before it is applied, also when
+> they are written with CSS escapes (as are the legacy
+> `expression()`/`behavior` vectors), so a stylesheet an app supplies
+> reaches no address but the `logoUrl` and `faviconUrl` of its own theme. Put images in `logoUrl`/`faviconUrl`, not in custom CSS.
 
 > **The gateway's own pages wear it too.** Between Keycloak's login and the
 > app the person may see two pages the auth-gateway renders itself: the
@@ -635,7 +645,7 @@ curl https://auth-gw.saas-stack.${BASE_DOMAIN}/public/v1/me \
   -H "Authorization: Bearer eyJhbGciOiJSUzI1NiI..."
 ```
 
-**Response `200`:** `{ "data": { ...user... } }` (same user shape as [§ 11.2](#112-user-management)).
+**Response `200`:** `{ "data": { ...user... } }`, the user shape of [§ 11.2](#112-user-management) without `attributes`: any app's token opens this route, and the attributes are the apps' own. An app reads its own with its key ([§ 11.3](#113-user-attributes)).
 
 ---
 

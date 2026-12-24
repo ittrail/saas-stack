@@ -199,7 +199,7 @@ export const createAppSchema = z.object({
         .strict()
         .optional(),
       // A static public client for the app's command-line tool (Git
-      // Credential Manager): loopback redirect or device flow, tokens with
+      // Credential Manager): loopback redirect, device flow where declared, tokens with
       // the app's MCP scopes. Converged; dropping it disables the client
       // (declaring it again re-enables it), and only revoking the app's MCP
       // or renaming the client deletes it.
@@ -212,6 +212,7 @@ export const createAppSchema = z.object({
               message: 'a CLI client id may not be "<appId>-app" or a client the stack or Keycloak manages',
             }),
           displayName: z.string().min(1),
+          deviceFlow: z.boolean().optional(),
         })
         .strict()
         .optional(),

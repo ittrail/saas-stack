@@ -1,7 +1,9 @@
+import crypto from 'node:crypto';
 import { and, eq, inArray } from 'drizzle-orm';
 import { cancellationRequests, entitlementGrants } from '@saas-stack/db';
 import type { PaygateDb } from '@saas-stack/db';
-import type { BillingProvider, Logger } from '@saas-stack/shared';
+import { asciiMailDomain, checkRateLimit, mailAddressSpellings } from '@saas-stack/shared';
+import type { BillingProvider, Logger, RateLimitConfig, RedisClient } from '@saas-stack/shared';
 import type { PaygateConfig } from '../config.js';
 import type { SubscriptionService } from './subscription-service.js';
 import type { NotificationService } from './notification-service.js';
@@ -29,7 +31,11 @@ import { storeDisplayName, storeManageUrl } from './store-links.js';
  *      the store, so the mail says where;
  *   4. the confirmation goes to the address that was typed, in the language of
  *      the page — whatever was found, so the page itself never has to say
- *      whether an account exists;
+ *      whether an account exists. An address no account of the app has gets
+ *      the stack's own fixed text without the name and the reason that were
+ *      typed in, and only a few times a day: the page is public, and such a
+ *      mail reaches somebody who may never have heard of the app. The record
+ *      and the operator's note always hold everything;
  *   5. the operator is told whenever a person has to look: nothing was found,
  *      the cancellation is extraordinary (a reason to review), a store is
  *      involved, or the provider refused.
@@ -43,6 +49,11 @@ import { storeDisplayName, storeManageUrl } from './store-links.js';
  * owner at once, and until the term ends they keep the plan with one click on
  * the plan page (the mail links it).
  */
+
+const A_DAY = 86_400;
+/** Confirmations to addresses no account has, per address and per app. */
+const MAILS_PER_ADDRESS: RateLimitConfig = { keyPrefix: 'cancellation-mail:to', maxRequests: 3, windowSeconds: A_DAY };
+const MAILS_PER_APP: RateLimitConfig = { keyPrefix: 'cancellation-mail:app', maxRequests: 100, windowSeconds: A_DAY };
 
 export interface CancellationInput {
   name: string;
@@ -75,7 +86,14 @@ export class GatewayAccountDirectory implements AccountDirectory {
   ) {}
 
   async findByEmail(appId: string, email: string): Promise<{ userId: string } | null> {
-    const wanted = email.trim().toLowerCase();
+    for (const spelling of mailAddressSpellings(email)) {
+      const hit = await this.findExactly(appId, spelling);
+      if (hit) return hit;
+    }
+    return null;
+  }
+
+  private async findExactly(appId: string, wanted: string): Promise<{ userId: string } | null> {
     const url = `${this.gatewayUrl}/api/v1/${encodeURIComponent(appId)}/users?email=${encodeURIComponent(wanted)}&perPage=20`;
     const res = await fetch(url, { headers: { Authorization: `Bearer ${this.platformKey}` } });
     if (!res.ok) {
@@ -98,6 +116,7 @@ export class CancellationService {
     private readonly directory: AccountDirectory,
     private readonly config: Pick<PaygateConfig, 'PORTAL_PUBLIC_URL' | 'BRAND_EMAIL'> & { CANCELLATION_NOTIFY_EMAIL?: string },
     private readonly logger: Logger,
+    private readonly redis: RedisClient,
   ) {}
 
   async cancel(appId: string, input: CancellationInput, now: Date = new Date()): Promise<CancellationResult> {
@@ -176,20 +195,24 @@ export class CancellationService {
     // The confirmation, to the address that was typed, at once. `userId` is
     // the account's when there is one; otherwise the request's own id stands
     // in, because a mail must be keyed to someone and nobody else exists.
-    await this.notifications.notify({
+    const known = userId !== null;
+    const name = known ? input.name.trim() : '';
+    const written = known || (await this.mayWriteToStranger(appId, email));
+    if (written) await this.notifications.notify({
       key: 'subscription.cancellation_received',
       appId,
       userId: userId ?? row.id,
       dedupeKey: `cancellation_${row.id}`,
-      recipient: { name: input.name.trim(), email },
+      recipient: { name, email },
+      ...(known ? {} : { toStranger: true }),
       locale: input.locale,
       vars: {
-        holderName: input.name.trim(),
+        holderName: name,
         email,
         receivedAtIso: now.toISOString(),
         receivedAt: now.toISOString(),
         extraordinary: input.kind === 'extraordinary',
-        reason: input.reason?.trim() ?? '',
+        reason: known ? input.reason?.trim() ?? '' : '',
         contracts: contracts.map((c) => ({ planName: c.planName, endsAt: c.endsAtIso ?? '', endsAtIso: c.endsAtIso ?? undefined })),
         storeContracts: storeContracts.map(({ planName, storeName, manageUrl }) => ({ planName, storeName, manageUrl })),
         notFound: contracts.length === 0 && storeContracts.length === 0,
@@ -200,16 +223,33 @@ export class CancellationService {
     });
 
     if (outcome !== 'cancelled' && outcome !== 'already_cancelled' || input.kind === 'extraordinary' || storeContracts.length > 0) {
-      await this.notifyOperator(appId, row.id, now, input, outcome, contracts.length, storeContracts.length, error);
+      await this.notifyOperator(appId, row.id, now, input, outcome, contracts.length, storeContracts.length, known, written, error);
     }
 
     this.logger.info({ appId, requestId: row.id, outcome, kind: input.kind, contracts: contracts.length, storeContracts: storeContracts.length }, 'Cancellation received');
     return { id: row.id, receivedAt: now.toISOString(), outcome };
   }
 
+  /**
+   * Whether an address no account has gets another confirmation today. While
+   * nothing can be counted it does: a missing confirmation is the worse error.
+   */
+  private async mayWriteToStranger(appId: string, email: string): Promise<boolean> {
+    const address = crypto.createHash('sha256').update(asciiMailDomain(email).toLowerCase()).digest('hex');
+    try {
+      const allowed = (await checkRateLimit(this.redis, MAILS_PER_ADDRESS, address)).allowed
+        && (await checkRateLimit(this.redis, MAILS_PER_APP, appId)).allowed;
+      if (!allowed) this.logger.warn({ appId }, 'A cancellation for an address without an account is recorded; no further confirmation goes to it today');
+      return allowed;
+    } catch (err) {
+      this.logger.error({ err, appId }, 'The confirmations of cancellations cannot be counted (Redis down?)');
+      return true;
+    }
+  }
+
   private async notifyOperator(
     appId: string, requestId: string, now: Date, input: CancellationInput,
-    outcome: CancellationOutcome, contracts: number, storeContracts: number, error?: string,
+    outcome: CancellationOutcome, contracts: number, storeContracts: number, known: boolean, written: boolean, error?: string,
   ): Promise<void> {
     const to = this.config.CANCELLATION_NOTIFY_EMAIL || this.config.BRAND_EMAIL;
     if (!to) {
@@ -235,7 +275,11 @@ export class CancellationService {
       `Contract:   ${input.contractRef ?? ''}`,
       `Outcome:    ${outcome} (${contracts} Stripe subscription(s) cancelled to the end of the term, ${storeContracts} store subscription(s))`,
       '',
-      'The customer has been sent the confirmation already.',
+      known
+        ? 'The customer has been sent the confirmation already.'
+        : written
+          ? 'No account has this address. It has been sent a confirmation of receipt that repeats neither the name nor the reason.'
+          : 'No account has this address, and it has not been written to: the confirmations to such addresses are used up for today.',
     ].join('\n');
     await this.notifications.notifyOperator(to, `[${appId}] Cancellation needs a look: ${outcome}`, text);
   }

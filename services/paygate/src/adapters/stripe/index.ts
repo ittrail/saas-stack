@@ -25,6 +25,7 @@ import { ProviderError } from '@saas-stack/shared';
 import type { Logger } from '@saas-stack/shared';
 import type { OrgInput, ProviderInvoice } from '../../services/org-invoices.js';
 import { unusedRefundAmount } from '../../services/one-time-switch.js';
+import { apiPath } from '../api-path.js';
 import {
   BUILTIN_TERMS_ACCEPTANCE,
   BUILTIN_WITHDRAWAL_WAIVER,
@@ -179,7 +180,8 @@ export class StripeAdapter implements BillingProvider {
     this.logger = logger;
   }
 
-  private async request<T>(method: string, path: string, body?: Record<string, unknown>): Promise<T> {
+  /** `idempotencyKey`: Stripe answers a repeated request with the first one's result instead of doing it again. */
+  private async request<T>(method: string, path: string, body?: Record<string, unknown>, idempotencyKey?: string): Promise<T> {
     const url = `${this.baseUrl}${path}`;
     const headers: Record<string, string> = {
       'Authorization': `Bearer ${this.secretKey}`,
@@ -191,6 +193,7 @@ export class StripeAdapter implements BillingProvider {
       // and no error. An upgrade is now a deliberate edit here, tested, not
       // something that happens to a running stack overnight.
       'Stripe-Version': STRIPE_API_VERSION,
+      ...(idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : {}),
     };
 
     this.logger.debug({ method, path }, 'Stripe API request');
@@ -207,6 +210,10 @@ export class StripeAdapter implements BillingProvider {
     if (!response.ok) {
       const errorBody = await response.text();
       this.logger.error({ method, path, status: response.status, errorBody }, 'Stripe API error');
+      // 402: the payment was refused. Stripe words the reason for the customer.
+      if (response.status === 402) {
+        throw new ProviderError('stripe', stripeErrorMessage(errorBody) ?? 'The payment was refused', 402);
+      }
       throw new ProviderError('stripe', `API error ${response.status}: ${errorBody}`, response.status >= 500 ? 502 : 400);
     }
 
@@ -257,12 +264,12 @@ export class StripeAdapter implements BillingProvider {
     // An empty value unsets it on Stripe's side.
     if (data.statementDescriptor !== undefined) body.statement_descriptor = data.statementDescriptor ?? '';
 
-    const stripeProduct = await this.request<StripeProduct>('POST', `/products/${productId}`, body);
+    const stripeProduct = await this.request<StripeProduct>('POST', apiPath`/products/${productId}`, body);
     return this.mapProduct(stripeProduct);
   }
 
   async getProduct(productId: string): Promise<ProductResult> {
-    const stripeProduct = await this.request<StripeProduct>('GET', `/products/${productId}`);
+    const stripeProduct = await this.request<StripeProduct>('GET', apiPath`/products/${productId}`);
     return this.mapProduct(stripeProduct);
   }
 
@@ -272,7 +279,7 @@ export class StripeAdapter implements BillingProvider {
   }
 
   async archiveProduct(productId: string): Promise<void> {
-    await this.request('POST', `/products/${productId}`, { active: 'false' });
+    await this.request('POST', apiPath`/products/${productId}`, { active: 'false' });
   }
 
   // ---- Prices ----
@@ -304,17 +311,17 @@ export class StripeAdapter implements BillingProvider {
     const body: Record<string, unknown> = {};
     if (data.metadata !== undefined) body.metadata = data.metadata;
     // Stripe prices are mostly immutable; only metadata/active can be updated
-    const stripePrice = await this.request<StripePrice>('POST', `/prices/${priceId}`, body);
+    const stripePrice = await this.request<StripePrice>('POST', apiPath`/prices/${priceId}`, body);
     return this.mapPrice(stripePrice);
   }
 
   async listPrices(productId: string): Promise<PriceResult[]> {
-    const result = await this.request<{ data: StripePrice[] }>('GET', `/prices?product=${productId}&limit=100&active=true`);
+    const result = await this.request<{ data: StripePrice[] }>('GET', apiPath`/prices?product=${productId}&limit=100&active=true`);
     return result.data.map((p) => this.mapPrice(p));
   }
 
   async archivePrice(priceId: string): Promise<void> {
-    await this.request('POST', `/prices/${priceId}`, { active: 'false' });
+    await this.request('POST', apiPath`/prices/${priceId}`, { active: 'false' });
   }
 
   // ---- Checkout ----
@@ -471,8 +478,17 @@ export class StripeAdapter implements BillingProvider {
   // ---- Subscriptions ----
 
   async getSubscription(subscriptionId: string): Promise<SubscriptionResult> {
-    const stripeSub = await this.request<StripeSubscription>('GET', `/subscriptions/${subscriptionId}?expand[]=items.data.price.product`);
+    const stripeSub = await this.request<StripeSubscription>('GET', apiPath`/subscriptions/${subscriptionId}?expand[]=items.data.price.product`);
     return this.mapSubscription(stripeSub);
+  }
+
+  async readSubscription(subscriptionId: string): Promise<NormalizedSubscriptionData | null> {
+    try {
+      return this.normalizeSubscriptionData(await this.request<Record<string, unknown>>('GET', apiPath`/subscriptions/${subscriptionId}`));
+    } catch (err) {
+      if (err instanceof ProviderError && err.message.includes('API error 404')) return null;
+      throw err;
+    }
   }
 
   async cancelSubscription(
@@ -485,13 +501,13 @@ export class StripeAdapter implements BillingProvider {
       // final invoice now, which lands on the customer's balance.
       const stripeSub = await this.request<StripeSubscription>(
         'DELETE',
-        `/subscriptions/${subscriptionId}`,
+        apiPath`/subscriptions/${subscriptionId}`,
         opts.prorate ? { prorate: 'true', invoice_now: 'true' } : undefined,
       );
       return this.mapSubscription(stripeSub);
     }
     // Cancel at period end
-    const stripeSub = await this.request<StripeSubscription>('POST', `/subscriptions/${subscriptionId}`, {
+    const stripeSub = await this.request<StripeSubscription>('POST', apiPath`/subscriptions/${subscriptionId}`, {
       cancel_at_period_end: 'true',
     });
     return this.mapSubscription(stripeSub);
@@ -500,7 +516,7 @@ export class StripeAdapter implements BillingProvider {
   async subscriptionNoticeFacts(subscriptionId: string): Promise<{ country: string | null; startDate: string; currentPeriodStart: string; currentPeriodEnd: string }> {
     const s = await this.request<StripeSubscription & { start_date?: number; customer: string | StripeCustomer }>(
       'GET',
-      `/subscriptions/${subscriptionId}?expand[]=customer`,
+      apiPath`/subscriptions/${subscriptionId}?expand[]=customer`,
     );
     const period = subscriptionPeriod(s);
     const customer = typeof s.customer === 'object' ? (s.customer as StripeCustomer) : null;
@@ -516,7 +532,7 @@ export class StripeAdapter implements BillingProvider {
   async cancelSubscriptionAt(subscriptionId: string, at: Date): Promise<SubscriptionResult> {
     // No proration from Stripe: the stack refunds the unused rest itself when
     // the subscription ends, to the card, not as a balance.
-    const stripeSub = await this.request<StripeSubscription>('POST', `/subscriptions/${subscriptionId}`, {
+    const stripeSub = await this.request<StripeSubscription>('POST', apiPath`/subscriptions/${subscriptionId}`, {
       cancel_at: String(Math.floor(at.getTime() / 1000)),
       proration_behavior: 'none',
     });
@@ -524,7 +540,7 @@ export class StripeAdapter implements BillingProvider {
   }
 
   async clearScheduledCancel(subscriptionId: string): Promise<SubscriptionResult> {
-    const stripeSub = await this.request<StripeSubscription>('POST', `/subscriptions/${subscriptionId}`, {
+    const stripeSub = await this.request<StripeSubscription>('POST', apiPath`/subscriptions/${subscriptionId}`, {
       cancel_at: '',
       cancel_at_period_end: 'false',
     });
@@ -535,7 +551,7 @@ export class StripeAdapter implements BillingProvider {
   private async lastPaidInvoice(subscriptionId: string) {
     const s = await this.request<{ latest_invoice?: { id: string; amount_paid?: number; currency?: string; payments?: { data?: Array<{ payment?: { payment_intent?: string | { id: string } } }> } } | null }>(
       'GET',
-      `/subscriptions/${subscriptionId}?expand[]=latest_invoice.payments`,
+      apiPath`/subscriptions/${subscriptionId}?expand[]=latest_invoice.payments`,
     );
     const invoice = s.latest_invoice;
     const pi = invoice?.payments?.data?.[0]?.payment?.payment_intent;
@@ -563,7 +579,7 @@ export class StripeAdapter implements BillingProvider {
       amount: String(amount),
       reason: 'requested_by_customer',
       metadata: { stack_reason: reason.slice(0, 450), invoice: invoice.id },
-    });
+    }, `unused-term-${subscriptionId}-${invoice.id}`);
     return { amount, currency: (invoice.currency ?? 'eur').toUpperCase() };
   }
 
@@ -639,8 +655,8 @@ export class StripeAdapter implements BillingProvider {
         tax_behavior: this.taxBehavior,
       });
     }
-    await this.request('POST', `/invoices/${invoice.id}/finalize`, {});
-    await this.request('POST', `/invoices/${invoice.id}/send`, {});
+    await this.request('POST', apiPath`/invoices/${invoice.id}/finalize`, {});
+    await this.request('POST', apiPath`/invoices/${invoice.id}/send`, {});
     return this.getOrganisationInvoice(invoice.id);
   }
 
@@ -654,7 +670,7 @@ export class StripeAdapter implements BillingProvider {
     try {
       const out = await this.request<{ bank_transfer?: { financial_addresses?: Array<{ type?: string; iban?: { iban?: string; bic?: string; account_holder_name?: string } }> } }>(
         'POST',
-        `/customers/${encodeURIComponent(customerId)}/funding_instructions`,
+        apiPath`/customers/${customerId}/funding_instructions`,
         { currency: 'eur', funding_type: 'bank_transfer', bank_transfer: { type: 'eu_bank_transfer', eu_bank_transfer: { country: bankTransferCountry(buyerCountry) } } },
       );
       const iban = out.bank_transfer?.financial_addresses?.find((a) => a.type === 'iban' && a.iban?.iban)?.iban;
@@ -675,7 +691,7 @@ export class StripeAdapter implements BillingProvider {
       lines?: { data?: Array<{ description?: string | null; quantity?: number | null; amount?: number;
         taxes?: Array<{ amount?: number; taxable_amount?: number; taxability_reason?: string | null }>;
         tax_amounts?: Array<{ amount?: number; taxable_amount?: number; taxability_reason?: string | null; inclusive?: boolean }> }> };
-    }>('GET', `/invoices/${invoiceId}`);
+    }>('GET', apiPath`/invoices/${invoiceId}`);
     const customerId = typeof inv.customer === 'string' ? inv.customer : inv.customer?.id ?? null;
     return {
       id: inv.id,
@@ -715,24 +731,70 @@ export class StripeAdapter implements BillingProvider {
   }
 
   async revertCancelSubscription(subscriptionId: string): Promise<SubscriptionResult> {
-    const stripeSub = await this.request<StripeSubscription>('POST', `/subscriptions/${subscriptionId}`, {
+    const stripeSub = await this.request<StripeSubscription>('POST', apiPath`/subscriptions/${subscriptionId}`, {
       cancel_at_period_end: 'false',
     });
     return this.mapSubscription(stripeSub);
   }
 
   async pauseSubscription(subscriptionId: string): Promise<SubscriptionResult> {
-    const stripeSub = await this.request<StripeSubscription>('POST', `/subscriptions/${subscriptionId}`, {
+    const stripeSub = await this.request<StripeSubscription>('POST', apiPath`/subscriptions/${subscriptionId}`, {
       'pause_collection[behavior]': 'void',
     });
     return this.mapSubscription(stripeSub);
   }
 
+  /**
+   * Collect payments again.
+   *
+   * While the collection was paused the billing periods went on and Stripe
+   * voided their invoices ("no record of charges is created for these
+   * periods"), and it does not raise them again on resume. If the running
+   * period is one of those, nobody paid for it: a new period starts now, and
+   * its invoice is paid in the same call or the call fails and nothing changes
+   * (`error_if_incomplete`: "the subscription update does not go into
+   * effect"). No proration: there is no paid time to give back. A period paid
+   * for before the pause just goes on.
+   *
+   * A bank debit takes days: the new invoice stays open while its payment is
+   * processing. That is a charge under way, and pausing again would not stop
+   * it. If it fails in the end, Stripe reports the subscription past due, as
+   * after any renewal.
+   */
   async resumeSubscription(subscriptionId: string): Promise<SubscriptionResult> {
-    const stripeSub = await this.request<StripeSubscription>('POST', `/subscriptions/${subscriptionId}`, {
-      'pause_collection': '',
+    const path = apiPath`/subscriptions/${subscriptionId}`;
+    const current = await this.request<StripeSubscription>('GET', `${path}?expand[]=latest_invoice`);
+    const last = latestInvoice(current);
+
+    if (last?.status !== 'void' && last?.status !== 'uncollectible') {
+      return this.mapSubscription(await this.request<StripeSubscription>('POST', path, { pause_collection: '' }));
+    }
+
+    const resumed = await this.request<StripeSubscription>('POST', path, {
+      pause_collection: '',
+      billing_cycle_anchor: 'now',
+      proration_behavior: 'none',
+      payment_behavior: 'error_if_incomplete',
+      expand: ['latest_invoice'],
     });
-    return this.mapSubscription(stripeSub);
+    const invoice = latestInvoice(resumed);
+    const charged = invoice && invoice.id !== last.id
+      && (invoice.status === 'paid' || (invoice.status === 'open' && await this.isBeingPaid(invoice.id)));
+    if (!charged) {
+      // Resumed, but the period was not charged. Put the pause back rather
+      // than give away a period nobody paid for.
+      this.logger.error({ subscriptionId, invoiceId: invoice?.id, invoiceStatus: invoice?.status }, 'Stripe resumed a subscription without a paid invoice for the new period; pausing it again');
+      await this.pauseSubscription(subscriptionId);
+      throw new ProviderError('stripe', 'The new billing period was not paid; the subscription stays paused', 402);
+    }
+    return this.mapSubscription(resumed);
+  }
+
+  /** Whether a payment of this invoice is on its way: the bank has it and has not answered yet. */
+  private async isBeingPaid(invoiceId: string): Promise<boolean> {
+    const query = new URLSearchParams({ invoice: invoiceId, 'expand[]': 'data.payment.payment_intent' });
+    const payments = await this.request<{ data?: Array<{ payment?: { payment_intent?: string | { status?: string } | null } | null }> }>('GET', `/invoice_payments?${query.toString()}`);
+    return (payments.data ?? []).some(({ payment }) => typeof payment?.payment_intent === 'object' && payment.payment_intent?.status === 'processing');
   }
 
   /**
@@ -761,17 +823,21 @@ export class StripeAdapter implements BillingProvider {
     options: UpdateSubscriptionOptions = {},
   ): Promise<SubscriptionResult> {
     // Get current subscription to find the item ID
-    const current = await this.request<StripeSubscription>('GET', `/subscriptions/${subscriptionId}`);
+    const current = await this.request<StripeSubscription>('GET', apiPath`/subscriptions/${subscriptionId}`);
     const itemId = current.items?.data?.[0]?.id;
 
     if (!itemId) {
       throw new ProviderError('stripe', 'No subscription item found to update', 400);
     }
 
-    const stripeSub = await this.request<StripeSubscription>('POST', `/subscriptions/${subscriptionId}`, {
+    const stripeSub = await this.request<StripeSubscription>('POST', apiPath`/subscriptions/${subscriptionId}`, {
       'items[0][id]': itemId,
       'items[0][price]': newPriceId,
       proration_behavior: STRIPE_PRORATION[options.proration ?? 'prorated_immediately'],
+      // The change is made only if what it invoices is paid. Stripe's default
+      // (`allow_incomplete`) makes the change and leaves the subscription past
+      // due when the card is declined.
+      payment_behavior: 'error_if_incomplete',
       ...(options.prorationDate ? { proration_date: String(options.prorationDate) } : {}),
     });
     return this.mapSubscription(stripeSub);
@@ -789,7 +855,7 @@ export class StripeAdapter implements BillingProvider {
     newPriceId: string,
     opts: { prorationDate?: number } = {},
   ): Promise<SubscriptionChangePreview> {
-    const current = await this.request<StripeSubscription>('GET', `/subscriptions/${subscriptionId}`);
+    const current = await this.request<StripeSubscription>('GET', apiPath`/subscriptions/${subscriptionId}`);
     const itemId = current.items?.data?.[0]?.id;
     if (!itemId) {
       throw new ProviderError('stripe', 'No subscription item found to preview a change of', 400);
@@ -847,7 +913,7 @@ export class StripeAdapter implements BillingProvider {
     const wantLocale = opts.locale ? stripeDocumentLocale(opts.locale) : undefined;
     const needFooter = Boolean(this.invoiceFooter) && !this.footeredCustomers.has(customerId);
     if (!needFooter && !wantLocale) return;
-    const customer = await this.request<StripeCustomer>('GET', `/customers/${customerId}`);
+    const customer = await this.request<StripeCustomer>('GET', apiPath`/customers/${customerId}`);
     const update: Record<string, unknown> = {};
     if (needFooter && !customer.invoice_settings?.footer) {
       update.invoice_settings = { footer: this.invoiceFooter };
@@ -859,7 +925,7 @@ export class StripeAdapter implements BillingProvider {
       update.preferred_locales = [wantLocale];
     }
     if (Object.keys(update).length > 0) {
-      await this.request('POST', `/customers/${customerId}`, update);
+      await this.request('POST', apiPath`/customers/${customerId}`, update);
       this.logger.info({ customerId, footer: Boolean(update.invoice_settings), locale: wantLocale }, 'Put the legal invoice footer / language on a Stripe customer');
     }
     if (needFooter) this.footeredCustomers.add(customerId);
@@ -869,7 +935,7 @@ export class StripeAdapter implements BillingProvider {
   private async setPreferredLocale(customerId: string, tag: string): Promise<void> {
     const locale = stripeDocumentLocale(tag);
     if (!locale) return;
-    await this.request('POST', `/customers/${customerId}`, { preferred_locales: [locale] });
+    await this.request('POST', apiPath`/customers/${customerId}`, { preferred_locales: [locale] });
   }
 
   /**
@@ -906,7 +972,7 @@ export class StripeAdapter implements BillingProvider {
   }
 
   async getCustomer(customerId: string): Promise<CustomerResult> {
-    const stripeCustomer = await this.request<StripeCustomer>('GET', `/customers/${customerId}`);
+    const stripeCustomer = await this.request<StripeCustomer>('GET', apiPath`/customers/${customerId}`);
     return this.mapCustomer(stripeCustomer);
   }
 
@@ -917,7 +983,7 @@ export class StripeAdapter implements BillingProvider {
    * so does the stack (`financial_transactions`; see `routes/gdpr.ts`).
    */
   async deleteCustomer(customerId: string): Promise<void> {
-    await this.request<{ id: string; deleted: boolean }>('DELETE', `/customers/${customerId}`);
+    await this.request<{ id: string; deleted: boolean }>('DELETE', apiPath`/customers/${customerId}`);
     this.footeredCustomers.delete(customerId);
   }
 
@@ -927,7 +993,7 @@ export class StripeAdapter implements BillingProvider {
     if (data.email !== undefined) body.email = data.email;
     if (data.metadata !== undefined) body.metadata = data.metadata;
 
-    const stripeCustomer = await this.request<StripeCustomer>('POST', `/customers/${customerId}`, body);
+    const stripeCustomer = await this.request<StripeCustomer>('POST', apiPath`/customers/${customerId}`, body);
     return this.mapCustomer(stripeCustomer);
   }
 
@@ -952,7 +1018,7 @@ export class StripeAdapter implements BillingProvider {
   // ---- Invoices ----
 
   async getTransactionInvoiceUrl(transactionId: string): Promise<string> {
-    const invoice = await this.request<StripeInvoice>('GET', `/invoices/${transactionId}`);
+    const invoice = await this.request<StripeInvoice>('GET', apiPath`/invoices/${transactionId}`);
     return invoice.hosted_invoice_url ?? invoice.invoice_pdf ?? '';
   }
 
@@ -1053,20 +1119,6 @@ export class StripeAdapter implements BillingProvider {
       return 'org_invoice.updated';
     }
 
-    // Handle subscription.updated: detect pause/resume from pause_collection changes
-    if (stripeEvent === 'customer.subscription.updated' && obj) {
-      const pauseCollection = obj.pause_collection as { behavior?: string } | null;
-      const previousAttributes = (obj as { previous_attributes?: Record<string, unknown> }).previous_attributes;
-
-      if (previousAttributes && 'pause_collection' in previousAttributes) {
-        // pause_collection changed
-        if (pauseCollection && pauseCollection.behavior) {
-          return 'subscription.paused';
-        }
-        return 'subscription.resumed';
-      }
-    }
-
     const eventMap: Record<string, WebhookEventType> = {
       'customer.subscription.created': 'subscription.created',
       'customer.subscription.updated': 'subscription.updated',
@@ -1106,11 +1158,12 @@ export class StripeAdapter implements BillingProvider {
    * A `charge` carries the checkout metadata only for a one-time payment
    * (`payment_intent_data.metadata` is copied onto it). A subscription
    * charge carries none: its app, user and subscription live on the invoice
-   * it paid, under `parent.subscription_details` since basil. So the charge's
-   * invoice is fetched and its metadata merged in — the charge's own wins —
-   * and the customer id is passed through as the last resort for the handler
-   * to map to a subscription row. One extra API call per refund, which is
-   * rare, against a webhook that would otherwise be dropped on the floor.
+   * it paid, under `parent.subscription_details` since basil. That version
+   * also took `invoice` off the charge: which invoice a payment settled is an
+   * object of its own (`/invoice_payments`). So the invoice is looked up and
+   * its metadata merged in — the charge's own wins — and the customer id is
+   * passed through as the last resort for the handler to map to a row. A
+   * lookup that fails fails the delivery, so that Stripe sends it again.
    */
   private async chargeContext(charge: StripeCharge): Promise<{
     metadata: Record<string, string>;
@@ -1120,17 +1173,13 @@ export class StripeAdapter implements BillingProvider {
   }> {
     let metadata: Record<string, string> = { ...(charge.metadata ?? {}) };
     let subscriptionId: string | undefined;
-    const invoiceId = typeof charge.invoice === 'string' ? charge.invoice : charge.invoice?.id;
+    const invoiceId = idOf(charge.invoice) ?? (await this.invoicePaidBy(charge));
 
     if (invoiceId) {
-      try {
-        const invoice = await this.request<StripeInvoice>('GET', `/invoices/${invoiceId}`);
-        const details = invoice.parent?.subscription_details;
-        metadata = { ...(invoice.metadata ?? {}), ...(details?.metadata ?? {}), ...metadata };
-        subscriptionId = details?.subscription ?? undefined;
-      } catch (err) {
-        this.logger.warn({ err, chargeId: charge.id, invoiceId }, 'Could not read the invoice behind a refunded or disputed charge');
-      }
+      const invoice = await this.request<StripeInvoice>('GET', apiPath`/invoices/${invoiceId}`);
+      const details = invoice.parent?.subscription_details;
+      metadata = { ...(invoice.metadata ?? {}), ...(details?.metadata ?? {}), ...metadata };
+      subscriptionId = details?.subscription ?? undefined;
     }
 
     return {
@@ -1141,6 +1190,16 @@ export class StripeAdapter implements BillingProvider {
       // for anything that had one, the charge otherwise.
       transactionId: invoiceId ?? charge.id,
     };
+  }
+
+  /** The invoice a charge settled, or undefined: a payment without one has none. */
+  private async invoicePaidBy(charge: StripeCharge): Promise<string | undefined> {
+    const paymentIntent = idOf(charge.payment_intent);
+    // The checkout's metadata on the charge itself says all there is to know.
+    if (!paymentIntent || charge.metadata?.app_id) return undefined;
+    const query = new URLSearchParams({ 'payment[type]': 'payment_intent', 'payment[payment_intent]': paymentIntent, limit: '1' });
+    const payments = await this.request<{ data?: Array<{ invoice?: string | { id: string } | null }> }>('GET', `/invoice_payments?${query.toString()}`);
+    return idOf(payments.data?.[0]?.invoice);
   }
 
   private async normalizeRefund(charge: StripeCharge): Promise<NormalizedPaymentData> {
@@ -1162,11 +1221,7 @@ export class StripeAdapter implements BillingProvider {
     const chargeId = typeof dispute.charge === 'string' ? dispute.charge : dispute.charge?.id;
     let charge: StripeCharge = typeof dispute.charge === 'object' && dispute.charge ? dispute.charge : { id: chargeId ?? '' };
     if (chargeId && typeof dispute.charge !== 'object') {
-      try {
-        charge = await this.request<StripeCharge>('GET', `/charges/${chargeId}`);
-      } catch (err) {
-        this.logger.warn({ err, chargeId, disputeId: dispute.id }, 'Could not read the charge behind a dispute');
-      }
+      charge = await this.request<StripeCharge>('GET', apiPath`/charges/${chargeId}`);
     }
     const ctx = await this.chargeContext(charge);
     return {
@@ -1205,7 +1260,7 @@ export class StripeAdapter implements BillingProvider {
     return {
       subscriptionId: d.id,
       customerId: typeof d.customer === 'string' ? d.customer : (d.customer as { id: string })?.id ?? '',
-      status: d.status ?? 'active',
+      status: collectionPaused(d) ? 'paused' : (d.status ?? 'active'),
       billingCycle,
       items,
       currentPeriodStart: period.start ? new Date(period.start * 1000).toISOString() : undefined,
@@ -1255,15 +1310,15 @@ export class StripeAdapter implements BillingProvider {
     const inv = data as unknown as StripeInvoice;
     const details = inv.parent?.subscription_details;
     const metadata: Record<string, string> = { ...(inv.metadata ?? {}), ...(details?.metadata ?? {}) };
-    // The period the invoice BILLS: its lines that are not prorations. A plan
+    // The period the invoice BILLS: the subscription's own lines that are not
+    // prorations. An item somebody adds to the invoice by hand has a period of
+    // its own, usually a moment, which is no billing period. A plan
     // change's invoice (`subscription_update`) also carries the credit for the
     // old price's unused time, and that line runs to the OLD period end. Taken
     // with the rest, it put a year-long Plus period on a monthly Alles row
     // (2026-10-25). An invoice of prorations only bills no period of its own;
     // the subscription event carries it.
-    const lines = (inv.lines?.data ?? []).filter((l) => !(
-      l.parent?.subscription_item_details?.proration || l.parent?.invoice_item_details?.proration
-    ));
+    const lines = (inv.lines?.data ?? []).filter((l) => l.parent?.subscription_item_details && !l.parent.subscription_item_details.proration);
     const starts = lines.map((l) => l.period?.start).filter((n): n is number => typeof n === 'number');
     const ends = lines.map((l) => l.period?.end).filter((n): n is number => typeof n === 'number');
     const amount = eventType === 'payment.failed' ? (inv.amount_due ?? 0) : (inv.amount_paid ?? 0);
@@ -1278,6 +1333,7 @@ export class StripeAdapter implements BillingProvider {
       metadata,
       periodStart: starts.length ? new Date(Math.min(...starts) * 1000).toISOString() : undefined,
       periodEnd: ends.length ? new Date(Math.max(...ends) * 1000).toISOString() : undefined,
+      billedProductId: lines.map((l) => l.pricing?.price_details?.product).find(Boolean),
       billingReason: inv.billing_reason,
     };
   }
@@ -1319,15 +1375,13 @@ export class StripeAdapter implements BillingProvider {
       canceled: 'cancelled',
       past_due: 'past_due',
       trialing: 'trialing',
-      incomplete: 'past_due',
+      incomplete: 'incomplete',
       incomplete_expired: 'cancelled',
-      unpaid: 'past_due',
+      unpaid: 'unpaid',
       paused: 'paused',
     };
 
-    // Check for pause_collection
-    const isPaused = s.pause_collection && s.pause_collection.behavior;
-    const status = isPaused ? 'paused' : (statusMap[s.status ?? 'active'] ?? 'active');
+    const status = collectionPaused(s) ? 'paused' : (statusMap[s.status ?? 'active'] ?? 'active');
 
     const period = subscriptionPeriod(s);
 
@@ -1358,6 +1412,21 @@ export class StripeAdapter implements BillingProvider {
       metadata: c.metadata ?? undefined,
       createdAt: new Date(c.created * 1000).toISOString(),
     };
+  }
+}
+
+/** The id of a reference Stripe sends as an id or, when expanded, as the object. */
+function idOf(ref: string | { id: string } | null | undefined): string | undefined {
+  return (typeof ref === 'string' ? ref : ref?.id) || undefined;
+}
+
+/** `error.message` of an error answer: the sentence Stripe means for people. */
+function stripeErrorMessage(body: string): string | null {
+  try {
+    const message = (JSON.parse(body) as { error?: { message?: unknown } }).error?.message;
+    return typeof message === 'string' && message ? message : null;
+  } catch {
+    return null;
   }
 }
 
@@ -1403,6 +1472,24 @@ function subscriptionPeriod(s: StripeSubscription): { start?: number; end?: numb
   };
 }
 
+/**
+ * Whether the subscription's payment collection is paused.
+ *
+ * Stripe leaves `status` alone when it is: "the subscription status will be
+ * unchanged and will not be updated to `paused`" (API reference, update a
+ * subscription, `pause_collection`). So the field is read on every object the
+ * adapter is handed, whatever caused the event; an ended subscription may
+ * still carry it and is ended all the same.
+ */
+function collectionPaused(s: StripeSubscription): boolean {
+  return Boolean(s.pause_collection?.behavior) && s.status !== 'canceled' && s.status !== 'incomplete_expired';
+}
+
+/** The subscription's latest invoice, when it was expanded. */
+function latestInvoice(s: StripeSubscription): { id: string; status?: string } | null {
+  return s.latest_invoice && typeof s.latest_invoice === 'object' ? s.latest_invoice : null;
+}
+
 interface StripeCheckoutSession {
   id: string;
   url?: string;
@@ -1424,6 +1511,8 @@ interface StripeSubscription {
   cancel_at_period_end?: boolean;
   cancel_at?: number | null;
   pause_collection?: { behavior?: string } | null;
+  /** The id, or the object with `expand[]=latest_invoice`. */
+  latest_invoice?: string | { id: string; status?: string } | null;
   items?: {
     data: Array<{
       id: string;
@@ -1507,7 +1596,9 @@ interface StripeCharge {
   refunded?: boolean;
   currency?: string;
   customer?: string | { id: string } | null;
+  /** Only on webhook endpoints pinned to a version before 2025-03-31.basil. */
   invoice?: string | { id: string } | null;
+  payment_intent?: string | { id: string } | null;
   metadata?: Record<string, string>;
 }
 

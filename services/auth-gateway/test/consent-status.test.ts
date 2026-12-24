@@ -10,7 +10,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import Fastify from 'fastify';
-import type { AuthProvider, ConsentDocument } from '@saas-stack/shared';
+import { NotFoundError, type AuthProvider, type ConsentDocument } from '@saas-stack/shared';
 import { internalRoutes } from '../src/routes/internal.js';
 import { registerErrorHandler } from '../src/http/error-handler.js';
 import type { ConsentStore } from '../src/services/consent-store.js';
@@ -34,6 +34,10 @@ async function gateway(opts: {
   outstanding?: ConsentDocument[];
   registered?: string[];
   failLookup?: boolean;
+  /** The app takes nobody new in, and the account's attributes. */
+  closed?: boolean;
+  attributes?: Record<string, string>;
+  unknownUser?: boolean;
 } = {}) {
   const asked: Array<{ appId?: string; userId?: string }> = [];
   const consent = opts.consent !== undefined
@@ -52,11 +56,19 @@ async function gateway(opts: {
   const fastify = Fastify({ logger: false });
   registerErrorHandler(fastify, silentLogger);
   await fastify.register(internalRoutes({
-    authProvider: {} as AuthProvider,
+    authProvider: {
+      getUserAttributes: async (tenant: string, userId: string) => {
+        assert.deepEqual([tenant, userId], ['saas-stack', USER]);
+        if (opts.unknownUser) throw new NotFoundError('User', userId);
+        if (!opts.attributes) throw new Error('keycloak down');
+        return opts.attributes;
+      },
+    } as unknown as AuthProvider,
     platformAdminKey: KEY,
     sharedRealmName: 'saas-stack',
     consent,
     appIsRegistered: async (appId) => (opts.registered ?? ['example']).includes(appId),
+    acceptsNewUsers: async () => !opts.closed,
   }));
   await fastify.ready();
   return { fastify, asked };
@@ -75,7 +87,22 @@ describe('GET /internal/consent/status', () => {
     const { fastify } = await gateway({ outstanding: [] });
     const res = await status(fastify, `appId=example&userId=${USER}`);
     assert.equal(res.statusCode, 200, res.body);
-    assert.deepEqual(res.json(), { appId: 'example', userId: USER, gate: 'enabled', complete: true, outstanding: [] });
+    assert.deepEqual(res.json(), { appId: 'example', userId: USER, gate: 'enabled', admitted: true, complete: true, outstanding: [] });
+  });
+
+  it('is not complete for a newcomer to an app that takes nobody new in, whatever they accepted', async () => {
+    const newcomer = await gateway({ closed: true, attributes: { app_access_other: '1' } });
+    const refused = await status(newcomer.fastify, `appId=example&userId=${USER}`);
+    assert.deepEqual(refused.json(), { appId: 'example', userId: USER, gate: 'enabled', admitted: false, complete: false, outstanding: [] });
+
+    const member = await gateway({ closed: true, attributes: { app_access_example: '1' } });
+    const body = (await status(member.fastify, `appId=example&userId=${USER}`)).json();
+    assert.deepEqual([body.admitted, body.complete], [true, true]);
+  });
+
+  it('answers 503 rather than a guess when the membership cannot be read', async () => {
+    const { fastify } = await gateway({ closed: true });
+    assert.equal((await status(fastify, `appId=example&userId=${USER}`)).statusCode, 503);
   });
 
   it('is incomplete while a REQUIRED document is outstanding, and names it', async () => {
@@ -103,7 +130,18 @@ describe('GET /internal/consent/status', () => {
     const { fastify } = await gateway({ consent: null });
     const res = await status(fastify, `appId=example&userId=${USER}`);
     assert.equal(res.statusCode, 200, res.body);
-    assert.deepEqual(res.json(), { appId: 'example', userId: USER, gate: 'disabled', complete: true, outstanding: [] });
+    assert.deepEqual(res.json(), { appId: 'example', userId: USER, gate: 'disabled', admitted: true, complete: true, outstanding: [] });
+  });
+
+  it('turns a newcomer away from a closed app without a gate too', async () => {
+    const { fastify } = await gateway({ consent: null, closed: true, attributes: {} });
+    const body = (await status(fastify, `appId=example&userId=${USER}`)).json();
+    assert.deepEqual([body.gate, body.admitted, body.complete], ['disabled', false, false]);
+  });
+
+  it('answers 404 for a person who does not exist, which no repeat changes', async () => {
+    const { fastify } = await gateway({ closed: true, unknownUser: true });
+    assert.equal((await status(fastify, `appId=example&userId=${USER}`)).statusCode, 404);
   });
 
   it('refuses a user id that is not a uuid with 400', async () => {

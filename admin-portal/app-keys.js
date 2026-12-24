@@ -99,12 +99,12 @@ function parseNewKeyForm(body = {}) {
   return { payload, errors };
 }
 
-/** What the platform API said, as one escaped sentence. */
+/** What the platform API said, as one sentence of text. */
 function apiError(result, fallback) {
   const d = (result && result.data) || {};
   const message = typeof d.message === 'string' ? d.message : typeof d.error === 'string' ? d.error : '';
   const issues = Array.isArray(d.details?.issues) ? d.details.issues.map((i) => `${i.path}: ${i.message}`).join('; ') : '';
-  return escapeHtml([message || fallback, issues].filter(Boolean).join(' — '));
+  return [message || fallback, issues].filter(Boolean).join(' — ');
 }
 
 // ── Pieces ──────────────────────────────────────────────────────────────────
@@ -366,7 +366,7 @@ function registerAppKeyRoutes(app, { platformApi, requireSuperAdmin, layout, url
   app.post('/apps', requireSuperAdmin, async (req, res) => {
     const { payload, errors } = parseNewAppForm(req.body);
     if (errors.length > 0) {
-      req.session.flash = { type: 'warning', message: `App not added: ${escapeHtml(errors.join(' '))}` };
+      req.session.flash = { type: 'warning', message: `App not added: ${errors.join(' ')}` };
       return res.redirect('/apps');
     }
     try {
@@ -379,7 +379,7 @@ function registerAppKeyRoutes(app, { platformApi, requireSuperAdmin, layout, url
       const d = result.data;
       return showKey(req, res, { appId: d.appId, displayName: d.displayName, status: d.status }, d, true);
     } catch (err) {
-      req.session.flash = { type: 'warning', message: `App not added: ${escapeHtml(err.message)}` };
+      req.session.flash = { type: 'warning', message: `App not added: ${err.message}` };
       return res.redirect('/apps');
     }
   });
@@ -390,7 +390,7 @@ function registerAppKeyRoutes(app, { platformApi, requireSuperAdmin, layout, url
     const back = `/apps/${encodeURIComponent(appId)}`;
     const { payload, errors } = parseNewKeyForm(req.body);
     if (errors.length > 0) {
-      req.session.flash = { type: 'warning', message: `No key created: ${escapeHtml(errors.join(' '))}` };
+      req.session.flash = { type: 'warning', message: `No key created: ${errors.join(' ')}` };
       return res.redirect(back);
     }
     try {
@@ -406,7 +406,7 @@ function registerAppKeyRoutes(app, { platformApi, requireSuperAdmin, layout, url
       }
       return showKey(req, res, appRes.data, result.data, false);
     } catch (err) {
-      req.session.flash = { type: 'warning', message: `No key created: ${escapeHtml(err.message)}` };
+      req.session.flash = { type: 'warning', message: `No key created: ${err.message}` };
       return res.redirect(back);
     }
   });
@@ -432,7 +432,7 @@ function registerAppKeyRoutes(app, { platformApi, requireSuperAdmin, layout, url
       const liveKeys = loaded.keys.filter((k) => isLive(k)).length;
       res.send(page(req, 'Revoke key', revokeConfirmPage({ app: loaded.app, key: loaded.key, liveKeys })));
     } catch (err) {
-      req.session.flash = { type: 'warning', message: `Could not load the key: ${escapeHtml(err.message)}` };
+      req.session.flash = { type: 'warning', message: `Could not load the key: ${err.message}` };
       res.redirect('/apps');
     }
   });
@@ -443,11 +443,11 @@ function registerAppKeyRoutes(app, { platformApi, requireSuperAdmin, layout, url
       if (!loaded) return;
       const result = await platformApi('DELETE', `/api/v1/apps/${encodeURIComponent(req.params.appId)}/api-keys/${encodeURIComponent(req.params.keyId)}`);
       req.session.flash = result.ok
-        ? { type: 'success', message: `Key “${escapeHtml(loaded.key.name)}” (${escapeHtml(loaded.key.prefix)}…) is revoked.` }
+        ? { type: 'success', message: `Key “${loaded.key.name}” (${loaded.key.prefix}…) is revoked.` }
         : { type: 'warning', message: `Key not revoked: ${apiError(result, `HTTP ${result.status}`)}` };
       res.redirect(loaded.back);
     } catch (err) {
-      req.session.flash = { type: 'warning', message: `Key not revoked: ${escapeHtml(err.message)}` };
+      req.session.flash = { type: 'warning', message: `Key not revoked: ${err.message}` };
       res.redirect(`/apps/${encodeURIComponent(req.params.appId)}`);
     }
   });
@@ -476,7 +476,7 @@ function registerAppKeyRoutes(app, { platformApi, requireSuperAdmin, layout, url
       if (!loaded) return;
       res.send(page(req, 'Delete app', deleteConfirmPage(loaded)));
     } catch (err) {
-      req.session.flash = { type: 'warning', message: `Could not load the app: ${escapeHtml(err.message)}` };
+      req.session.flash = { type: 'warning', message: `Could not load the app: ${err.message}` };
       res.redirect('/apps');
     }
   });
@@ -490,10 +490,10 @@ function registerAppKeyRoutes(app, { platformApi, requireSuperAdmin, layout, url
         req.session.flash = { type: 'warning', message: `App not deleted: ${apiError(result, `HTTP ${result.status}`)}` };
         return res.redirect(`/apps/${encodeURIComponent(req.params.appId)}`);
       }
-      req.session.flash = { type: 'success', message: `${escapeHtml(loaded.app.displayName || loaded.app.appId)} is deleted, with its keys.` };
+      req.session.flash = { type: 'success', message: `${loaded.app.displayName || loaded.app.appId} is deleted, with its keys.` };
       res.redirect('/apps');
     } catch (err) {
-      req.session.flash = { type: 'warning', message: `App not deleted: ${escapeHtml(err.message)}` };
+      req.session.flash = { type: 'warning', message: `App not deleted: ${err.message}` };
       res.redirect(`/apps/${encodeURIComponent(req.params.appId)}`);
     }
   });

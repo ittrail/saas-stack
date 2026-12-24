@@ -414,12 +414,20 @@ has gone wrong with the integration — see [Versioned consent](authentication.m
 
 ```bash
 # Your SaaS app's .env file
-OIDC_ISSUER=https://auth.${BASE_DOMAIN}/realms/saas-stack
+OIDC_ISSUER=https://auth.${BASE_DOMAIN}/realms/saas-stack            # what tokens say in `iss`; nobody is sent there
+OIDC_AUTHORIZATION_URL=https://auth-gw.saas-stack.${BASE_DOMAIN}/api/v1/myapp/protocol/openid-connect/auth
+OIDC_TOKEN_URL=https://auth-gw.saas-stack.${BASE_DOMAIN}/api/v1/myapp/protocol/openid-connect/token
 OIDC_CLIENT_ID=myapp-app
 OIDC_CLIENT_SECRET=a1b2c3d4-e5f6-7890-abcd-ef1234567890
 SAAS_STACK_PAYGATE_URL=https://paygate.saas-stack.${BASE_DOMAIN}/api/v1/myapp
 SAAS_STACK_API_KEY=ssk_test_xxxxxxxxxxxxxxxxxxxx
 ```
+
+Send users to the gateway's two addresses, never to the ones Keycloak's own discovery
+names: the consent gate and your app's rules, such as a closed registration, are checked
+at the gateway, and a sign-in past it fails nowhere ([OIDC client configuration](sdks.md#142-sign-in-packagesoidc)).
+The SDKs take them from the gateway's discovery,
+`https://auth-gw.saas-stack.${BASE_DOMAIN}/api/v1/myapp/.well-known/openid-configuration`.
 
 That's it. Your SaaS app now has auth and billing.
 

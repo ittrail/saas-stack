@@ -1,6 +1,7 @@
 <#-- Changed from Keycloak's theme/base/login/delete-account-confirm.ftl (Apache License 2.0: ../APACHE-LICENSE-2.0.txt). -->
 <#--
-  The page behind the account console's "Delete account" button.
+  The page of Keycloak's `delete_account` step. The Auth Gateway keeps that step
+  off, so nobody is led here; the page is for a realm where somebody switched it on.
 
   Keycloak's own version of this page runs the `delete_account` required
   action, which deletes THE KEYCLOAK IDENTITY AND NOTHING ELSE: every app

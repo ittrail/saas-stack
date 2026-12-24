@@ -1,3 +1,4 @@
+using System.Text.RegularExpressions;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.OpenIdConnect;
 using Microsoft.AspNetCore.Http;
@@ -26,9 +27,16 @@ public sealed class SaasStackAuthOptions
     public string Issuer { get; set; } = "";
 
     /// <summary>
-    /// Where to <b>FETCH</b> discovery from, when that is not the issuer's own origin.
+    /// Where to <b>FETCH</b> discovery from: the auth gateway's,
+    /// <c>&lt;gateway&gt;/api/v1/&lt;appId&gt;/.well-known/openid-configuration</c>. Unset,
+    /// it follows <see cref="AuthGatewayUrl"/>.
     /// </summary>
     /// <remarks>
+    /// <para>
+    /// The gateway names itself as the authorization endpoint, which is where the stack
+    /// asks for consent, offers the account selector and knows the app. Discovery straight
+    /// at Keycloak skips all of it without an error.
+    /// </para>
     /// <para>
     /// Inside the stack it always is not: a container reaches Keycloak at
     /// <c>http://keycloak:8080</c> while tokens are issued by the public hostname, and on
@@ -38,10 +46,10 @@ public sealed class SaasStackAuthOptions
     /// <para>
     /// Keycloak answers discovery with <b>front-channel</b> URLs (authorization, logout)
     /// on its configured public hostname and <b>back-channel</b> URLs (token, JWKS) on the
-    /// origin it was asked over. That is exactly what is wanted: point this at the
-    /// internal address and every URL comes out right from one document — the browser is
-    /// sent to a hostname it can resolve, and the container fetches keys over an address
-    /// it can reach.
+    /// origin it was asked over, and the gateway asks it over the internal one. So with
+    /// <c>http://auth-gateway:3000/…</c> every URL comes out right from one document — the
+    /// browser is sent to a hostname it can resolve, and the container fetches keys over an
+    /// address it can reach.
     /// </para>
     /// <para>
     /// Getting this wrong is most of the pain of integrating with the stack. The symptom
@@ -51,8 +59,8 @@ public sealed class SaasStackAuthOptions
     /// <para>
     /// Accepts either a bare realm origin (<c>http://keycloak:8080/realms/saas-stack</c>)
     /// or a full <c>.well-known/openid-configuration</c> URL; the suffix is appended if
-    /// missing. Leave it null when the app reaches Keycloak on the same URL the browser
-    /// does — then <see cref="Issuer"/> alone is enough.
+    /// missing. With neither this nor <see cref="AuthGatewayUrl"/>, discovery is the
+    /// issuer's own, which is the realm without the gateway.
     /// </para>
     /// </remarks>
     public string? InternalIssuer { get; set; }
@@ -85,7 +93,8 @@ public sealed class SaasStackAuthOptions
     /// refuses a user this app has never seen when <c>acceptNewUsers</c> is false, and
     /// otherwise stamps <c>app_access_&lt;appId&gt;</c>. It proxies the realm's own
     /// response, so the ID token still validates against the realm's keys and nothing
-    /// else about the flow changes.
+    /// else about the flow changes. Unless <see cref="InternalIssuer"/> says otherwise,
+    /// discovery is fetched from the gateway as well, which sends the browser through it.
     /// </remarks>
     public string? AuthGatewayUrl { get; set; }
 
@@ -145,6 +154,39 @@ public sealed class SaasStackAuthOptions
     public bool SaveTokens { get; set; } = true;
 
     /// <summary>
+    /// Ask the realm again while a session is used, and end it when the realm has. Default
+    /// true.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// When the access token has ended, five minutes by the realm's default, the next
+    /// request exchanges the refresh token. A person who was suspended or deleted, or who
+    /// signed out elsewhere, is signed out here with it; realm roles and
+    /// <c>app_access_*</c> markers that were taken away leave the principal; and
+    /// <c>GetTokenAsync("access_token")</c> gives a token that can be used.
+    /// </para>
+    /// <para>
+    /// It costs one request to the token endpoint per active session and five minutes,
+    /// shared by all requests that arrive meanwhile. A session that is not used costs
+    /// nothing, and ends with the realm's own idle time (30 minutes by default): the next
+    /// request then leads to a new sign-in. A timeout, a rate limit or an error is no
+    /// refusal: the session goes on and is checked again after 30 seconds, for at most an
+    /// hour.
+    /// </para>
+    /// <para>
+    /// It needs <see cref="SaveTokens"/>. Without the tokens only
+    /// <see cref="SessionLifetime"/> applies.
+    /// </para>
+    /// </remarks>
+    public bool RefreshSession { get; set; } = true;
+
+    /// <summary>
+    /// How long after the sign-in a session ends, however much it is used. Default 10
+    /// hours, which is how long the realm keeps its own.
+    /// </summary>
+    public TimeSpan SessionLifetime { get; set; } = TimeSpan.FromHours(10);
+
+    /// <summary>
     /// Require HTTPS for the metadata address.
     /// </summary>
     /// <remarks>
@@ -183,8 +225,11 @@ public sealed class SaasStackAuthOptions
     /// </summary>
     /// <remarks>
     /// The escape hatch, and the reason wrapping Microsoft's handler costs an app
-    /// nothing: anything this SDK does not model is still one lambda away. It runs last,
-    /// so it wins over every default set here.
+    /// nothing: anything this SDK does not model is still one lambda away. It runs after
+    /// every default set here, so it wins over them. One thing stays whatever the hook
+    /// does: before <c>OnTicketReceived</c> runs, the address to go to after the sign-in is
+    /// reduced to a path of this app (<see cref="StackUrls.SafeReturnTo"/>). Set
+    /// <c>context.ReturnUri</c> in that event to send a user somewhere else.
     /// </remarks>
     public Action<OpenIdConnectOptions>? ConfigureOpenIdConnect { get; set; }
 
@@ -212,6 +257,11 @@ public sealed class SaasStackAuthOptions
     /// <summary>
     /// A hook to reach the cookie options that hold the session.
     /// </summary>
+    /// <remarks>
+    /// The check of <see cref="RefreshSession"/> and <see cref="SessionLifetime"/> goes
+    /// around the <c>OnValidatePrincipal</c> and <c>OnSigningIn</c> set here. Set those,
+    /// not <c>EventsType</c>, which replaces every event including the check.
+    /// </remarks>
     public Action<Microsoft.AspNetCore.Authentication.Cookies.CookieAuthenticationOptions>? ConfigureCookie { get; set; }
 
     /// <summary>The app id to use, falling back to the client id.</summary>
@@ -221,16 +271,27 @@ public sealed class SaasStackAuthOptions
     /// The full discovery URL to fetch, or null to let the handler derive it from
     /// <see cref="Issuer"/>.
     /// </summary>
-    public string? MetadataAddress => NormalizeMetadataAddress(InternalIssuer);
+    public string? MetadataAddress =>
+        NormalizeMetadataAddress(IsSet(InternalIssuer) ? InternalIssuer : GatewayBase());
 
     /// <summary>
     /// The gateway's token-proxy endpoint for this app, or null when the exchange goes
-    /// straight to the realm.
+    /// straight to the realm. An app that names the gateway only as its
+    /// <see cref="InternalIssuer"/> sends the code there too.
     /// </summary>
     public string? GatewayTokenEndpoint =>
-        string.IsNullOrWhiteSpace(AuthGatewayUrl)
-            ? null
-            : $"{AuthGatewayUrl.TrimEnd('/')}/api/v1/{Uri.EscapeDataString(EffectiveAppId)}/protocol/openid-connect/token";
+        GatewayBase() is { } gateway ? gateway + "/protocol/openid-connect/token" : null;
+
+    /// <summary>This app's base address at the gateway, however the gateway was named.</summary>
+    private string? GatewayBase()
+    {
+        if (IsSet(AuthGatewayUrl))
+            return $"{AuthGatewayUrl!.TrimEnd('/')}/api/v1/{Uri.EscapeDataString(EffectiveAppId)}";
+        var discovery = NormalizeMetadataAddress(InternalIssuer);
+        if (discovery is null) return null;
+        var address = discovery[..^WellKnownPath.Length];
+        return Regex.IsMatch(address, "/api/v1/[^/]+$") ? address : null;
+    }
 
     /// <summary>The portal origin to link plan pages at.</summary>
     public string EffectivePortalBaseUrl =>
@@ -244,10 +305,14 @@ public sealed class SaasStackAuthOptions
     {
         if (string.IsNullOrWhiteSpace(internalIssuer)) return null;
         var trimmed = internalIssuer.Trim().TrimEnd('/');
-        return trimmed.EndsWith("/.well-known/openid-configuration", StringComparison.OrdinalIgnoreCase)
-            ? trimmed
-            : trimmed + "/.well-known/openid-configuration";
+        return trimmed.EndsWith(WellKnownPath, StringComparison.OrdinalIgnoreCase) ? trimmed : trimmed + WellKnownPath;
     }
+
+    private const string WellKnownPath = "/.well-known/openid-configuration";
+
+    /// <summary>The scheme and authority of <see cref="AppUrl"/>, or null when it is unset.</summary>
+    internal string? AppOrigin() =>
+        Uri.TryCreate(AppUrl, UriKind.Absolute, out var uri) ? uri.GetLeftPart(UriPartial.Authority) : null;
 
     /// <summary>The scheme and authority of <see cref="Issuer"/>, without the realm path.</summary>
     internal string IssuerOrigin()
@@ -303,6 +368,8 @@ public sealed class SaasStackAuthOptions
 
         if (!Scopes.Contains("openid", StringComparer.Ordinal))
             Fail("SaasStackAuthOptions.Scopes must contain `openid`, or the realm issues no ID token");
+
+        if (SessionLifetime <= TimeSpan.Zero) Fail("SaasStackAuthOptions.SessionLifetime must be longer than zero");
 
         if (ClockSkewSeconds < 0) Fail("SaasStackAuthOptions.ClockSkewSeconds cannot be negative");
     }

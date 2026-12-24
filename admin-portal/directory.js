@@ -24,7 +24,7 @@
 // and no app's key — rather than relaxing the app-scoped one.
 
 const { escapeHtml } = require('./util');
-const { statusBadge, statusCell, suspensionBanner, suspensionCard } = require('./suspension');
+const { statusBadge, statusCell, suspensionBanner, suspensionCard, deleteSuspendedField } = require('./suspension');
 
 // ── Small shared pieces ─────────────────────────────────────────────────────
 
@@ -527,6 +527,7 @@ function userDetailPage({ user, apps, perApp, consents, consentsCard, accountCon
                 <p class="text-muted text-sm">Calls every app's deleteUserUrl, cancels live subscriptions and clears the PayGate rows, erases the consents, then removes the identity. Cannot be undone.</p>
                 <form method="POST" action="${action('gdpr-delete')}" onsubmit="return confirm('PERMANENTLY DELETE this user and all their data for the selected app?\\n\\nThis action CANNOT be undone.');">
                   <div class="form-group"><label>App</label><select name="appId" required>${gdprAppOptions}</select></div>
+                  ${deleteSuspendedField(user)}
                   <button type="submit" class="btn btn-sm btn-danger btn-block">Erase</button>
                 </form>
               </div>

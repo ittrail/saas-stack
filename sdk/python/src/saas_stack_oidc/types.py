@@ -101,7 +101,7 @@ class LoginTransaction:
     nonce: str
     #: PKCE: only its S256 hash went to the IdP.
     code_verifier: str
-    #: Where the app wanted the user after sign-in. The SDK never redirects.
+    #: Where the app wanted the user after sign-in: always a path of the app. The SDK never redirects.
     return_to: str | None = None
     #: Epoch seconds, so a store can expire an abandoned login.
     created_at: float = field(default_factory=time.time)

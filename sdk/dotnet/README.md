@@ -61,12 +61,13 @@ So the split is:
 | PKCE `S256`, `state`, `nonce` | The discovery-document **issuer check** |
 | JWKS fetch, cache, rotation | Routing the code exchange through the **auth gateway** |
 | Signature, `iss`, `aud`, `exp`, `nonce`, `sub` | Claim helpers: `AppAccess`, `HasAppAccess`, `RealmRoles` |
-| Token refresh, RP-initiated logout | `AccountUrl` / `PlanUrl` |
-| Cookie session | Convergent **self-registration** as an `IHostedService` |
+| RP-initiated logout | `AccountUrl` / `PlanUrl` |
+| The session cookie | **How long the session lasts**: it is checked with the realm, and has an end ([below](#how-long-a-session-lasts)) |
+| | Convergent **self-registration** as an `IHostedService` |
 | | Defaults and options validation that fail at startup, not on the first sign-in |
 
 The escape hatch is `options.ConfigureOpenIdConnect`, which runs last and can override
-anything the SDK set.
+what the SDK set.
 
 ---
 
@@ -99,8 +100,8 @@ container fetches keys over an address it can reach.
 
 Getting this wrong does not produce a clear error. It produces a sign-in that hangs on
 token exchange, or a JWKS fetch that times out on a public URL the container cannot
-resolve. Leave `InternalIssuer` unset only when the app reaches Keycloak on the same URL
-the browser does.
+resolve. If `InternalIssuer` is unset, it follows `AuthGatewayUrl`; with neither, sign-ins
+go straight to the realm, past the consent gate and the app's own rules.
 
 `RequireHttpsMetadata` follows the address by default — an `http://` internal address
 turns it off, anything else leaves it on. Set it explicitly to override.
@@ -148,8 +149,47 @@ app.MapGet("/auth/logout", () => Results.SignOut(
 app.MapGet("/auth/signed-out", () => Results.Redirect("/"));
 ```
 
+`returnTo` comes from a link that anybody can write, and ASP.NET Core redirects to
+`RedirectUri` as it stands. So the SDK reduces it to a path of your app before the
+redirect, read the way a browser reads it: an address on `AppUrl`'s origin, or on the
+host of the request, is taken for its path, and anything else becomes `/`. To send users
+to another site after a sign-in, set `context.ReturnUri` in
+`ConfigureOpenIdConnect` → `Events.OnTicketReceived`, from a list of your own. An app that
+keeps the path somewhere else calls `StackUrls.SafeReturnTo(path)` itself.
+
 RP-initiated logout sends `id_token_hint` (which lets the realm skip its confirmation
 page) and `client_id` — Keycloak ignores `post_logout_redirect_uri` with neither.
+
+### How long a session lasts
+
+The session is a cookie that holds the signed-in user, and the stack cannot reach into
+it. On its own it would go on for as long as it is used, also for a person who was
+suspended, deleted or signed out everywhere. So the SDK asks:
+
+- When the access token has ended, five minutes by the realm's default, the next request
+  exchanges the refresh token. If the realm says that the session is over
+  (`invalid_grant`), it is over here, and the user signs in again. Realm roles and
+  `app_access_*` markers that were taken away leave the principal; new ones come with the
+  next sign-in. `HttpContext.GetTokenAsync("access_token")` always gives a token that
+  PayGate still takes.
+- A rate limit, a timeout or an error is no answer. The session goes on, the SDK asks
+  again after 30 seconds, and gives up after an hour.
+- Ten hours after the sign-in a session ends, however much it was used. That is how long
+  the realm keeps its own (`options.SessionLifetime`).
+- A session that is not used ends with the realm's idle time, 30 minutes by default: the
+  next request leads to the sign-in page. To allow longer breaks, raise the realm's SSO
+  session idle time.
+
+This costs one request to the token endpoint per active session and five minutes, shared
+by all requests that arrive meanwhile. The auth gateway takes 100 requests a minute from
+one address, sign-ins included: enough for about 400 people who use the app at the same
+time. An app with more turns the question off and relies on the ten hours and on the
+[suspension webhook](../../docs/gdpr.md#suspend-user-endpoint-optional).
+
+`options.RefreshSession = false` turns it off. The
+check goes around the `OnValidatePrincipal` you set in `ConfigureCookie`, and it needs the
+tokens (`SaveTokens`, on by default). An app whose client proves itself by something other
+than a secret, such as `private_key_jwt`, turns it off and checks the session itself.
 
 ### Through the auth gateway
 
@@ -158,10 +198,11 @@ Set `AuthGatewayUrl` and the code exchange goes to
 realm. That is what makes per-app registration control work: the gateway refuses a user
 your app has never seen when `acceptNewUsers` is false, and otherwise stamps
 `app_access_<appId>`. It proxies the realm's own response verbatim, so the ID token
-still validates against the realm's keys and nothing else changes. Set it together
-with an `InternalIssuer` that names the gateway's discovery: the code exchange and the
-authorization endpoint then both go through the gateway, and JWKS and the end-session
-endpoint stay as the realm answered.
+still validates against the realm's keys and nothing else changes. Discovery is fetched
+from the gateway as well, unless `InternalIssuer` names another address, and an
+`InternalIssuer` at the gateway brings the code exchange along: naming the gateway once is
+enough for both halves of a sign-in. JWKS and the end-session endpoint stay as the realm
+answered.
 
 A refusal there is `403` with `access_denied`: registration is closed for your app, not
 a wrong password.
@@ -254,8 +295,9 @@ Email = new EmailDeclaration
 ```
 
 Omit a block to keep what is stored — convergence merges — which is exactly what a boot
-with no SMTP password to hand should do. (`sdk/go` also models a `gdpr` block; this SDK
-does not yet.)
+with no SMTP password to hand should do. A `Gdpr` block that is declared replaces the
+stored one, so name every address the app has. That includes `SuspendUserUrl`, where the
+stack tells the app that the operator has suspended a user.
 
 *It declares a catalogue with amounts, never a provider price id.* The stack creates the
 product in the payment processor from the amount; a tier with no amount creates none,
@@ -556,7 +598,6 @@ differs:
 | A failed registration | `RegistrationOutcome.Error`, never thrown | `registration_failed` | `registration_failed` | `RegistrationError` |
 | The client secret from a registration | `StackClientSecretProvider` (waits, bounded) | `clientSecret()` awaits | `bg.ClientSecret()` returns `""` at once | your callable, filled by `on_success` |
 | Discovery URL | realm base **or** full well-known URL | either | either | either |
-| Theme / GDPR blocks | theme | neither | both | neither |
 
 An operator grepping logs across services should expect
 `invalid_config` (Go), `invalid_declaration` (Node) and `InvalidOptions` (.NET) to mean

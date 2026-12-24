@@ -6,8 +6,8 @@
   granted yet: an app's CLI client (mcp.cliClient, e.g. a Git sign-in from the command line)
   and MCP connectors.
 
-  The form is the base theme's, unchanged: the same action, the `code` hidden
-  input, and the submit names `accept` / `cancel` Keycloak reads. What this
+  The form is the base theme's, unchanged: the same action, the
+  `session_code` hidden input, and the submit names `accept` / `cancel` Keycloak reads. What this
   file adds is the stack's own page around it, like terms.ftl: both buttons
   full width with the stack's primary and secondary classes (the base gave
   "No" PatternFly 3's btn-default, a light grey gradient under white text),
@@ -54,8 +54,10 @@
                 </p>
             </#if>
 
+            <p class="saas-stack-consent-info">${msg("consentOwnSignInOnly")}</p>
+
             <form class="form-actions" action="${url.oauthAction}" method="POST">
-                <input type="hidden" name="code" value="${oauth.code}">
+                <input type="hidden" name="session_code" value="${oauth.code}">
                 <div id="kc-form-buttons" class="${properties.kcFormButtonsClass!}">
                     <input class="${properties.kcButtonClass!} ${properties.kcButtonPrimaryClass!} ${properties.kcButtonBlockClass!} ${properties.kcButtonLargeClass!}" name="accept" id="kc-login" type="submit" value="${msg("doYes")}"/>
                 </div>

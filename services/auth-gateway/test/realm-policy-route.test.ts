@@ -88,6 +88,8 @@ describe('PUT /internal/realm/policy', () => {
       // The term the portal does not know survives the save.
       passwordPolicy: 'length(12) and digits(1) and notEmail and hashIterations(210000)',
       ssoSessionIdleTimeout: 900,
+      // Keycloak puts it back to its default with every write that does not name it.
+      oauth2DeviceCodeLifespan: 1,
     });
     assert.equal(stub.realm.bruteForceProtected, true, 'the brute-force block was not sent and is untouched');
     assert.equal(stub.realm.failureFactor, 5);

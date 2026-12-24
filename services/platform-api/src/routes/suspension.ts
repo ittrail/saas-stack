@@ -19,10 +19,16 @@ import { postSignedWebhook } from '../services/app-webhook.js';
  *
  * The auth gateway does the Keycloak half — disabled, recorded, every session
  * and offline token ended — and answers the apps the person is a member of.
- * This route then tells each of those apps that declared a
- * `gdpr.suspendUserUrl`, signed with that app's own secret exactly as the
- * GDPR webhooks are, so it can end its own sessions and take the person's
- * content offline.
+ * This route then tells every app that declared a `gdpr.suspendUserUrl`,
+ * signed with that app's own secret exactly as the GDPR webhooks are, so it
+ * can end its own sessions and take the person's content offline.
+ *
+ * EVERY app, not only the ones the account is marked for. The marker is
+ * written by the consent gate, and a sign-in that did not pass the gate leaves
+ * none, though the app has an account and content of that person. The contract
+ * has always asked for a 200 for an unknown user, so the question costs an
+ * app nothing. One the account is not marked for is not told the address: an
+ * app that knows the person knows the id.
  *
  * FAILURE IS THE OPPOSITE OF ERASURE'S, ON PURPOSE. Erasure refuses to delete
  * the identity unless every app confirmed, because deleting first would strand
@@ -55,6 +61,8 @@ export interface AppNotification {
    * app the platform no longer has.
    */
   outcome: 'confirmed' | 'not_configured' | 'failed' | 'unreachable' | 'unknown_app';
+  /** False when the account carries no membership of this app: it was asked all the same. */
+  member: boolean;
   status?: number;
   message?: string;
 }
@@ -135,7 +143,7 @@ export function suspensionRoutes(
   }
 
   /** Tell one app. Never throws: every way it can go is an outcome for the operator to read. */
-  async function notifyApp(appId: string, body: string): Promise<AppNotification> {
+  async function notifyApp(appId: string, body: string): Promise<Omit<AppNotification, 'member'>> {
     let gdpr: SuspensionWebhookConfig | undefined;
     try {
       const app = await orchestrator.getAppSecrets(appId);
@@ -171,17 +179,35 @@ export function suspensionRoutes(
     }
   }
 
-  async function notifyApps(apps: string[], payload: { userId: string; email: string; suspended: boolean; reason: string }) {
-    // Key order is the contract's: userId, email, suspended, reason.
-    const body = JSON.stringify({
-      userId: payload.userId,
-      email: payload.email,
-      suspended: payload.suspended,
-      reason: payload.reason,
-    });
-    const outcomes = await Promise.all([...new Set(apps)].sort().map((appId) => notifyApp(appId, body)));
+  async function notifyApps(memberOf: string[], payload: { userId: string; email: string; suspended: boolean; reason: string }) {
+    const members = new Set(memberOf);
+    const warnings: string[] = [];
+    let declared: string[] = [];
+    try {
+      declared = (await orchestrator.listAppSecrets())
+        .filter((app) => !app.deleted && (app.config.gdpr as SuspensionWebhookConfig | undefined)?.suspendUserUrl)
+        .map((app) => app.appId);
+    } catch (err) {
+      logger.error({ err }, 'Could not list the apps for a suspension');
+      warnings.push('The apps of the platform could not be listed: only those the account is a member of were told');
+    }
+
+    const outcomes = await Promise.all(
+      [...new Set([...members, ...declared])].sort().map(async (appId) => {
+        const member = members.has(appId);
+        // Key order is the contract's: userId, email, suspended, reason.
+        const body = JSON.stringify({
+          userId: payload.userId,
+          email: member ? payload.email : '',
+          suspended: payload.suspended,
+          // The operator's free text may name the person.
+          reason: member ? payload.reason : '',
+        });
+        return { ...(await notifyApp(appId, body)), member };
+      }),
+    );
     const unconfirmed = outcomes.filter((o) => o.outcome === 'failed' || o.outcome === 'unreachable').map((o) => o.appId);
-    return { outcomes, unconfirmed };
+    return { outcomes, unconfirmed, warnings };
   }
 
   function requireUserId(userId: string): string {
@@ -204,7 +230,7 @@ export function suspensionRoutes(
         const k = await callGateway(userId, 'suspend', { actor: parsed.data.actor, reason: parsed.data.reason ?? '' });
         const suspension = k.suspension ?? { at: '', by: parsed.data.actor, reason: parsed.data.reason ?? '' };
         const email = k.email ?? '';
-        const { outcomes, unconfirmed } = await notifyApps(k.apps ?? [], {
+        const { outcomes, unconfirmed, warnings } = await notifyApps(k.apps ?? [], {
           userId,
           email,
           suspended: true,
@@ -217,7 +243,7 @@ export function suspensionRoutes(
             actor: parsed.data.actor,
             reason: suspension.reason,
             sessionsEnded: k.sessionsEnded ?? null,
-            keycloakWarnings: k.warnings ?? [],
+            warnings: [...(k.warnings ?? []), ...warnings],
             apps: outcomes.map((o) => `${o.appId}:${o.outcome}`),
           },
           unconfirmed.length > 0
@@ -234,7 +260,7 @@ export function suspensionRoutes(
             enabled: false,
             sessionsEnded: k.sessionsEnded ?? null,
             consentsRevoked: k.consentsRevoked ?? [],
-            warnings: k.warnings ?? [],
+            warnings: [...(k.warnings ?? []), ...warnings],
           },
           apps: outcomes,
           unconfirmed,
@@ -255,7 +281,7 @@ export function suspensionRoutes(
 
         const k = await callGateway(userId, 'unsuspend', { actor: parsed.data.actor });
         const email = k.email ?? '';
-        const { outcomes, unconfirmed } = await notifyApps(k.apps ?? [], { userId, email, suspended: false, reason: '' });
+        const { outcomes, unconfirmed, warnings } = await notifyApps(k.apps ?? [], { userId, email, suspended: false, reason: '' });
 
         logger.warn(
           { userId, actor: parsed.data.actor, apps: outcomes.map((o) => `${o.appId}:${o.outcome}`) },
@@ -267,7 +293,7 @@ export function suspensionRoutes(
           email,
           suspended: false,
           suspension: null,
-          keycloak: { enabled: true },
+          keycloak: { enabled: true, ...(warnings.length > 0 ? { warnings } : {}) },
           apps: outcomes,
           unconfirmed,
         });

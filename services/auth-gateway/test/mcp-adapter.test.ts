@@ -20,7 +20,9 @@ import { silentLogger } from './harness.js';
 
 const DEFAULT_HOSTS = [
   'localhost', '127.0.0.1', 'claude.ai', 'claude.com', 'anthropic.com',
-  'chatgpt.com', 'openai.com', 'persistent.oaistatic.com', 'vscode.dev', 'insiders.vscode.dev',
+  'chatgpt.com', 'openai.com', 'persistent.oaistatic.com',
+  'vscode.dev', 'insiders.vscode.dev', 'code.visualstudio.com',
+  'zed.dev', 'cdn.zed.dev', 'opencode.ai',
 ];
 
 function adapter(
@@ -493,18 +495,37 @@ describe("the client cap is the operator's", () => {
 });
 
 describe('the hosts a registered client may name', () => {
-  // From Keycloak 26.8.3 on, one URI on a host that is not trusted fails the
-  // whole registration, and the logo, the terms and the keys count too.
-  it('every URI Claude and ChatGPT name is on a host trusted by default', () => {
+  // What each vendor's client says about itself. From Keycloak 26.8.3 on, one
+  // URI on a host that is not trusted fails the whole registration, and the
+  // logo, the terms and the keys count too.
+  it('every URI the known clients name is on a host trusted by default', async () => {
+    const stub = withKeycloakDefaults(realmWithApps('example'));
+    await adapter(stub).configureMcp('example', example);
+    const trusted = stub.anonymousPolicy('trusted-hosts')!.config['trusted-hosts'];
+    const trusts = (uri: string) => {
+      const host = new URL(uri).hostname;
+      return trusted.some((t) => (t.startsWith('*.') ? host === t.slice(2) || host.endsWith(t.slice(1)) : host === t));
+    };
     const vendors: Record<string, string[]> = {
       Claude: ['https://claude.ai', 'https://claude.ai/api/mcp/auth_callback', 'https://claude.com/api/mcp/auth_callback', 'https://claude.ai/v1/mcp/jwks'],
+      'Claude Code': ['https://claude.ai', 'http://localhost/callback', 'http://127.0.0.1/callback'],
       ChatGPT: [
         'https://chatgpt.com', 'https://chatgpt.com/connector_platform_oauth_redirect', 'https://chatgpt.com/connector/oauth/x1',
         'https://chatgpt.com/oauth/jwks.json', 'https://persistent.oaistatic.com/sonic/misc/openai-logo.png',
       ],
+      Codex: ['https://chatgpt.com/codex', 'http://127.0.0.1/callback', 'https://persistent.oaistatic.com/sonic/misc/openai-logo.png'],
+      'VS Code': [
+        'https://code.visualstudio.com', 'https://vscode.dev/product', 'https://vscode.dev/redirect', 'https://insiders.vscode.dev/redirect',
+        'http://127.0.0.1/', 'http://127.0.0.1:33418/', 'https://code.visualstudio.com/assets/branding/code-stable.png',
+      ],
+      Zed: ['https://zed.dev', 'https://cdn.zed.dev/images/logo-dark.png', 'http://127.0.0.1/callback'],
+      OpenCode: ['https://opencode.ai', 'https://opencode.ai/web-app-manifest-512x512.png', 'http://127.0.0.1/callback'],
     };
     for (const [vendor, uris] of Object.entries(vendors)) {
-      assert.deepEqual(uris.filter((uri) => !MCP_DCR_DEFAULT_TRUSTED_HOSTS.includes(new URL(uri).hostname)), [], vendor);
+      assert.deepEqual(uris.filter((uri) => !trusts(uri)), [], vendor);
+    }
+    for (const uri of ['https://evil.example/logo.png', 'https://other.oaistatic.com/x', 'https://example.visualstudio.com/x']) {
+      assert.equal(trusts(uri), false, uri);
     }
     assert.deepEqual(MCP_DCR_DEFAULT_TRUSTED_HOSTS.filter((host) => host.includes('*')), [], 'exact hosts only');
   });
@@ -573,7 +594,7 @@ describe('an app\'s CLI client (mcp.cliClient)', () => {
   const clientWrites = (stub: KeycloakStub) =>
     stub.calls.filter((c) => ['POST', 'PUT', 'DELETE'].includes(c.method) && /\/clients(\/|$)/.test(c.path) && !/-client-scopes/.test(c.path));
 
-  it('creates a public client with PKCE, the device flow, loopback redirects and consent', async () => {
+  it('creates a public client with PKCE, loopback redirects and consent', async () => {
     const stub = realm();
     await adapter(stub).configureMcp('example', withCli);
 
@@ -588,10 +609,28 @@ describe('an app\'s CLI client (mcp.cliClient)', () => {
     assert.deepEqual(state.redirectUris, ['http://127.0.0.1/*', 'http://localhost/*']);
     const attributes = state.attributes as Record<string, string>;
     assert.equal(attributes['pkce.code.challenge.method'], 'S256');
-    assert.equal(attributes['oauth2.device.authorization.grant.enabled'], 'true');
+    assert.equal(attributes['oauth2.device.authorization.grant.enabled'], 'false');
     assert.equal(state.fullScopeAllowed, false);
     assert.deepEqual(optionalNames(stub), ['example:sites:read', 'example:sites:write', 'offline_access']);
     assert.deepEqual(defaultNames(stub), ['basic']);
+  });
+
+  it('has the device flow only while the app declares it, on an existing client too', async () => {
+    const stub = realm();
+    const flow = () => {
+      const attributes = cliState(stub).attributes as Record<string, string>;
+      return [attributes['oauth2.device.authorization.grant.enabled'], attributes['oauth2.device.code.lifespan']];
+    };
+    const withDevice = { ...withCli, cliClient: { ...withCli.cliClient!, deviceFlow: true } };
+    await adapter(stub).configureMcp('example', withDevice);
+    assert.deepEqual(flow(), ['true', '600']);
+
+    const writes = clientWrites(stub).length;
+    await adapter(stub).configureMcp('example', withDevice);
+    assert.equal(clientWrites(stub).length, writes, 'a registration that changes nothing writes nothing');
+
+    await adapter(stub).configureMcp('example', withCli);
+    assert.equal(flow()[0], 'false');
   });
 
   it("does not inherit the realm's default-optional scopes (another app's audience, address, phone)", async () => {

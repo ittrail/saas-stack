@@ -3,7 +3,7 @@ import { billingConfig, entitlementGrants, financialTransactions } from '@saas-s
 import type { PaygateDb } from '@saas-stack/db';
 import type { Logger } from '@saas-stack/shared';
 import type { SubscriptionRecord, SubscriptionService } from './subscription-service.js';
-import { hasLiveProviderSubscription, planPageUrl } from './purchase-guard.js';
+import { givesPaidTier, hasLiveProviderSubscription, planPageUrl } from './purchase-guard.js';
 import { declaredAmounts, isListedTier, tierRankOf } from './tier-pricing.js';
 import { storeDisplayName, storeManageUrl } from './store-links.js';
 
@@ -18,7 +18,8 @@ import { storeDisplayName, storeManageUrl } from './store-links.js';
  *
  *   - the subscription row is `stripe` while it holds a live provider
  *     subscription, and `admin` while it holds a tier other than the
- *     registration tier without one (an operator's grant);
+ *     registration tier without one (an operator's grant). A paused or unpaid
+ *     subscription stays in the list with its status and never wins;
  *   - every active `entitlement_grants` row is a source of its own
  *     (`one_time`, `apple`, `google`);
  *   - the HIGHEST tier wins — rank is the declared tier order, later is higher
@@ -106,7 +107,7 @@ export function resolveEntitlement(input: {
     sources.push({
       source: 'stripe',
       tier: sub.tier,
-      status: sub.cancelAtPeriodEnd ? 'cancelling' : sub.status,
+      status: sub.cancelAtPeriodEnd && givesPaidTier(sub) ? 'cancelling' : sub.status,
       until: sub.deNoticeEnd ?? sub.currentPeriodEnd,
       lifetime: false,
       manageUrl: planUrl,
@@ -145,7 +146,9 @@ export function resolveEntitlement(input: {
   }
 
   const rank = (tier: string) => tierRankOf(tiers.get(tier)?.configData);
-  const winner = [...sources].sort((a, b) => (rank(b.tier) - rank(a.tier)) || (Number(b.lifetime) - Number(a.lifetime)))[0];
+  // A subscription nobody pays for at the moment is shown and unlocks nothing.
+  const unlocking = sources.filter((s) => s.source !== 'stripe' || givesPaidTier(sub));
+  const winner = unlocking.sort((a, b) => (rank(b.tier) - rank(a.tier)) || (Number(b.lifetime) - Number(a.lifetime)))[0];
   const tier = winner?.tier ?? (sub.id && sub.status === 'active' ? sub.tier : defaultTier);
   const row = tiers.get(tier);
   const amounts = declaredAmounts(row?.configData);
@@ -199,9 +202,15 @@ export class EntitlementService {
     });
   }
 
-  /** The best tier the person keeps without the subscription row: their live grants, else none. */
-  async bestGrantTier(appId: string, userId: string, now: Date = new Date()): Promise<string | null> {
-    const [grants, tiers] = await Promise.all([this.liveGrants(appId, userId, now), this.tierRows(appId)]);
+  /**
+   * The best tier the person bought once from the stack, which is what the
+   * subscription row falls back to. Never a store purchase: that one ends or
+   * is refunded without anybody touching the row, and the row would go on
+   * giving its tier. A store purchase answers for itself (`get`).
+   */
+  async lifetimeTier(appId: string, userId: string, now: Date = new Date()): Promise<string | null> {
+    const [live, tiers] = await Promise.all([this.liveGrants(appId, userId, now), this.tierRows(appId)]);
+    const grants = live.filter((g) => g.kind === 'lifetime' && g.source === 'one_time');
     if (grants.length === 0) return null;
     const rank = (tier: string) => tierRankOf(tiers.get(tier)?.configData);
     return [...grants].sort((a, b) => rank(b.tier) - rank(a.tier))[0].tier;

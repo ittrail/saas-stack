@@ -117,6 +117,19 @@ function isLightColor(color) {
   return luminance > 0.5;
 }
 
+// The forms packages/shared/src/theme.ts takes (`cssColor`).
+const CSS_COLOR = /^(?:#[0-9a-f]{3,8}|(?:rgb|hsl)a?\([0-9.,%\s/]+\)|[a-z]{1,30})$/i;
+
+/**
+ * The two colours an app declares, or the stack's own. They go into a <style>
+ * block, so whatever is not a colour is left out here too, however it got into
+ * the record.
+ */
+function themeColors(theme) {
+  const color = (value, own) => (typeof value === 'string' && value.length <= 64 && CSS_COLOR.test(value) ? value : own);
+  return { bg: color(theme.backgroundColor, '#1b1f22'), primary: color(theme.primaryColor, '#4F46E5') };
+}
+
 /**
  * The widgets' CSS custom properties, filled in from the app's theme.
  *
@@ -131,8 +144,7 @@ function isLightColor(color) {
  * than a themed button on the stack's own grey.
  */
 function themeVars(theme) {
-  const bg = theme.backgroundColor || '#1b1f22';
-  const primary = theme.primaryColor || '#4F46E5';
+  const { bg, primary } = themeColors(theme);
   const light = isLightColor(bg);
 
   const ink = light ? '17,24,39' : '255,255,255';
@@ -182,7 +194,7 @@ function planPage(opts) {
   const logoUrl = theme.logoUrl ? escapeHtml(theme.logoUrl) : '';
   const faviconUrl = theme.faviconUrl ? escapeHtml(theme.faviconUrl) : '';
   const safeAppName = escapeHtml(appName);
-  const bg = theme.backgroundColor || '#1b1f22';
+  const { bg, primary } = themeColors(theme);
   const light = isLightColor(bg);
   const ink = light ? '17,24,39' : '255,255,255';
 
@@ -266,7 +278,7 @@ main { max-width: 62rem; margin: 2rem auto 4rem; padding: 0 1.5rem; }
   background: transparent; color: rgba(${ink}, 0.82);
   border: 1px solid rgba(${ink}, 0.3);
 }
-.portal-btn:hover { border-color: ${escapeHtml(theme.primaryColor || '#4F46E5')}; color: ${light ? '#111827' : '#fff'}; }
+.portal-btn:hover { border-color: ${primary}; color: ${light ? '#111827' : '#fff'}; }
 .portal-note { margin: 0.6rem 0 0; font-size: 0.85rem; color: rgba(${ink}, 0.6); }
 footer {
   text-align: center; padding: 2rem;
@@ -380,7 +392,7 @@ ${hasCredits ? '<saas-credits></saas-credits>' : ''}
     // hardcoded /pricing the account widget used to assume.
     changePlanUrl: '#plans',
     preselect: preselect,
-    theme: { primaryColor: ${json(theme.primaryColor || null)} },
+    theme: { primaryColor: ${json(theme.primaryColor ? primary : null)} },
     supportEmail: ${json(theme.supportEmail || brandEmail || null)},
     // The token is the portal session's, so an expired one is re-minted by
     // signing in again HERE rather than anywhere in the app -- and the
@@ -406,4 +418,4 @@ function planUnavailable(reason) {
   return `<div class="alert alert-warning">${escapeHtml(reason)}</div>`;
 }
 
-module.exports = { planPage, planUnavailable, isLightColor, themeVars, FOOTER_STRINGS };
+module.exports = { planPage, planUnavailable, isLightColor, themeColors, themeVars, FOOTER_STRINGS };

@@ -203,6 +203,14 @@ describe('the contract confirmation', () => {
     assert.equal(h.updates(), 1, 'once');
   });
 
+  it('links a document that cannot be set, and does not try again at every purchase', async () => {
+    const endless: Served = { contentType: 'text/plain', body: Buffer.alloc(1024 * 1024 + 1, 'a') };
+    const h = harness({ consents: [{ key: 'agb', version: '9', url: 'https://demo.example/agb', documentUrl: 'https://demo.example/agb.txt' }], serves: endless });
+    for (let i = 0; i < 3; i += 1) assert.equal((await h.docs.forPurchase('demoapp', 'u1', 'subscription', 'en')).documents[0].attached, false);
+    assert.equal(h.fetches(), 1);
+    assert.equal(h.archive.length, 0);
+  });
+
   it('links a file served as a PDF that is none', async () => {
     const h = harness({ consents, serves: { contentType: 'application/pdf', body: Buffer.from('<html>login</html>') } });
     const out = await h.docs.forPurchase('example', 'u1', 'subscription', 'en');

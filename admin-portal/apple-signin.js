@@ -174,6 +174,9 @@ function appleCard({ existing, redirectBase }) {
           </div>`;
 }
 
+/** Where Apple's own page posts to; see registerAppleSignInRoutes. */
+const APPLE_CALLBACK_PATH = /^\/realms\/[^/]+\/broker\/apple\/endpoint\/?$/;
+
 /**
  * The broker callback bridge: Apple's form POST, answered with a GET of the
  * same URL. Only the parameters Keycloak reads are carried; Apple's one-off
@@ -191,7 +194,7 @@ function appleCallbackBridge(req, res) {
 }
 
 function registerAppleSignInRoutes(app, { keycloakIdpApi, requireSuperAdmin }) {
-  app.post('/realms/:realm/broker/apple/endpoint', appleCallbackBridge);
+  app.post('/realms/:realm/broker/apple/endpoint', appleCallbackBridge); // APPLE_CALLBACK_PATH
 
   app.post('/settings/identity-providers/apple', requireSuperAdmin, async (req, res) => {
     const form = req.body || {};
@@ -203,14 +206,14 @@ function registerAppleSignInRoutes(app, { keycloakIdpApi, requireSuperAdmin }) {
         const parsed = validateAppleForm(form, { requireKey: action === 'create' });
         const privateKey = parsed.privateKey || (stored && stored.config && stored.config.applePrivateKey) || '';
         if (parsed.errors.length || !privateKey) {
-          req.session.flash = { type: 'warning', message: escapeHtml(parsed.errors.join(' ') || 'A private key is required.') };
+          req.session.flash = { type: 'warning', message: parsed.errors.join(' ') || 'A private key is required.' };
           return res.redirect('/settings/identity-providers');
         }
         const body = appleIdpBody({ ...parsed, privateKey }, new Date(), stored);
         const result = stored ? await keycloakIdpApi('PUT', '/apple', body) : await keycloakIdpApi('POST', '', body);
         req.session.flash = result.ok || result.status === 201
           ? { type: 'success', message: `Sign in with Apple ${stored ? 'updated' : 'configured'}; client secret valid until ${body.config.appleSecretExpiresAt.slice(0, 10)}.` }
-          : { type: 'warning', message: `Failed to save Sign in with Apple: ${escapeHtml(String(result.data?.errorMessage || result.data?.error || result.status))}` };
+          : { type: 'warning', message: `Failed to save Sign in with Apple: ${String(result.data?.errorMessage || result.data?.error || result.status)}` };
       } else if (action === 'enable' || action === 'disable') {
         const current = await keycloakIdpApi('GET', '/apple');
         if (current.ok) await keycloakIdpApi('PUT', '/apple', { ...current.data, enabled: action === 'enable' });
@@ -220,7 +223,7 @@ function registerAppleSignInRoutes(app, { keycloakIdpApi, requireSuperAdmin }) {
         req.session.flash = { type: 'success', message: 'Sign in with Apple removed.' };
       }
     } catch (err) {
-      req.session.flash = { type: 'warning', message: `Error: ${escapeHtml(err.message)}` };
+      req.session.flash = { type: 'warning', message: `Error: ${err.message}` };
     }
     res.redirect('/settings/identity-providers');
   });
@@ -240,5 +243,6 @@ module.exports = {
   rotateAppleSecret,
   appleCard,
   appleCallbackBridge,
+  APPLE_CALLBACK_PATH,
   registerAppleSignInRoutes,
 };

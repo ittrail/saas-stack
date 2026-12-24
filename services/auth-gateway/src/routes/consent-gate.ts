@@ -7,9 +7,25 @@ import type {
   RedisClient,
   ThemeConfig,
 } from '@saas-stack/shared';
-import { consentFormValue, resolveLegalUrls } from '@saas-stack/shared';
+import {
+  appMcpNames,
+  consentFormValue,
+  mcpClaimants,
+  mcpResourceOwner,
+  mcpScopeOwner,
+  resolveLegalUrls,
+} from '@saas-stack/shared';
+import { pathSegment } from '../http/path-segment.js';
 import type { AuthGatewayConfig } from '../config.js';
+import { appSignIn } from '../services/app-sign-ins.js';
 import type { ConsentStore } from '../services/consent-store.js';
+import {
+  GATE_PASS_SECONDS,
+  checkAuthorizationRequest,
+  gatePassKey,
+  isDocumentClientId,
+  type CimdClients,
+} from '../services/cimd-clients.js';
 import { markDcrClientActive } from '../services/dcr-janitor.js';
 import { renderAccountSelector, resolveLocale } from '../templates/account-selector.js';
 import {
@@ -184,7 +200,8 @@ interface GateFlow {
   originalQuery: string;
   /**
    * An MCP sign-in (docs/mcp.md, "MCP sign-ins pass the consent gate"): entered at
-   * `/api/v1/_mcp/realms/:realm/auth` by a dynamically registered client. Its
+   * `/api/v1/_mcp/realms/:realm/auth` by a dynamically registered client or
+   * one that signs in by its metadata document. Its
    * login hop runs under the app's own client, its errors carry `iss`, and
    * its account switch comes back to the MCP gate. Everything else — the
    * gate, membership, `acceptNewUsers` — is the same machine.
@@ -247,6 +264,8 @@ export interface ConsentGateDeps {
    * closed.
    */
   mcpApps?: () => Promise<McpApp[]>;
+  /** The client metadata documents that may sign in; none when not given. */
+  cimdClients?: CimdClients;
 }
 
 /** An app that is an MCP server, as far as the MCP gate needs to know it. */
@@ -255,13 +274,51 @@ export interface McpApp {
   resourceUrl: string;
   /** The names of the app's declared MCP scopes. */
   scopes: string[];
+  /** `mcp.dcr.enabled`: the app takes MCP clients nobody set up for it. */
+  openToStrangers: boolean;
 }
+
+/**
+ * Where Traefik asks whether a request may go on to Keycloak's authorization
+ * endpoint (deploy/compose.yaml, the `keycloak-authorize` router).
+ */
+export const KEYCLOAK_EDGE_PATH = '/api/v1/_edge/keycloak-auth';
+
+/** The largest form Traefik forwards with the question (`maxBodySize`). */
+const EDGE_BODY_LIMIT = 65_536;
 
 /** How long an app's name and colours are remembered between sign-ins (audit F-25). */
 const PRESENTATION_TTL_MS = 60_000;
 
 export function gateReturnUri(gatewayPublicUrl: string): string {
   return `${gatewayPublicUrl.replace(/\/+$/, '')}/api/v1/_gate/return`;
+}
+
+/**
+ * The apps an MCP sign-in can be for, from the register, oldest first: the
+ * active ones that declare MCP, each with the scopes that are its own.
+ *
+ * A name two apps declare belongs to one of them (`mcpScopeOwner`), and so
+ * does a resource. Registering refuses a second one now; a record from before
+ * that must neither lead a sign-in to the wrong app's documents nor stop the
+ * owner's sign-ins as "another app's scopes".
+ */
+export function mcpAppsFrom(
+  rows: ReadonlyArray<{ appId: string; config: unknown; status: string; deletedAt: Date | null }>,
+): McpApp[] {
+  const claimants = mcpClaimants(rows);
+  return rows.flatMap((row) => {
+    const { appId, resourceUrl, scopes } = appMcpNames(row);
+    if (row.status !== 'active' || row.deletedAt || resourceUrl === undefined) return [];
+    if (mcpResourceOwner(claimants, resourceUrl) !== appId) return [];
+    const { mcp } = row.config as { mcp: { dcr?: { enabled?: unknown } } };
+    return [{
+      appId,
+      resourceUrl,
+      scopes: scopes.filter((scope) => mcpScopeOwner(claimants, scope) === appId),
+      openToStrangers: mcp.dcr?.enabled === true,
+    }];
+  });
 }
 
 /**
@@ -337,6 +394,7 @@ export function consentGateRoutes(deps: ConsentGateDeps) {
   const returnUri = gateReturnUri(gatewayPublicUrl);
   const consentUrl = `${gatewayPublicUrl}/api/v1/_consent`;
   const accountSelectorEnabled = config.ACCOUNT_SELECTOR_ENABLED;
+  const cimd: CimdClients = deps.cimdClients ?? { enabled: false, ids: new Set(), hosts: [] };
   const fetchImpl = deps.fetch ?? globalThis.fetch;
   const appRecord = deps.appRecord ?? (async () => null);
   // A cookie marked Secure never travels over plain http, which is what a
@@ -348,7 +406,7 @@ export function consentGateRoutes(deps: ConsentGateDeps) {
   const legal = resolveLegalUrls(config, keycloakPublicBase);
 
   function keycloakAuthUrl(realm: string, params: URLSearchParams): string {
-    const url = new URL(`${keycloakPublicBase}/realms/${realm}/protocol/openid-connect/auth`);
+    const url = new URL(`${keycloakPublicBase}/realms/${pathSegment(realm)}/protocol/openid-connect/auth`);
     for (const [k, v] of params) url.searchParams.set(k, v);
     return url.toString();
   }
@@ -683,14 +741,20 @@ export function consentGateRoutes(deps: ConsentGateDeps) {
     html(reply, (nonce) => (kind === 'declined' ? renderConsentDeclined({ ...data, nonce }) : renderConsentError({ ...data, nonce })));
   }
 
-  /** The stack's own "this could not be finished" page. The gate fails closed. */
+  /**
+   * The stack's own "this could not be finished" page. The gate fails closed.
+   *
+   * Without an app it is the platform's page and asks Keycloak for nothing: a
+   * refusal must not cost an admin call, and it has to work while Keycloak
+   * does not.
+   */
   async function errorPage(
     request: FastifyRequest,
     reply: FastifyReply,
     appId: string,
   ): Promise<void> {
     const locale = resolveLocale(request.headers['accept-language']);
-    const view = await presentation(appId);
+    const view = appId ? await presentation(appId) : platformPresentation();
     html(
       reply,
       (nonce) => renderConsentError({
@@ -702,6 +766,27 @@ export function consentGateRoutes(deps: ConsentGateDeps) {
         nonce,
       }),
       403,
+    );
+  }
+
+  /**
+   * The answer to an authorization request no client writes: 400, with OAuth's
+   * own word for it, because whoever reads this page is building that client.
+   */
+  function malformedPage(request: FastifyRequest, reply: FastifyReply, detail: string): void {
+    const view = platformPresentation();
+    html(
+      reply,
+      (nonce) => renderConsentError({
+        appName: view.appName,
+        theme: view.theme,
+        platformName: config.SHARED_REALM_DISPLAY_NAME,
+        legal,
+        locale: resolveLocale(request.headers['accept-language']),
+        detail: `invalid_request: ${detail}`,
+        nonce,
+      }),
+      400,
     );
   }
 
@@ -805,6 +890,10 @@ export function consentGateRoutes(deps: ConsentGateDeps) {
     }
     const params = new URLSearchParams(flow.originalQuery);
     params.set('redirect_uri', returnUri);
+    // This answer is for the gate, which reads a code in the query of a GET.
+    // The app gets its own from the last hop, the way it asked for.
+    params.delete('response_mode');
+    params.set('response_type', 'code');
     // Named with its app: Keycloak may hand this state back long after the
     // flow is gone (see FLOW_TTL), and the app is then the only way on.
     params.set('state', loginState(flowId, flow));
@@ -824,28 +913,65 @@ export function consentGateRoutes(deps: ConsentGateDeps) {
    * and dropped from the final hop by `continueRedirect`.
    */
   function mcpLoginPrompt(original: URLSearchParams): 'login' | 'create' | null {
-    const prompt = original.get('prompt');
-    if (prompt === 'create') return 'create';
-    if (prompt === 'login' || original.has('max_age')) return 'login';
+    const prompts = promptList(original);
+    if (prompts.includes('create')) return 'create';
+    if (prompts.includes('login') || original.has('max_age')) return 'login';
     return null;
+  }
+
+  /** `prompt` is a list, to Keycloak as in the specification: `login consent` asks for a login too. */
+  function promptList(params: URLSearchParams): string[] {
+    return (params.get('prompt') ?? '').split(/\s+/).filter(Boolean);
   }
 
   /**
    * On to Keycloak with the app's own parameters, and out to the app.
    *
-   * `prompt=login` and `max_age` are dropped once this flow has driven a login
-   * of its own: they have already been honoured, and leaving them in would ask
-   * for the password a second time on the way back from the gate. An MCP
-   * flow's `prompt=create` goes the same way (see `mcpLoginPrompt`).
+   * `prompt=login`, `prompt=create` and `max_age` are dropped once this flow
+   * has driven a login of its own: they have already been honoured, and leaving
+   * them in would ask for the password, or for another new account, a second
+   * time on the way back from the gate.
    */
-  function continueRedirect(reply: FastifyReply, flow: GateFlow): void {
+  async function continueRedirect(request: FastifyRequest, reply: FastifyReply, flow: GateFlow): Promise<void> {
     const params = new URLSearchParams(flow.originalQuery);
     if (flow.loginHops > 0) {
-      const prompt = params.get('prompt');
-      if (prompt === 'login' || (flow.mcp && prompt === 'create')) params.delete('prompt');
+      const rest = promptList(params).filter((p) => p !== 'login' && p !== 'create');
+      if (rest.length > 0) params.set('prompt', rest.join(' '));
+      else params.delete('prompt');
       params.delete('max_age');
     }
-    reply.redirect(keycloakAuthUrl(flow.realm, params), 302);
+    const url = keycloakAuthUrl(flow.realm, params);
+    if (!(await letThrough(request, flow, url))) {
+      await errorPage(request, reply, flow.appId);
+      return;
+    }
+    reply.redirect(url, 302);
+  }
+
+  /**
+   * Note that this gate let exactly this request through, when its client is
+   * the app's own or one that signs in by a metadata document.
+   *
+   * Either id is public, so anybody can write a link that goes straight to
+   * Keycloak's authorization endpoint and skips the gate. The question Traefik
+   * asks there (KEYCLOAK_EDGE_PATH) is answered by this note, once. The app's
+   * own is this app's: at another one's door it met the wrong documents.
+   *
+   * False when a document's could not be written: the request would only come
+   * back here, again and again. An app's goes on without: the question is then
+   * answered for want of Redis (`edge`).
+   */
+  async function letThrough(request: FastifyRequest, flow: GateFlow, url: string): Promise<boolean> {
+    const params = new URL(url).searchParams;
+    const clientId = params.get('client_id') ?? '';
+    if (flow.mcp ? !cimd.ids.has(clientId) : !consent || clientId !== `${flow.appId}-app`) return true;
+    try {
+      await redis.set(gatePassKey(flow.realm, params), '1', GATE_PASS_SECONDS);
+      return true;
+    } catch (err) {
+      request.log.error({ err, appId: flow.appId }, 'Consent flow: the gate could not note that it let the request through');
+      return !flow.mcp;
+    }
   }
 
   /** Where an MCP client is steered to authorize, for one realm. */
@@ -940,7 +1066,9 @@ export function consentGateRoutes(deps: ConsentGateDeps) {
     if (!(await admitToApp(request, reply, flow))) return false;
     if (flow.mcp) {
       const clientId = new URLSearchParams(flow.originalQuery).get('client_id');
-      if (clientId) {
+      // The register is of clients that registered themselves; one that has a
+      // document is shared by everybody and never cleaned up for want of use.
+      if (clientId && !isDocumentClientId(clientId)) {
         try {
           await markDcrClientActive(redis, clientId);
         } catch (err) {
@@ -961,6 +1089,11 @@ export function consentGateRoutes(deps: ConsentGateDeps) {
     const originalParams = new URLSearchParams(flow.originalQuery);
     const switchParams = new URLSearchParams(flow.originalQuery);
     switchParams.set('prompt', 'login');
+    const continueUrl = keycloakAuthUrl(flow.realm, originalParams);
+    if (!(await letThrough(request, flow, continueUrl))) {
+      await errorPage(request, reply, flow.appId);
+      return;
+    }
 
     html(
       reply,
@@ -969,7 +1102,7 @@ export function consentGateRoutes(deps: ConsentGateDeps) {
         userEmail: flow.userEmail ?? '',
         appName: view.appName,
         theme: view.theme,
-        continueUrl: keycloakAuthUrl(flow.realm, originalParams),
+        continueUrl,
         // A switch comes back through the gate, never straight to Keycloak:
         // the person who signs in instead has to meet the gate too, and
         // Keycloak alone would hand the client a code for them without it.
@@ -1030,11 +1163,11 @@ export function consentGateRoutes(deps: ConsentGateDeps) {
     // `prompt=login` means the app wants a password typed. Probing for a
     // session first would be a wasted round trip, so go straight to the login
     // form — and come back here afterwards, which is the part that matters.
-    // An MCP flow also goes there for `prompt=create` and `max_age`, which
-    // must be honoured before the gate rather than after it
-    // (`mcpLoginPrompt`).
+    // So does `prompt=create`, or the new person would never meet the gate. An
+    // MCP flow also goes there for `max_age`, which must be honoured before the
+    // gate rather than after it (`mcpLoginPrompt`).
     const original = new URLSearchParams(queryString);
-    if (original.get('prompt') === 'login' || (mcp && mcpLoginPrompt(original) !== null)) {
+    if (['login', 'create'].includes(original.get('prompt') ?? '') || (mcp && mcpLoginPrompt(original) !== null)) {
       flow.loginHops = 1;
       await saveFlow(flowId, flow);
       await loginRedirect(request, reply, flow, flowId);
@@ -1095,7 +1228,7 @@ export function consentGateRoutes(deps: ConsentGateDeps) {
       let userId: string;
       try {
         const tokenRes = await fetchImpl(
-          `${keycloakBase}/realms/${flow.realm}/protocol/openid-connect/token`,
+          `${keycloakBase}/realms/${pathSegment(flow.realm)}/protocol/openid-connect/token`,
           {
             method: 'POST',
             headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
@@ -1141,7 +1274,7 @@ export function consentGateRoutes(deps: ConsentGateDeps) {
           return;
         }
         if (!(await admit(request, reply, flow))) return;
-        continueRedirect(reply, flow);
+        await continueRedirect(request, reply, flow);
         return;
       }
 
@@ -1193,7 +1326,7 @@ export function consentGateRoutes(deps: ConsentGateDeps) {
         return;
       }
       if (!(await admit(request, reply, flow))) return;
-      continueRedirect(reply, flow);
+      await continueRedirect(request, reply, flow);
     });
 
     // ── Keycloak hands a fresh login back ───────────────────────────────────
@@ -1335,7 +1468,7 @@ export function consentGateRoutes(deps: ConsentGateDeps) {
       await redis.del(`gate:${flowId}`);
       clearGateCookie(reply, flowId);
       if (!(await admit(request, reply, flow))) return;
-      continueRedirect(reply, flow);
+      await continueRedirect(request, reply, flow);
     });
 
     // ── The MCP gate ────────────────────────────────────────────────────────
@@ -1358,6 +1491,22 @@ export function consentGateRoutes(deps: ConsentGateDeps) {
       }
       const queryString = request.url.split('?')[1] ?? '';
       const params = new URLSearchParams(queryString);
+
+      // A document that is not listed, or a request no client writes: refused
+      // here as Traefik's question would refuse it, before a flow exists. It
+      // also rules out a parameter given twice, of which this gate would read
+      // one and what is behind it maybe the other.
+      const asked = checkAuthorizationRequest(cimd, { method: request.method, uri: request.url });
+      if (asked.verdict === 'malformed') {
+        request.log.warn({ reason: asked.reason }, 'MCP sign-in refused: malformed');
+        malformedPage(request, reply, asked.reason);
+        return;
+      }
+      if (asked.verdict === 'refused') {
+        request.log.warn({ clientId: params.get('client_id'), reason: asked.reason }, 'MCP sign-in refused');
+        await errorPage(request, reply, '');
+        return;
+      }
 
       // No gate built: nothing to ask, and discovery does not steer anybody
       // here in that case either. Keycloak, exactly as asked.
@@ -1423,9 +1572,122 @@ export function consentGateRoutes(deps: ConsentGateDeps) {
         return;
       }
 
+      // The app's opt-in to clients nobody set up covers these as well: a
+      // document is another way to be such a client, not another kind of one.
+      if (asked.verdict === 'listed' && !app.openToStrangers) {
+        request.log.warn({ appId: app.appId, clientId }, 'MCP sign-in refused: the app does not take clients it does not know (mcp.dcr.enabled)');
+        await errorPage(request, reply, app.appId);
+        return;
+      }
+
       await startFlow(request, reply, app.appId, realm, queryString, { mcp: true });
     });
   };
 
-  return { plugin, startFlow };
+  /**
+   * The answer for a request that names no metadata document: an app's own
+   * sign-in needs a pass from the gate, every other client's does not.
+   *
+   * The apps' sign-ins do not depend on Redis, here as at the gate
+   * (`startFlow`). Without it the gate cannot park one and sends it straight
+   * back, so what Redis cannot answer, or cannot keep, goes on to Keycloak.
+   */
+  async function appMayPass(request: FastifyRequest, reply: FastifyReply, uri: string, realm: string): Promise<void> {
+    const body = typeof request.body === 'string' ? request.body : undefined;
+    const signIn = appSignIn({ uri, body }, { realm, returnUri });
+    if (!signIn) {
+      reply.status(204).send();
+      return;
+    }
+    const { appId, params } = signIn;
+    if (signIn.hidden) {
+      request.log.warn({ appId }, 'Sign-in refused before Keycloak: a request object hides what is asked for');
+      await errorPage(request, reply, '');
+      return;
+    }
+    let passed: boolean;
+    try {
+      const pass = gatePassKey(realm, params);
+      passed = await redis.delIfValue(pass, '1');
+      if (!passed) await redis.set(`${pass}:sent-to-gate`, '1', 60);
+    } catch (err) {
+      request.log.error({ err, appId }, 'Whether a sign-in passed the gate could not be looked up; letting it through');
+      passed = true;
+    }
+    if (passed) {
+      reply.status(204).send();
+      return;
+    }
+    // A silent check in a frame of the app's page: the gate's cookie does not
+    // travel there, and a page of ours would be seen by nobody. The app gets
+    // the answer that makes it start a sign-in people can see.
+    if (params.get('prompt') === 'none' && request.headers['sec-fetch-dest'] === 'iframe') {
+      const flow: GateFlow = { appId, realm, originalQuery: params.toString(), secret: '', loginHops: 0, probeHops: 0 };
+      await errorToApp(request, reply, flow, 'login_required', 'a silent sign-in starts at the gateway');
+      return;
+    }
+    reply.redirect(appGateUrl(appId, params), 303);
+  }
+
+  const edge = async (fastify: FastifyInstance): Promise<void> => {
+    // ── May this request go on to Keycloak? ─────────────────────────────────
+    //
+    // Traefik asks before it passes anything to an authorization endpoint
+    // (docs/mcp.md, "Client ID Metadata Documents"). A 2xx lets the request
+    // through; any other answer goes to the browser as it is. For a metadata
+    // document the realm is not read: Keycloak's policy exists in the shared
+    // realm only, and one spelled some other way must not be a way around the
+    // question.
+    //
+    // A plugin of its own, on a port of its own (index.ts): it needs nothing
+    // of Keycloak, so it answers from the first second of a start, while the
+    // rest of this service still waits for Keycloak and says so by not
+    // listening. Every sign-in to Keycloak hangs on it.
+    fastify.removeAllContentTypeParsers();
+    fastify.addContentTypeParser('*', { parseAs: 'string' }, (_req, body, done) => { done(null, body); });
+    fastify.all(KEYCLOAK_EDGE_PATH, { bodyLimit: EDGE_BODY_LIMIT }, async (request, reply) => {
+      const method = request.headers['x-forwarded-method'];
+      const uri = request.headers['x-forwarded-uri'];
+      if (typeof method !== 'string' || typeof uri !== 'string') {
+        malformedPage(request, reply, 'no forwarded request to judge');
+        return;
+      }
+      const asked = checkAuthorizationRequest(cimd, {
+        method,
+        uri,
+        body: typeof request.body === 'string' ? request.body : undefined,
+        contentType: request.headers['content-type'],
+      });
+      if (asked.verdict === 'malformed') {
+        request.log.warn({ reason: asked.reason }, 'Authorization request refused before Keycloak: malformed');
+        malformedPage(request, reply, asked.reason);
+        return;
+      }
+      if (asked.verdict === 'refused') {
+        request.log.warn({ reason: asked.reason }, 'Authorization request refused before Keycloak');
+        await errorPage(request, reply, '');
+        return;
+      }
+      if (!consent || !deps.sharedRealmName) {
+        reply.status(204).send();
+        return;
+      }
+      if (asked.verdict === 'pass') {
+        await appMayPass(request, reply, uri, deps.sharedRealmName);
+        return;
+      }
+      let passed: boolean;
+      try {
+        passed = await redis.delIfValue(gatePassKey(deps.sharedRealmName, asked.params), '1');
+      } catch (err) {
+        request.log.error({ err }, 'MCP sign-in refused: whether it passed the gate could not be looked up');
+        await errorPage(request, reply, '');
+        return;
+      }
+      if (passed) reply.status(204).send();
+      else reply.redirect(mcpGateUrl(deps.sharedRealmName, asked.params), 302);
+    });
+  };
+
+  return { plugin, edge, startFlow };
 }

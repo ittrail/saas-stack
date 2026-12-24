@@ -1,3 +1,4 @@
+import { ValidationError } from './errors.js';
 import { encryptSecret, type SecretEnvelopeMessages } from './secrets.js';
 import { redactStoresConfig } from './app-stores.js';
 import type { AppSmtpConfig } from './mail-templates.js';
@@ -106,6 +107,10 @@ export interface DeclaredAppSmtpConfig {
  * keeps whatever was already stored. Re-registering an app without restating
  * its secret must not silently break its mail, and it must not silently store
  * the string `__redacted__` as the password either.
+ *
+ * It is kept for the server and the login it was given for, and for nothing
+ * else: whoever may change the declaration need not know the password, and a
+ * new host would be sent the old one.
  */
 export function sealAppSmtpConfig(
   declared: DeclaredAppSmtpConfig,
@@ -126,11 +131,27 @@ export function sealAppSmtpConfig(
   if (supplied && supplied !== SMTP_PASSWORD_REDACTED) {
     if (!encryptionPassword) throw new SmtpPasswordNotEncryptableError();
     sealed.passwordEnc = encryptSecret(supplied, encryptionPassword, SMTP_MESSAGES);
-  } else if (stored?.passwordEnc) {
+  } else if (stored?.passwordEnc && sealed.user) {
+    if (!sameLogin(sealed, stored)) {
+      throw new ValidationError(
+        'email.smtp names another server, port, user or kind of connection than the stored password was given for. ' +
+          'Declare the password again.',
+        { path: 'email.smtp.password' },
+      );
+    }
     sealed.passwordEnc = stored.passwordEnc;
   }
 
   return sealed;
+}
+
+/** Whether the password of `stored` would go to the same place, as the same user, at least as well protected. */
+function sameLogin(next: AppSmtpConfig, stored: AppSmtpConfig): boolean {
+  return next.host.toLowerCase() === stored.host.toLowerCase()
+    && next.port === stored.port
+    && next.secure === stored.secure
+    && next.user === stored.user
+    && (next.requireTls !== false || stored.requireTls === false);
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

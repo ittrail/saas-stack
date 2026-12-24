@@ -18,9 +18,9 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
-	"encoding/base64"
 	"fmt"
 	"html/template"
 	"log"
@@ -154,7 +154,13 @@ func main() {
 		log.Fatalf("stack client: %v", err)
 	}
 
-	app := &webapp{client: client, sessions: newSessions()}
+	logins, err := stack.NewCookieStore(env("SESSION_SECRET", rand.Text()+rand.Text()))
+	if err != nil {
+		log.Fatalf("login cookies: %v", err)
+	}
+	logins.Insecure = !overHTTPS
+
+	app := &webapp{client: client, logins: logins, sessions: newSessions()}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", app.home)
@@ -177,6 +183,7 @@ func main() {
 
 type webapp struct {
 	client   *stack.Client
+	logins   *stack.CookieStore
 	sessions *sessions
 }
 
@@ -185,9 +192,9 @@ func (a *webapp) home(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	sess := a.sessions.get(r)
+	sess := a.current(r)
 	data := pageData{AppName: appName, AppID: appID}
-	if sess != nil && sess.User.Subject != "" {
+	if sess != nil {
 		data.SignedIn = true
 		data.User = sess.User
 		data.AppAccess = sess.AppAccess
@@ -201,10 +208,42 @@ func (a *webapp) home(w http.ResponseWriter, r *http.Request) {
 	_ = homeTemplate.Execute(w, data)
 }
 
+// current is the session of this request, if the person may still be signed in.
+//
+// The stack cannot end a session that lives here, so the app asks: with the
+// refresh token, whenever the access token has ended. invalid_grant is the
+// realm's answer for a session that is over, after a sign-out elsewhere, a
+// suspension or a deletion. Anything else is no answer, and the session goes on.
+func (a *webapp) current(r *http.Request) *session {
+	sess := a.sessions.get(r)
+	if sess == nil {
+		return nil
+	}
+	// An unverified read of a token this app only carries.
+	payload, err := stack.DecodeJWTPayload(sess.AccessToken)
+	over := time.Since(sess.SignedInAt) > 10*time.Hour
+	if !over && err == nil && stack.IsExpiring(payload, 30*time.Second) {
+		tokens, err := a.client.Refresh(r.Context(), sess.RefreshToken)
+		if err != nil {
+			e, _ := stack.AsError(err)
+			over = (e != nil && e.OAuthError == "invalid_grant") || stack.IsExpiring(payload, -time.Hour)
+		} else {
+			fresh := *sess
+			fresh.AccessToken, fresh.RefreshToken = tokens.AccessToken, tokens.RefreshToken
+			fresh.IDToken = cmp.Or(tokens.IDToken, sess.IDToken)
+			sess = &fresh
+		}
+	}
+	if over {
+		sess = nil
+	}
+	a.sessions.replace(r, sess)
+	return sess
+}
+
 func (a *webapp) login(w http.ResponseWriter, r *http.Request) {
-	sess := a.sessions.ensure(w, r)
-	req, err := a.client.CreateAuthorizationRequest(r.Context(), sess.store(), &stack.AuthOptions{
-		ReturnTo: "/",
+	req, err := a.client.CreateAuthorizationRequest(r.Context(), a.logins.For(w, r), &stack.AuthOptions{
+		ReturnTo: r.URL.Query().Get("returnTo"),
 	})
 	if err != nil {
 		a.fail(w, "could not start the sign-in", err)
@@ -214,9 +253,7 @@ func (a *webapp) login(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *webapp) callback(w http.ResponseWriter, r *http.Request) {
-	sess := a.sessions.ensure(w, r)
-
-	result, err := a.client.HandleCallback(r.Context(), sess.store(), r.URL.Query())
+	result, err := a.client.HandleCallback(r.Context(), a.logins.For(w, r), r.URL.Query())
 	if err != nil {
 		// The code is what an app decides on — never the message.
 		switch stack.CodeOf(err) {
@@ -240,31 +277,25 @@ func (a *webapp) callback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	sess.mu.Lock()
-	sess.User = result.User
-	sess.AccessToken = result.Tokens.AccessToken
-	sess.RefreshToken = result.Tokens.RefreshToken
-	sess.IDToken = result.Tokens.IDToken // the logout hint
-	sess.AppAccess = result.Claims.AppAccess()
-	sess.RealmRoles = result.Claims.RealmRoles()
-	sess.mu.Unlock()
+	a.sessions.start(w, r, &session{
+		User:         result.User,
+		SignedInAt:   time.Now(),
+		AccessToken:  result.Tokens.AccessToken,
+		RefreshToken: result.Tokens.RefreshToken,
+		IDToken:      result.Tokens.IDToken, // the logout hint
+		AppAccess:    result.Claims.AppAccess(),
+		RealmRoles:   result.Claims.RealmRoles(),
+	})
 
-	// The SDK never redirects to ReturnTo; validate it first. Anything that is
-	// not a same-site path is an open redirect waiting to happen.
-	to := result.Transaction.ReturnTo
-	if !strings.HasPrefix(to, "/") || strings.HasPrefix(to, "//") {
-		to = "/"
-	}
-	http.Redirect(w, r, to, http.StatusFound)
+	// Always a path of this app, or empty: the SDK keeps nothing else.
+	http.Redirect(w, r, cmp.Or(result.Transaction.ReturnTo, "/"), http.StatusFound)
 }
 
 func (a *webapp) logout(w http.ResponseWriter, r *http.Request) {
 	sess := a.sessions.get(r)
 	hint := ""
 	if sess != nil {
-		sess.mu.RLock()
 		hint = sess.IDToken
-		sess.mu.RUnlock()
 	}
 
 	url, err := a.client.LogoutURL(r.Context(), stack.LogoutOptions{
@@ -289,42 +320,28 @@ func (a *webapp) fail(w http.ResponseWriter, what string, err error) {
 // ── Sessions ───────────────────────────────────────────────────────────────
 //
 // A cookie and a map. A real app has a session library; the SDK cares about
-// neither, which is the point of stack.FuncStore.
+// neither, which is the point of stack.TransactionStore.
+//
+// A session exists only for somebody who has signed in, and gets its id at that
+// moment: an id that was in the browser before the sign-in is never taken over,
+// because somebody else may have put it there. Until then the login lives in a
+// signed cookie of its own. An app whose session library starts one for every
+// visitor backs stack.FuncStore with it instead, and gives the session a new id
+// at the callback.
 
 const sessionCookie = "gosdk_session"
 
+var overHTTPS = strings.HasPrefix(appURL, "https://")
+
+// session is never changed once it is in the map: a refresh puts a new one there.
 type session struct {
-	mu           sync.RWMutex
 	User         stack.User
+	SignedInAt   time.Time
 	AccessToken  string
 	RefreshToken string
 	IDToken      string
 	AppAccess    []string
 	RealmRoles   []string
-
-	// The one login-transaction slot, exactly like a session field would be.
-	tx    *stack.Transaction
-	hasTx bool
-}
-
-// store hands the SDK this session's single transaction slot.
-func (s *session) store() stack.TransactionStore {
-	return stack.FuncStore(
-		func(context.Context) (stack.Transaction, bool, error) {
-			s.mu.RLock()
-			defer s.mu.RUnlock()
-			if !s.hasTx {
-				return stack.Transaction{}, false, nil
-			}
-			return *s.tx, true, nil
-		},
-		func(_ context.Context, tx *stack.Transaction) error {
-			s.mu.Lock()
-			defer s.mu.Unlock()
-			s.tx, s.hasTx = tx, tx != nil
-			return nil
-		},
-	)
 }
 
 type sessions struct {
@@ -344,24 +361,35 @@ func (s *sessions) get(r *http.Request) *session {
 	return s.m[c.Value]
 }
 
-func (s *sessions) ensure(w http.ResponseWriter, r *http.Request) *session {
-	if sess := s.get(r); sess != nil {
-		return sess
+// replace puts sess where this request's session is, or ends that one. A session
+// that was signed out meanwhile stays out.
+func (s *sessions) replace(r *http.Request, sess *session) {
+	c, err := r.Cookie(sessionCookie)
+	if err != nil {
+		return
 	}
-	b := make([]byte, 24)
-	_, _ = rand.Read(b)
-	id := base64.RawURLEncoding.EncodeToString(b)
-	sess := &session{}
 	s.mu.Lock()
+	defer s.mu.Unlock()
+	if sess == nil {
+		delete(s.m, c.Value)
+	} else if s.m[c.Value] != nil {
+		s.m[c.Value] = sess
+	}
+}
+
+func (s *sessions) start(w http.ResponseWriter, r *http.Request, sess *session) {
+	id := rand.Text()
+	s.mu.Lock()
+	if old, err := r.Cookie(sessionCookie); err == nil {
+		delete(s.m, old.Value)
+	}
 	s.m[id] = sess
 	s.mu.Unlock()
 	http.SetCookie(w, &http.Cookie{
 		Name: sessionCookie, Value: id, Path: "/",
-		HttpOnly: true, SameSite: http.SameSiteLaxMode,
-		Secure:  strings.HasPrefix(appURL, "https://"),
+		HttpOnly: true, SameSite: http.SameSiteLaxMode, Secure: overHTTPS,
 		Expires: time.Now().Add(8 * time.Hour),
 	})
-	return sess
 }
 
 func (s *sessions) destroy(w http.ResponseWriter, r *http.Request) {

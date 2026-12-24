@@ -7,12 +7,13 @@
 const assert = require('node:assert/strict');
 const { describe, it } = require('node:test');
 const {
-  registerCancelRoutes, resolveLanguage, signToken, verifyToken, parseForm, createRateLimiter, clientIp, LANGUAGES, CANCEL_STRINGS,
+  registerCancelRoutes, resolveLanguage, signToken, verifyToken, parseForm, LANGUAGES, CANCEL_STRINGS,
 } = require('../cancel');
+const { createRateLimiter, clientIp } = require('../visitor-limit');
 
 const SECRET = 'test-secret';
 
-function harness({ paygate = async () => ({ ok: true, status: 201, data: { data: { id: 'req-1', receivedAt: '2026-10-23T14:05:00.000Z', outcome: 'not_found' } } }), now = () => Date.parse('2026-10-23T14:00:00Z'), appStatus = 'active' } = {}) {
+function harness({ paygate = async () => ({ ok: true, status: 201, data: { data: { id: 'req-1', receivedAt: '2026-10-23T14:05:00.000Z', outcome: 'not_found' } } }), now = () => Date.parse('2026-10-23T14:00:00Z'), appStatus = 'active', down = {} } = {}) {
   const routes = new Map();
   const calls = [];
   const app = {
@@ -20,8 +21,8 @@ function harness({ paygate = async () => ({ ok: true, status: 201, data: { data:
     post: (path, handler) => routes.set(`POST ${path}`, handler),
   };
   registerCancelRoutes(app, {
-    platformApi: async (_m, path) => (path.includes('/apps/demoapp') ? { ok: true, data: { appId: 'demoapp', displayName: 'Demo App', status: appStatus } } : { ok: false, status: 404 }),
-    authGatewayApi: async () => ({ ok: true, data: { data: { displayName: 'Demo App', primaryColor: '#ff6600' } } }),
+    platformApi: async (_m, path) => (down.platform ? Promise.reject(new Error('fetch failed')) : path.includes('/apps/demoapp') ? { ok: true, data: { appId: 'demoapp', displayName: 'Demo App', status: appStatus } } : { ok: false, status: 404 }),
+    authGatewayApi: async () => (down.gateway ? Promise.reject(new Error('fetch failed')) : { ok: true, data: { data: { displayName: 'Demo App', primaryColor: '#ff6600' } } }),
     paygateApi: async (method, path, body) => { calls.push({ method, path, body }); return paygate(method, path, body); },
     secret: SECRET,
     brandName: 'Example SaaS Stack',
@@ -84,6 +85,45 @@ describe('the form', () => {
     assert.equal(parseForm({ ...filled, name: ' ' }, 'de').errors.length, 1);
     assert.equal(parseForm({ ...filled, email: 'nope' }, 'en').errors[0], 'Please enter a valid email address.');
     assert.match(parseForm({ ...filled, kind: 'extraordinary' }, 'de').errors[0], /Grund/);
+  });
+});
+
+describe('the address on the form', () => {
+  it('is any address a person can have, and never the browser\'s to refuse', async () => {
+    const taken = (email) => parseForm({ ...filled, email }, 'en').errors.length === 0;
+    for (const email of ['ada@example.org', "o'neill@example.org", 'jörg@example.org', 'ada@bücher.example', 'a&b/c@example.org', 'ada+x@mail.example.org']) {
+      assert.ok(taken(email), email);
+    }
+    for (const email of ['', 'ada', 'ada@', '@example.org', 'ada@example', 'ada @example.org', 'a@b@example.org']) assert.ok(!taken(email), email);
+    const page = await harness().call('GET', '/apps/:appId/cancel');
+    assert.match(page.body, /<input type="text" inputmode="email" id="email" name="email" required/);
+  });
+
+  it('is asked for again when PayGate does not take it', async () => {
+    const { call } = harness({ paygate: async () => ({ ok: false, status: 400, data: { error: 'VALIDATION_ERROR' } }) });
+    const summary = await call('POST', '/apps/:appId/cancel', { body: filled });
+    const token = /name="token" value="([^"]+)"/.exec(summary.body)[1];
+    const out = await call('POST', '/apps/:appId/cancel/confirm', { body: { lang: 'de', token } });
+    assert.equal(out.status, 400);
+    assert.match(out.body, /data-testid="cancel-errors">[^<]*E-Mail-Adresse[^<]*office@example\.test/);
+    assert.match(out.body, /value="ada@example\.org"/);
+    assert.match(out.body, /value="Ada Lovelace"/);
+    assert.doesNotMatch(out.body, /cancel-confirm|erneut/);
+  });
+});
+
+describe('the name on the form', () => {
+  it('is one line of the length a name has, as it goes into a mail', () => {
+    const name = (value) => parseForm({ ...filled, name: value }, 'en').form.name;
+    assert.equal(name('  Ada\r\n\r\nLovelace\t\u2028 King \u0007 '), 'Ada Lovelace King');
+    assert.equal(name('Ä. Øster-Ünlü & Söhne GmbH & Co. KG'), 'Ä. Øster-Ünlü & Söhne GmbH & Co. KG');
+    assert.equal(name('x'.repeat(500)).length, 120);
+    assert.equal(parseForm({ ...filled, name: '\r\n\u200b' }, 'en').errors.length, 1);
+  });
+  it('and the contract\'s number are the only lines; the reason keeps its paragraphs', () => {
+    const { form } = parseForm({ ...filled, contractRef: 'A-1\nB', reason: 'one\n\ntwo' }, 'en');
+    assert.equal(form.contractRef, 'A-1 B');
+    assert.equal(form.reason, 'one\n\ntwo');
   });
 });
 
@@ -154,7 +194,7 @@ describe('the three pages', () => {
   });
 
   it('a cancellation PayGate did not take is NOT reported as received', async () => {
-    const { call } = harness({ paygate: async () => ({ ok: false, status: 502, data: {} }) });
+    const { call } = harness({ paygate: async () => ({ ok: false, status: 429, data: {} }) });
     const summary = await call('POST', '/apps/:appId/cancel', { body: filled });
     const token = /name="token" value="([^"]+)"/.exec(summary.body)[1];
     const out = await call('POST', '/apps/:appId/cancel/confirm', { body: { lang: 'de', token } });
@@ -162,6 +202,40 @@ describe('the three pages', () => {
     assert.match(out.body, /NICHT eingegangen/);
     assert.match(out.body, /office@example\.test/);
     assert.doesNotMatch(out.body, /cancel-done/);
+  });
+
+  it('says so when nobody knows whether the cancellation arrived', async () => {
+    const answers = [async () => { throw new Error('fetch failed'); }, async () => ({ ok: false, status: 500, data: null })];
+    for (const paygate of answers) {
+      const { call } = harness({ paygate });
+      const summary = await call('POST', '/apps/:appId/cancel', { body: filled });
+      const token = /name="token" value="([^"]+)"/.exec(summary.body)[1];
+      const out = await call('POST', '/apps/:appId/cancel/confirm', { body: { lang: 'de', token } });
+      assert.equal(out.status, 502);
+      assert.match(out.body, /nicht sicher, ob Ihre Kündigung eingegangen ist/);
+      assert.match(out.body, /E-Mail an ada@example\.org/);
+      assert.match(out.body, /office@example\.test/);
+      assert.match(out.body, /data-testid="cancel-confirm"/);
+      assert.doesNotMatch(out.body, /NICHT eingegangen|cancel-done/);
+    }
+  });
+
+  it('arrives while the services that only dress the page are away', async () => {
+    const down = {};
+    const { call, calls } = harness({ down });
+    down.gateway = true;
+    assert.equal((await call('GET', '/apps/:appId/cancel')).status, 200);
+    const summary = await call('POST', '/apps/:appId/cancel', { body: filled });
+    assert.equal(summary.status, 200);
+    const token = /name="token" value="([^"]+)"/.exec(summary.body)[1];
+    down.platform = true;
+    const done = await call('POST', '/apps/:appId/cancel/confirm', { body: { lang: 'de', token } });
+    assert.equal(done.status, 200);
+    assert.match(done.body, /Ihre Kündigung ist eingegangen/);
+    assert.equal(calls.length, 1);
+    const forged = await call('POST', '/apps/:appId/cancel/confirm', { body: { lang: 'de', token: `${token}x` } });
+    assert.equal(forged.status, 503);
+    assert.equal(calls.length, 1);
   });
 
   it('an expired or forged summary sends the person back to the form', async () => {

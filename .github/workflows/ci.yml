@@ -27,6 +27,19 @@ jobs:
     name: lint, typecheck, unit tests, widget bundle
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    # PayGate's tests that need rows and migrations create their own databases
+    # here. Without the variable they are skipped.
+    services:
+      postgres:
+        image: postgres:17.11-alpine
+        env:
+          POSTGRES_PASSWORD: test
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 3s
+          --health-timeout 3s --health-retries 20
+    env:
+      PAYGATE_TEST_DATABASE_URL: postgres://postgres:test@localhost:5432/postgres
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -142,6 +155,8 @@ jobs:
       - run: bash scripts/check-compose-floor.sh
       # On a server with TLS, the development stack's gate also serves the demo app.
       - run: bash scripts/check-dev-gate.sh
+      # Traefik and the gate log the path of a request, never its query.
+      - run: bash scripts/check-proxy-logs.sh
       - run: docker compose config --quiet
         working-directory: docker_compose_mail_test
 

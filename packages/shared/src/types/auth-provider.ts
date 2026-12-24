@@ -1,3 +1,4 @@
+import type { AppMcpNames } from '../mcp-ownership.js';
 import type { SuspensionResult, UserSuspension } from '../suspension.js';
 
 export interface TenantConfig {
@@ -162,8 +163,8 @@ export interface McpConfig {
   dcr?: McpDcrConfig;
   /**
    * A static, public client for a command-line tool of the app's own (the Git
-   * Credential Manager, say), signing in with a loopback redirect or the
-   * device flow and receiving tokens that carry the app's MCP scopes. The
+   * Credential Manager, say), signing in with a loopback redirect, or the
+   * device flow where declared, and receiving tokens that carry the app's MCP scopes. The
    * client is converged in place, never recreated. A configuration WITHOUT
    * this field only DISABLES the client (deleting would end every user's
    * stored sign-in, and an ordinary restart with the setting unset would do
@@ -177,6 +178,8 @@ export interface McpCliClientConfig {
   /** `^[a-z0-9-]{3,64}$`, and never an app's own `<appId>-app` client. */
   clientId: string;
   displayName: string;
+  /** Sign-in on a machine without a browser, by a code entered on another device. Off unless declared. */
+  deviceFlow?: boolean;
 }
 
 /**
@@ -351,8 +354,10 @@ export interface AuthProvider {
   createUser(tenantId: string, user: CreateUserInput): Promise<UserResult>;
   getUser(tenantId: string, userId: string): Promise<UserResult>;
   getUserByEmail(tenantId: string, email: string): Promise<UserResult | null>;
+  /** An enable of a suspended account is a `UserSuspendedError`. */
   updateUser(tenantId: string, userId: string, data: UpdateUserInput): Promise<UserResult>;
-  deleteUser(tenantId: string, userId: string): Promise<void>;
+  /** So is a deletion, unless the order says that it means a suspended account too. */
+  deleteUser(tenantId: string, userId: string, evenIfSuspended?: boolean): Promise<void>;
   /**
    * Take the user out of ONE app and leave the identity standing: the app's
    * membership marker and the app's own attributes go, and so do the sessions
@@ -410,9 +415,6 @@ export interface AuthProvider {
   /** Enable the account and remove the suspension record. */
   unsuspendUser?(tenantId: string, userId: string): Promise<UserResult>;
 
-  /** The suspension recorded on the account whatever view `tenantId` names, or null. */
-  getUserSuspension?(tenantId: string, userId: string): Promise<UserSuspension | null>;
-
   /** The user's EFFECTIVE realm roles (direct, composite and through groups), by name. */
   getEffectiveRealmRoles?(tenantId: string, userId: string): Promise<string[]>;
 
@@ -458,6 +460,13 @@ export interface AuthProvider {
 
   /** The same for one client, the first time a sign-in needs it there. */
   ensureNarrowRoleScopeOn?(tenantId: string, clientId: string): Promise<boolean>;
+
+  /**
+   * Take the other apps' MCP scopes off each app's own client, which an
+   * earlier release let it start with. Once per client; `apps` are the
+   * registered ones, oldest first.
+   */
+  ensureOwnMcpScopes?(tenantId: string, apps: readonly AppMcpNames[]): Promise<void>;
 
   /** Turn off the password grant on the realm's public admin CLI client. */
   ensureNoAdminCliPasswordGrant?(tenantId: string): Promise<void>;

@@ -13,6 +13,9 @@ import {
   normalizeAppConsents,
   readAppSmtpConfig,
   redactAppConfig,
+  mcpClaimants,
+  mcpClaimProblem,
+  MCP_DCR_DEFAULT_MAX_CLIENTS,
   sealAppSmtpConfig,
   resolveSecretEncryptionPassword,
   resolveDeclaredGdprSecret,
@@ -293,6 +296,10 @@ export class OrchestratorService {
     } else if (converging) {
       this.logger.info({ appId: appConfig.appId }, 'App exists, converging to the declared state');
     }
+
+    // 1a. The realm is one for all apps, so an app declares names of its own
+    // there and leaves what is the realm's to the operator.
+    if (appConfig.mcp) await this.refuseForeignMcp(appConfig.appId, appConfig.mcp, existing?.config, registrant);
 
     // 1b. Record the app's consent documents FIRST.
     //
@@ -1013,6 +1020,21 @@ export class OrchestratorService {
     return { appId: app.appId, config: (app.config ?? {}) as Record<string, unknown> };
   }
 
+  /**
+   * Every app record with its secrets, the soft-deleted ones included. An
+   * order about a PERSON — suspend, erase — has to reach the apps that may
+   * hold them, and an account's membership markers do not name all of those.
+   * Never returned from a route.
+   */
+  async listAppSecrets(): Promise<Array<{ appId: string; config: Record<string, unknown>; deleted: boolean }>> {
+    const rows = await this.db.query.apps.findMany();
+    return rows.map((app) => ({
+      appId: app.appId,
+      config: (app.config ?? {}) as Record<string, unknown>,
+      deleted: app.deletedAt !== null,
+    }));
+  }
+
   async listApps(): Promise<Record<string, unknown>[]> {
     const allApps = await this.db.query.apps.findMany({
       where: isNull(apps.deletedAt),
@@ -1046,6 +1068,50 @@ export class OrchestratorService {
         throw new ValidationError(err.message, { path: 'gdpr.webhookSecret' });
       }
       throw err;
+    }
+  }
+
+  /**
+   * Refuse a declaration whose MCP names are another app's, or that would
+   * change the realm's own MCP policies with an app key.
+   *
+   * SCOPES AND THE RESOURCE (`mcpClaimProblem`): what an app has declared
+   * before stays its own, so re-registering is never a surprise. Two apps
+   * that both declared a name before this rule are told apart by the name,
+   * then by age. The platform key is held to it too: two apps with one scope
+   * take its audience from each other on every start.
+   *
+   * TRUSTED HOSTS AND THE CLIENT CAP hold for every app of the realm, so an
+   * app key may repeat what its record holds and cannot add to it; the
+   * operator does, with the platform key or in the auth-gateway's settings.
+   */
+  private async refuseForeignMcp(appId: string, declared: McpConfig, storedConfig: unknown, registrant: Registrant): Promise<void> {
+    const rows = await this.db
+      .select({ appId: apps.appId, config: apps.config, deletedAt: apps.deletedAt })
+      .from(apps)
+      .orderBy(apps.createdAt);
+    const problem = mcpClaimProblem(mcpClaimants(rows), appId, declared);
+    if (problem) throw new AppError(problem.message, 409, problem.code);
+
+    if (registrant.kind === 'platform') return;
+    const stored = (storedConfig as { mcp?: McpConfig } | null | undefined)?.mcp?.dcr;
+    const hosts = (declared.dcr?.trustedHosts ?? []).filter((host) => !stored?.trustedHosts?.includes(host));
+    if (hosts.length > 0) {
+      throw new AppError(
+        `mcp.dcr.trustedHosts holds for every app on the stack, so an app key cannot add to it: ${hosts.join(', ')}. ` +
+          'The operator names a host in MCP_DCR_TRUSTED_HOSTS (docs/mcp.md, "Dynamic client registration").',
+        400,
+        'REALM_WIDE_SETTING',
+      );
+    }
+    const cap = Math.max(MCP_DCR_DEFAULT_MAX_CLIENTS, stored?.maxClients ?? 0);
+    if ((declared.dcr?.maxClients ?? 0) > cap) {
+      throw new AppError(
+        `mcp.dcr.maxClients holds for every app on the stack, so an app key cannot raise it above ${cap}. ` +
+          'The operator sets MCP_DCR_MAX_CLIENTS (docs/mcp.md, "Dynamic client registration").',
+        400,
+        'REALM_WIDE_SETTING',
+      );
     }
   }
 

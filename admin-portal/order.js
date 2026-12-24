@@ -18,8 +18,9 @@
 // page, and the button only ever leads to that same Stripe page.
 
 const { escapeHtml } = require('./util');
-const { themeVars, isLightColor, FOOTER_STRINGS } = require('./plan');
-const { resolveLanguage, clientIp, LANGUAGES } = require('./cancel');
+const { themeColors, themeVars, isLightColor, FOOTER_STRINGS } = require('./plan');
+const { resolveLanguage, LANGUAGES } = require('./cancel');
+const { clientIp } = require('./visitor-limit');
 const { appStylesheet } = require('./app-css');
 
 const T = {
@@ -121,6 +122,12 @@ const T = {
     fr: 'Votre abonnement via {store} n’est pas résilié par cet achat. Veuillez le résilier dans {store}.',
     es: 'Su suscripción a través de {store} no finaliza con esta compra. Cancélela en {store}.',
   },
+  unavailable: {
+    en: 'This order cannot be shown just now. Please try again in a moment.',
+    de: 'Diese Bestellung kann gerade nicht angezeigt werden. Bitte versuchen Sie es gleich noch einmal.',
+    fr: 'Cette commande ne peut pas être affichée pour le moment. Veuillez réessayer dans un instant.',
+    es: 'Este pedido no se puede mostrar en este momento. Vuelva a intentarlo en un instante.',
+  },
   notFound: { en: 'No such order.', de: 'Diese Bestellung gibt es nicht.', fr: 'Cette commande n’existe pas.', es: 'Este pedido no existe.' },
   error: {
     en: 'The order could not be continued just now. Please try again.', de: 'Die Bestellung konnte gerade nicht fortgesetzt werden. Bitte versuchen Sie es erneut.',
@@ -170,10 +177,9 @@ function linkify(text, { newTab = false } = {}) {
 }
 
 function orderPage({ lang, appName, theme, legalUrls, legalName, platformName, order, error, quote }) {
-  const bg = theme.backgroundColor || '#1b1f22';
+  const { bg, primary } = themeColors(theme);
   const light = isLightColor(bg);
   const ink = light ? '17,24,39' : '255,255,255';
-  const primary = theme.primaryColor || '#4F46E5';
   const name = localized(order.itemName, lang, order.tier || '');
   const isChange = order.kind === 'change';
   const recurring = order.kind === 'subscription' || isChange;
@@ -285,12 +291,12 @@ ${made ? `<div class="done" data-testid="order-done">${escapeHtml(t('done', lang
     ${escapeHtml(cycleLabel)}, ${escapeHtml(order.taxInclusive ? t('inclVat', lang) : t('exclVat', lang))}</dd>
   ${changeRows}
   <dt>${escapeHtml(t('term', lang))}</dt>
-  <dd>${escapeHtml(term)}${order.cancelPageUrl ? ` <a href="${escapeHtml(order.cancelPageUrl)}" rel="noopener">${escapeHtml(t('cancelHere', lang))}</a>` : ''}</dd>
+  <dd>${escapeHtml(term)}${/^https?:\/\//i.test(order.cancelPageUrl || '') ? ` <a href="${escapeHtml(order.cancelPageUrl)}" rel="noopener">${escapeHtml(t('cancelHere', lang))}</a>` : ''}</dd>
 </dl>
 ${order.termsLine
     // The app's own terms line (order S24), as the provider's page shows it.
     ? `<p>${linkify(order.termsLine, { newTab: true })}</p>`
-    : order.termsUrl ? `<p>${t('terms', lang, { link: `<a href="${escapeHtml(order.termsUrl)}" rel="noopener" target="_blank">${escapeHtml(t('termsLink', lang))}</a>` })}</p>` : ''}
+    : /^https?:\/\//i.test(order.termsUrl || '') ? `<p>${t('terms', lang, { link: `<a href="${escapeHtml(order.termsUrl)}" rel="noopener" target="_blank">${escapeHtml(t('termsLink', lang))}</a>` })}</p>` : ''}
 ${switchNote ? `<div class="box" data-testid="order-switch">${switchNote}</div>` : ''}
 <div class="box"><h2>${escapeHtml(t('withdrawal', lang))}</h2>${linkify(order.waiver || '')}</div>
 ${(order.expired && !made) || made ? '' : `<form method="post" action="/order/${encodeURIComponent(order.id)}">
@@ -298,7 +304,7 @@ ${(order.expired && !made) || made ? '' : `<form method="post" action="/order/${
   <button type="submit" class="btn" data-testid="order-confirm">${escapeHtml(t('button', lang))}</button>
   <p class="note">${escapeHtml(isChange ? t(due !== null && due <= 0 ? 'nextCredit' : 'nextChange', lang) : t('next', lang))}</p>
 </form>`}
-${order.cancelUrl ? `<p><a href="${escapeHtml(order.cancelUrl)}">${escapeHtml(t('back', lang))}</a></p>` : ''}
+${/^https?:\/\//i.test(order.cancelUrl || '') ? `<p><a href="${escapeHtml(order.cancelUrl)}">${escapeHtml(t('back', lang))}</a></p>` : ''}
 </main>
 <footer>
   <div>${escapeHtml(platformName || '')}${legalName ? ` &middot; ${escapeHtml(legalName)}` : ''}</div>
@@ -313,14 +319,16 @@ function registerOrderRoutes(app, deps) {
 
   async function load(orderId) {
     const res = await paygateApi('GET', `/internal/orders/${encodeURIComponent(orderId)}`);
+    if (!res.ok && res.status !== 404) throw new Error(`PayGate answered ${res.status}`);
     if (!res.ok || !res.data?.data) return null;
     const order = res.data.data;
     const [appRes, themeRes] = await Promise.all([
-      platformApi('GET', `/api/v1/apps/${encodeURIComponent(order.appId)}`),
-      authGatewayApi('GET', `/api/v1/${encodeURIComponent(order.appId)}/theme`),
+      // The application's name and colours: the order is PayGate's, and goes on without them.
+      platformApi('GET', `/api/v1/apps/${encodeURIComponent(order.appId)}`, undefined, { timeoutMs: 3_000 }).catch(() => null),
+      authGatewayApi('GET', `/api/v1/${encodeURIComponent(order.appId)}/theme`, undefined, { timeoutMs: 3_000 }).catch(() => null),
     ]);
-    const theme = (themeRes.ok && (themeRes.data?.data || themeRes.data)) || {};
-    const appName = theme.displayName || (appRes.ok && appRes.data?.displayName) || order.appId;
+    const theme = (themeRes?.ok && (themeRes.data?.data || themeRes.data)) || {};
+    const appName = theme.displayName || (appRes?.ok && appRes.data?.displayName) || order.appId;
     // What buying once does to what runs now (S23), said before the button.
     let quote = null;
     if (order.kind === 'one_time' && !order.confirmedAt && order.userId) {
@@ -328,6 +336,21 @@ function registerOrderRoutes(app, deps) {
       quote = (q && q.ok && q.data && q.data.data) || null;
     }
     return { order, theme, appName, quote };
+  }
+
+  /** The order of the page, or null once the visitor has been told why there is none. */
+  async function orderFor(req, res) {
+    const lang = resolveLanguage((req.body && req.body.lang) || req.query.lang, req.get('accept-language'));
+    let loaded = null;
+    try {
+      loaded = await load(req.params.orderId);
+    } catch (err) {
+      console.error('[order] No order to show:', err.message);
+      res.status(503).set('Retry-After', '60').send(escapeHtml(t('unavailable', lang)));
+      return null;
+    }
+    if (!loaded) res.status(404).send(escapeHtml(t('notFound', lang)));
+    return loaded;
   }
 
   function langFor(req, order) {
@@ -346,14 +369,14 @@ function registerOrderRoutes(app, deps) {
   }
 
   app.get('/order/:orderId', async (req, res) => {
-    const loaded = await load(req.params.orderId).catch(() => null);
-    if (!loaded) return res.status(404).send(escapeHtml(t('notFound', resolveLanguage(req.query.lang, req.get('accept-language')))));
+    const loaded = await orderFor(req, res);
+    if (!loaded) return;
     render(res, 200, req, loaded);
   });
 
   app.post('/order/:orderId', async (req, res) => {
-    const loaded = await load(req.params.orderId).catch(() => null);
-    if (!loaded) return res.status(404).send(escapeHtml(t('notFound', resolveLanguage(req.body && req.body.lang, req.get('accept-language')))));
+    const loaded = await orderFor(req, res);
+    if (!loaded) return;
     let result;
     try {
       result = await paygateApi('POST', `/internal/orders/${encodeURIComponent(req.params.orderId)}/confirm`, { clientIp: clientIp(req) });

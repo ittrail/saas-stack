@@ -30,6 +30,7 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -59,9 +60,14 @@ type Config struct {
 	// appear in every token's `iss`, and the origin the user is redirected to.
 	Issuer string
 
-	// DiscoveryURL is where to FETCH discovery from, when that is not the
-	// issuer's own origin. THIS IS THE SETTING THAT MOST INTEGRATIONS GET
-	// WRONG.
+	// DiscoveryURL is where to FETCH discovery from: the auth gateway's,
+	// <gateway>/api/v1/<app_id>/.well-known/openid-configuration, over an
+	// address this process can reach. THIS IS THE SETTING THAT MOST
+	// INTEGRATIONS GET WRONG.
+	//
+	// The gateway names itself as the authorization endpoint, which is where the
+	// stack asks for consent, offers the account selector and knows the app.
+	// Discovery straight at Keycloak skips all of it without an error.
 	//
 	// Inside the stack it is almost always different: a container reaches
 	// Keycloak at http://keycloak:8080 while tokens are issued by the public
@@ -71,18 +77,18 @@ type Config struct {
 	//
 	// Keycloak answers a discovery request with FRONT-channel URLs
 	// (authorization, logout) on its configured public hostname and
-	// BACK-channel URLs (token, JWKS) on the origin it was asked over. That is
-	// exactly what is wanted: point this at the internal address and every URL
-	// comes out right from one document — the browser is sent to a hostname it
-	// can resolve, and this process fetches keys over a hostname it can reach.
+	// BACK-channel URLs (token, JWKS) on the origin it was asked over, and the
+	// gateway asks it over the internal one. So with http://auth-gateway:3000/…
+	// every URL comes out right from one document — the browser is sent to a
+	// hostname it can resolve, and this process fetches keys over a hostname it
+	// can reach.
 	//
 	// Accepts either the full well-known URL or the realm base; the
 	// well-known suffix is added if missing. The `issuer` in the document is
 	// still checked against Issuer, so this cannot be used to trust a
 	// different realm by accident.
 	//
-	// Leave empty when the app reaches Keycloak on the same URL the browser
-	// does.
+	// Empty is the issuer's own, which is the realm without the gateway.
 	DiscoveryURL string
 
 	// ClientID is the OIDC client. The stack names it "<app_id>-app".
@@ -117,6 +123,10 @@ type Config struct {
 	// acceptNewUsers is false, and otherwise stamps `app_access_<appId>`. It
 	// proxies the realm's own response, so the ID token still validates
 	// against the realm's keys and nothing else changes.
+	//
+	// Empty: the gateway's, when DiscoveryURL is the gateway's
+	// (…/api/v1/<app_id>/.well-known/openid-configuration), so that both halves
+	// of a sign-in pass the app's rules; otherwise the one discovery names.
 	TokenEndpoint string
 
 	// ClockSkew is the tolerance on `exp`. Default 60s. go-oidc has no skew
@@ -185,6 +195,19 @@ func (c *Config) discoveryBase() string {
 	base = strings.TrimRight(base, "/")
 	base = strings.TrimSuffix(base, wellKnownPath)
 	return strings.TrimRight(base, "/")
+}
+
+var gatewayBase = regexp.MustCompile(`/api/v1/[^/]+$`)
+
+// tokenEndpoint is where the code is exchanged, or "" for the endpoint that
+// discovery names.
+func (c *Config) tokenEndpoint() string {
+	if c.TokenEndpoint == "" && c.DiscoveryURL != "" {
+		if base := c.discoveryBase(); gatewayBase.MatchString(base) {
+			return base + "/protocol/openid-connect/token"
+		}
+	}
+	return c.TokenEndpoint
 }
 
 func (c *Config) scopes() []string {
@@ -334,8 +357,8 @@ func (c *Client) oauthConfig(ctx context.Context) (*oauth2.Config, error) {
 		return nil, err
 	}
 	endpoint := provider.Endpoint()
-	if c.cfg.TokenEndpoint != "" {
-		endpoint.TokenURL = c.cfg.TokenEndpoint
+	if tokenURL := c.cfg.tokenEndpoint(); tokenURL != "" {
+		endpoint.TokenURL = tokenURL
 	}
 	return &oauth2.Config{
 		ClientID:     c.cfg.ClientID,
@@ -364,10 +387,10 @@ func (c *Client) verifier(ctx context.Context) (*oidc.IDTokenVerifier, error) {
 
 // AuthOptions are the optional parameters of an authorization request.
 type AuthOptions struct {
-	// ReturnTo is carried through the round trip and handed back on the
-	// callback in Result.Transaction.ReturnTo. The SDK never redirects to it —
-	// validate it yourself before you do (an open redirect is the classic way
-	// to lose this).
+	// ReturnTo is the page of this app to go to after the sign-in. It is
+	// handed back on the callback in Result.Transaction.ReturnTo; the SDK
+	// never redirects to it. Anything that is not a path of the app (or an
+	// address on the redirect URI's origin) becomes "/": see SafeReturnTo.
 	ReturnTo string
 	// Scopes overrides Config.Scopes for this one request.
 	Scopes []string
@@ -437,11 +460,15 @@ func (c *Client) CreateAuthorizationRequest(ctx context.Context, store Transacti
 	// base64url, which is exactly 43 characters from the unreserved set.
 	verifier := oauth2.GenerateVerifier()
 
+	returnTo := opts.ReturnTo
+	if returnTo != "" {
+		returnTo = c.ownPath(returnTo)
+	}
 	tx := Transaction{
 		State:        state,
 		Nonce:        nonce,
 		CodeVerifier: verifier,
-		ReturnTo:     opts.ReturnTo,
+		ReturnTo:     returnTo,
 		CreatedAt:    time.Now(),
 	}
 	if err := store.Put(ctx, state, tx); err != nil {
@@ -528,26 +555,35 @@ func (c *Client) HandleCallback(ctx context.Context, store TransactionStore, que
 		return nil, newError(CodeInvalidState, "the callback carried no `state`")
 	}
 
-	// Consume the transaction FIRST and unconditionally, so a callback can
-	// never be replayed — not even the failing half of one.
+	// Consume the transaction FIRST, so a code can never be redeemed twice.
 	tx, found, err := store.Take(ctx, state)
 	if err != nil {
 		return nil, wrapError(CodeInvalidState, err, "the transaction store failed")
 	}
+	// Before anything else is read: the redirect URI is a public address, and
+	// everything on it may come from a link somebody else wrote. A callback
+	// that belongs to no login of this browser gets none of its words passed on.
+	if !found {
+		return nil, newError(CodeInvalidState, "no login is in flight for this `state` (expired, replayed, or forged)")
+	}
+	if !subtleEqual(tx.State, state) {
+		return nil, newError(CodeInvalidState, "`state` does not match the login this browser started")
+	}
 
 	if authErr := query.Get("error"); authErr != "" {
+		// An error carries no code, so there is nothing in it to replay, and the
+		// same login may still succeed: a verification mail continues it in a
+		// second tab, and the realm then sends the FIRST tab back with an error.
+		// So it goes back, for the callback that carries the code.
+		if err := store.Put(ctx, state, tx); err != nil {
+			return nil, wrapError(CodeInvalidState, err, "the transaction store failed")
+		}
 		return nil, &Error{
 			Code:                  CodeAuthorizationError,
 			Message:               "the identity provider refused the request",
 			OAuthError:            authErr,
 			OAuthErrorDescription: query.Get("error_description"),
 		}
-	}
-	if !found {
-		return nil, newError(CodeInvalidState, "no login is in flight for this `state` (expired, replayed, or forged)")
-	}
-	if !subtleEqual(tx.State, state) {
-		return nil, newError(CodeInvalidState, "`state` does not match the login this browser started")
 	}
 	code := query.Get("code")
 	if code == "" {

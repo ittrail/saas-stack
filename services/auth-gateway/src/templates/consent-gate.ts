@@ -518,6 +518,8 @@ ${docs}
 export interface ConsentOutcomeData {
   /** Why the person is turned away, already in their language; the generic 'start again' line otherwise. */
   reason?: string;
+  /** What is wrong with the request, in English, for the developer who sent it. */
+  detail?: string;
   appName: string;
   theme: ThemeConfig;
   platformName: string;
@@ -557,6 +559,7 @@ export function renderConsentError(data: ConsentOutcomeData): string {
   const { locale } = data;
   const body = `  <h1>${t('sorry', locale)}</h1>
   <p class="note">${escapeHtml(data.reason ?? t('startAgain', locale))}</p>
+  ${data.detail ? `<p class="note" lang="en"><small>${escapeHtml(data.detail)}</small></p>` : ''}
   ${data.retryUrl ? `<a class="link" href="${escapeHtml(data.retryUrl)}">${t('tryAgain', locale)}</a>` : ''}`;
   return chrome({ title: t('sorry', locale), ...data, body, page: 'consent-error' });
 }

@@ -216,6 +216,11 @@ stop producing licences, and the last one issued simply runs out. A subscription
 with no period end is never licensed either — a licence with no expiry is a
 perpetual one, and the stack will not mint one by accident.
 
+A licence that is already out works offline to its end, so the term it was issued for
+is not refunded when the customer buys a tier once and that ends the subscription: the
+quote before the purchase says so, and the licence is withdrawn. When a German
+consumer's one-month notice refunds the rest of a term, the licence is withdrawn too.
+
 A licence that cannot be minted never fails the webhook. The payment succeeded;
 turning that into a 500 the provider retries forever would be the worse
 outcome. The failure is logged and the next event issues again.

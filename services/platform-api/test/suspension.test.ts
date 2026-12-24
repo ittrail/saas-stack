@@ -1,8 +1,8 @@
 /**
  * Suspending a user across the stack (docs/operations.md): the gateway
- * does the Keycloak half, and every app the person is a member of that
- * declared a `gdpr.suspendUserUrl` is told, signed with its own secret —
- * byte for byte the GDPR webhooks' scheme.
+ * does the Keycloak half, and every app that declared a
+ * `gdpr.suspendUserUrl` is told, signed with its own secret — byte for byte
+ * the GDPR webhooks' scheme.
  *
  * Real HTTP throughout, as in gdpr.test.ts: the auth gateway and the app
  * webhooks are small servers on loopback. What is pinned:
@@ -41,6 +41,9 @@ interface Received {
 function server(handler: (req: http.IncomingMessage, body: string, res: http.ServerResponse) => void) {
   const received: Received[] = [];
   const srv = http.createServer((req, res) => {
+    // Some desktop programs ask every port that opens on the machine for "/".
+    // The platform never does, so it is answered and not counted.
+    if (req.method === 'GET' && req.url === '/') return void res.end();
     let body = '';
     req.on('data', (c) => (body += c));
     req.on('end', () => {
@@ -78,6 +81,9 @@ describe('suspending a user across the stack', () => {
     gatewayError: { code: 'PROTECTED_ACCOUNT', message: 'holds the super-admin role' },
     webhookBStatus: 200,
     reason: 'Phishing page',
+    /** The apps on the platform; the ones a test names as the person's come on top. */
+    registered: ['app-a', 'app-b', 'app-quiet'],
+    listFails: false,
   };
   const gateway = server((req, body, res) => {
     if (state.gatewayStatus !== 200) return json(res, state.gatewayStatus, { error: state.gatewayError });
@@ -117,6 +123,7 @@ describe('suspending a user across the stack', () => {
       // Declares GDPR, but not the suspension webhook: simply not told.
       'app-quiet': { gdpr: { deleteUserUrl: `${appA.url}/gdpr/delete`, exportUserDataUrl: `${appA.url}/gdpr/export`, webhookSecret: SECRET_A } },
       'app-r': { gdpr: { deleteUserUrl: `${redirecting.url}/x`, exportUserDataUrl: `${redirecting.url}/x`, suspendUserUrl: `${redirecting.url}/hook`, webhookSecret: SECRET_A } },
+      'app-old': { gdpr: { suspendUserUrl: `${appB.url}/gdpr/suspend`, webhookSecret: SECRET_B } },
       // Nothing listens on port 2 of loopback, and it is a port that may be called.
       'app-down': { gdpr: { deleteUserUrl: 'http://127.0.0.1:2/x', exportUserDataUrl: 'http://127.0.0.1:2/x', suspendUserUrl: 'http://127.0.0.1:2/suspend', webhookSecret: SECRET_A } },
     };
@@ -124,6 +131,10 @@ describe('suspending a user across the stack', () => {
       getAppSecrets: async (id: string) => {
         if (!configs[id]) throw new NotFoundError('App', id);
         return { appId: id, config: configs[id] };
+      },
+      listAppSecrets: async () => {
+        if (state.listFails) throw new Error('database is down');
+        return state.registered.map((id) => ({ appId: id, config: configs[id], deleted: id === 'app-old' }));
       },
     } as unknown as OrchestratorService;
     const config = {
@@ -153,6 +164,8 @@ describe('suspending a user across the stack', () => {
     state.gatewayStatus = 200;
     state.webhookBStatus = 200;
     state.reason = 'Phishing page';
+    state.registered = ['app-a', 'app-b', 'app-quiet'];
+    state.listFails = false;
     for (const s of [gateway, appA, appB, victim, redirecting]) s.received.length = 0;
   }
 
@@ -196,6 +209,42 @@ describe('suspending a user across the stack', () => {
     assert.deepEqual(body.unconfirmed, []);
   });
 
+  it('tells an app the account carries no membership of as well, by the id alone', async () => {
+    for (const apps of [[], ['app-a']]) {
+      reset();
+      state.apps = apps;
+      state.registered.push('app-old');
+      const res = await suspend();
+      assert.equal(res.statusCode, 200, res.body);
+      assert.equal(appB.received.length, 1, 'a soft-deleted app is not asked');
+      assert.equal(appB.received[0].body, `{"userId":"${USER}","email":"","suspended":true,"reason":""}`);
+      assert.ok(verifies(SECRET_B, appB.received[0]));
+      assert.deepEqual(
+        res.json().apps.map((o: { appId: string; outcome: string; member: boolean }) => [o.appId, o.outcome, o.member]),
+        [['app-a', 'confirmed', apps.length > 0], ['app-b', 'confirmed', false]],
+      );
+
+      const lifted = await fastify.inject({ method: 'POST', url: `/api/v1/users/${USER}/unsuspend`, payload: { actor: 'ops@example.test' } });
+      assert.equal(lifted.statusCode, 200, lifted.body);
+      assert.equal(appB.received[1].body, `{"userId":"${USER}","email":"","suspended":false,"reason":""}`);
+    }
+
+    reset();
+    state.apps = [];
+    state.webhookBStatus = 500;
+    assert.deepEqual((await suspend()).json().unconfirmed, ['app-b'], 'and one that does not confirm is named');
+  });
+
+  it('says so when the apps could not be listed, and tells the ones the account names', async () => {
+    reset();
+    state.apps = ['app-a'];
+    state.listFails = true;
+    const res = await suspend();
+    assert.equal(res.statusCode, 200, res.body);
+    assert.equal(appA.received.length, 1);
+    assert.match(res.json().keycloak.warnings.join(), /could not be listed/);
+  });
+
   it('an app that does not confirm is reported, and the suspension stands', async () => {
     reset();
     state.webhookBStatus = 500;
@@ -231,6 +280,7 @@ describe('suspending a user across the stack', () => {
 
   it('an app that cannot be reached, or that redirects, is reported and the redirect never followed', async () => {
     reset();
+    state.registered = [];
     state.apps = ['app-down', 'app-r'];
     const res = await suspend();
     assert.equal(res.statusCode, 200, res.body);

@@ -86,6 +86,7 @@ import { SubscriptionService } from '../services/paygate/src/services/subscripti
 import { LicenseService } from '../services/paygate/src/services/license-service.js';
 import { NotificationService, dateVars } from '../services/paygate/src/services/notification-service.js';
 import { CancellationService } from '../services/paygate/src/services/cancellation-service.js';
+import { memoryRedis } from '../services/paygate/test/support/redis.js';
 import { ReminderService } from '../services/paygate/src/services/reminder-service.js';
 import { processWebhookEvent } from '../services/paygate/src/routes/webhooks.js';
 import { loadPaygateConfig } from '../services/paygate/src/config.js';
@@ -626,7 +627,8 @@ async function main(): Promise<void> {
     const templates = new MailTemplateStore(config.MAIL_TEMPLATE_DIR, logger);
     // The stack's relay is the fallback for every app that declares none of
     // its own; the registry resolves the rest per app from its stored block.
-    const mailers = new AppMailerRegistry(mailer, ENCRYPTION_PASSWORD, logger);
+    // Its own server is on this machine here, which APP_SMTP_ALLOW_PRIVATE allows.
+    const mailers = new AppMailerRegistry(mailer, ENCRYPTION_PASSWORD, logger, { allowPrivate: true });
     const notifications = new NotificationService(
       paygateDb, platformDb, config, mailers, templates, logger,
     );
@@ -732,6 +734,7 @@ async function main(): Promise<void> {
       { findByEmail: async () => null },
       { PORTAL_PUBLIC_URL: 'https://portal.mailtest.test', BRAND_EMAIL: '' },
       logger,
+      memoryRedis().redis,
     );
     const cancellation = await cancellations.cancel(APP_ID, {
       name: 'Ada Lovelace',

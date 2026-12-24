@@ -26,8 +26,9 @@ import { AppError, ValidationError, outboundHeaders, refuseBlockedPort, refuseEn
  *      http://auth-gateway:3000/ would otherwise be followed with the signed
  *      body, and the export path would return what came back.
  *   4. The port is not one that belongs to another protocol, such as mail.
- *   5. The answer is read as it was sent: no decoder runs over it, and a
- *      compressed one is refused.
+ *   5. The answer is read as it was sent: no decoder runs over it, and where
+ *      its content matters a compressed one is refused. What is read of it has
+ *      a limit.
  *
  * `allowPrivate` is the local testbed's escape hatch (GDPR_WEBHOOK_ALLOW_PRIVATE):
  * every *.localtest.me name resolves to 127.0.0.1, so a laptop stack could
@@ -118,6 +119,9 @@ export interface WebhookResponse {
   body: string;
 }
 
+/** What is read of a confirmation: its status counts, and the start of the body is for the log. */
+const CONFIRMATION_BYTES = 64 * 1024;
+
 /**
  * POST to a resolved target, connected to the vetted addresses only, with no
  * redirect followed and no decoder run. The response body is read here, before the agent that
@@ -126,7 +130,13 @@ export interface WebhookResponse {
 export async function callWebhook(
   target: WebhookTarget,
   label: string,
-  init: { headers: Record<string, string>; body: string; timeoutMs: number },
+  init: {
+    headers: Record<string, string>;
+    body: string;
+    timeoutMs: number;
+    /** The answer is needed in full, up to this many bytes; a larger one fails. Unset: only its start is read. */
+    wholeUpTo?: number;
+  },
 ): Promise<WebhookResponse> {
   const vetted = target.addresses;
   // Node's `net.connect` calls `lookup(hostname, options, callback)` and,
@@ -161,9 +171,28 @@ export async function callWebhook(
     if (status >= 300 && status < 400) {
       throw new WebhookRedirectError(label, status, [res.headers.location ?? null].flat()[0]);
     }
-    refuseEncoded(label, res.headers, 'GDPR_WEBHOOK_ENCODED');
-    const body = await res.body.text();
-    return { status, ok: status >= 200 && status < 300, body };
+    const ok = status >= 200 && status < 300;
+    try {
+      refuseEncoded(label, res.headers, 'GDPR_WEBHOOK_ENCODED');
+    } catch (err) {
+      // A confirmation is its status. Its body would only have gone to the log.
+      if (init.wholeUpTo === undefined) return { status, ok, body: '' };
+      throw err;
+    }
+    const limit = init.wholeUpTo ?? CONFIRMATION_BYTES;
+    const chunks: Buffer[] = [];
+    let size = 0;
+    for await (const chunk of res.body as AsyncIterable<Buffer>) {
+      chunks.push(chunk);
+      size += chunk.byteLength;
+      if (size <= limit) continue;
+      if (init.wholeUpTo !== undefined) {
+        throw new AppError(`${label} answered with more than ${limit} bytes`, 502, 'GDPR_WEBHOOK_TOO_LARGE');
+      }
+      break;
+    }
+    const body = Buffer.concat(chunks).subarray(0, limit).toString('utf8');
+    return { status, ok, body };
   } finally {
     // Not close(): that waits for the end of an answer refused halfway.
     await agent.destroy();

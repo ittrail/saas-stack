@@ -59,3 +59,46 @@ describe('the first broker login flow', () => {
     await adapter(stub).ensureSharedRealm();
   });
 });
+
+describe('the address of a Microsoft account', () => {
+  const provider = (alias: string, providerId: string, config: Record<string, string> = {}) => ({
+    alias, providerId, enabled: true, trustEmail: true, firstBrokerLoginFlowAlias: 'first broker login',
+    config: { clientId: 'client', clientSecret: '**********', ...config },
+  });
+
+  it('is proven by mail, on a provider made before this rule too', async () => {
+    const stub = new KeycloakStub();
+    const before = provider('microsoft', 'microsoft', { prompt: 'select_account' });
+    stub.identityProviders.set('microsoft', before);
+    stub.identityProviders.set('work', provider('work', 'microsoft', { tenantId: ' Common ' }));
+    stub.identityProviders.set('google', provider('google', 'google'));
+    await adapter(stub).ensureSharedRealm();
+    assert.deepEqual(stub.identityProviders.get('microsoft'), { ...before, trustEmail: false }, 'and nothing else is written');
+    assert.equal(stub.identityProviders.get('work')!.trustEmail, false);
+    assert.equal(stub.identityProviders.get('google')!.trustEmail, true);
+
+    const writes = () => stub.calls.filter((c) => c.method === 'PUT' && c.path.includes('/identity-provider/')).length;
+    assert.equal(writes(), 2);
+    await adapter(stub).ensureSharedRealm();
+    assert.equal(writes(), 2, 'written once');
+  });
+
+  it('is taken as it is from the one organisation the operator named', async () => {
+    const stub = new KeycloakStub();
+    stub.identityProviders.set('microsoft', provider('microsoft', 'microsoft', { tenantId: '11111111-2222-4333-8444-555555555555' }));
+    await adapter(stub).ensureSharedRealm();
+    assert.equal(stub.identityProviders.get('microsoft')!.trustEmail, true);
+  });
+
+  it('is not trusted on a provider added through the API', async () => {
+    const stub = new KeycloakStub();
+    await adapter(stub).addIdentityProvider('saas-stack', { type: 'microsoft', clientId: 'client', clientSecret: 'made-up' });
+    assert.notEqual(stub.identityProviders.get('microsoft')!.trustEmail, true);
+  });
+
+  it('never stops the gateway from starting', async () => {
+    const stub = new KeycloakStub();
+    stub.failWhen.push({ method: 'GET', path: /identity-provider\/instances/, status: 500 });
+    await adapter(stub).ensureSharedRealm();
+  });
+});

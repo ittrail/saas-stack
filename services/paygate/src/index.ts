@@ -8,16 +8,13 @@ import { createPaygateDb, createPlatformDb, billingConfig, apps } from '@saas-st
 import {
   createLogger,
   createRedisClient,
-  AppError,
-  InsufficientCreditsError,
-  ProviderError,
-  checkRateLimit,
+  createRateLimitHook,
   createOriginChecker,
   appWebOriginsFromConfig,
   createMailer,
   MailTemplateStore,
   resolveSecretEncryptionPassword, normalizeStatementDescriptorSuffix } from '@saas-stack/shared';
-import type { AppLegalConfig, RateLimitConfig } from '@saas-stack/shared';
+import type { AppLegalConfig } from '@saas-stack/shared';
 import { outboundRequest, resolveOutboundTarget } from '@saas-stack/shared';
 import type { BillingProvider } from '@saas-stack/shared';
 import { loadPaygateConfig, resolveMailConfig } from './config.js';
@@ -42,6 +39,8 @@ import { OrgInvoiceService, type OrgInvoiceProvider } from './services/org-invoi
 import { orgInvoiceRoutes } from './routes/org-invoices.js';
 import { StoreService } from './services/store-service.js';
 import { storeRoutes } from './routes/stores.js';
+import { createErrorHandler } from './error-handler.js';
+import { ADDRESS_LIMIT, paygateBucket } from './rate-limits.js';
 import { createAppAdminAuth, createAppUserAuth, createPublicAuth } from './middleware/auth.js';
 import { subscriptionRoutes } from './routes/subscriptions.js';
 import { creditRoutes } from './routes/credits.js';
@@ -191,7 +190,9 @@ async function main() {
       'Neither SECRET_ENCRYPTION_PASSWORD nor LICENSE_ROOT_PASSWORD is set — an app that declared an authenticated SMTP transport cannot have its password opened, and its mail will fail rather than go out through the stack relay',
     );
   }
-  const mailers = new AppMailerRegistry(stackMailer, secretPassword, logger);
+  const mailers = new AppMailerRegistry(stackMailer, secretPassword, logger, {
+    allowPrivate: config.APP_SMTP_ALLOW_PRIVATE || process.env.GDPR_WEBHOOK_ALLOW_PRIVATE === 'true',
+  });
   const mailTemplates = new MailTemplateStore(config.MAIL_TEMPLATE_DIR, logger);
   const notifications = new NotificationService(
     paygateDb,
@@ -279,6 +280,7 @@ async function main() {
     new GatewayAccountDirectory(config.AUTH_GATEWAY_URL, config.PLATFORM_ADMIN_KEY, logger),
     config,
     logger,
+    redis,
   );
 
   // Auth middleware
@@ -498,91 +500,15 @@ async function main() {
   });
 
   // ── Rate Limiting ─────────────────────────────────────────
-  const rateLimitConfig: RateLimitConfig = {
-    keyPrefix: 'rl:paygate',
-    maxRequests: 100,
-    windowSeconds: 60,
-  };
+  fastify.addHook('onRequest', createRateLimitHook({
+    redis,
+    config: ADDRESS_LIMIT,
+    platformAdminKey: config.PLATFORM_ADMIN_KEY,
+    logger,
+    bucketFor: paygateBucket(redis),
+  }));
 
-  fastify.addHook('onRequest', async (request, reply) => {
-    if (request.url === '/health') return;
-    let result;
-    try {
-      result = await checkRateLimit(redis, rateLimitConfig, request.ip);
-    } catch (err) {
-      // Fail closed: without Redis there is no rate limiting or lockout, so
-      // refuse traffic instead of silently dropping brute-force protection.
-      logger.error({ err }, 'Rate limiter unavailable (Redis down?), failing closed');
-      return reply.status(503).send({
-        error: { code: 'SERVICE_UNAVAILABLE', message: 'Service temporarily unavailable' },
-      });
-    }
-    reply.header('X-RateLimit-Limit', result.limit);
-    reply.header('X-RateLimit-Remaining', result.remaining);
-    if (!result.allowed) {
-      return reply.status(429).send({
-        error: { code: 'RATE_LIMITED', message: 'Too many requests' },
-      });
-    }
-  });
-
-  // Global error handler
-  fastify.setErrorHandler<FastifyError>((error, request, reply) => {
-    if (error instanceof InsufficientCreditsError) {
-      logger.warn({ err: error, path: request.url }, 'Insufficient credits');
-      return reply.status(error.statusCode).send({
-        error: error.code,
-        message: error.message,
-        details: error.details,
-      });
-    }
-
-    // Provider errors carry raw Stripe/Paddle response bodies — log the detail
-    // server-side but never relay it to the caller.
-    if (error instanceof ProviderError) {
-      logger.error({ err: error, path: request.url }, 'Billing provider error');
-      const status = error.statusCode >= 400 && error.statusCode < 600 ? error.statusCode : 502;
-      return reply.status(status).send({
-        error: error.code,
-        message: 'The billing provider rejected the request',
-        details: { provider: error.details?.provider },
-      });
-    }
-
-    if (error instanceof AppError) {
-      logger.warn({ err: error, path: request.url }, 'Application error');
-      return reply.status(error.statusCode).send({
-        error: error.code,
-        message: error.message,
-        details: error.details,
-      });
-    }
-
-    // Fastify validation errors
-    if (error.validation) {
-      return reply.status(400).send({
-        error: 'VALIDATION_ERROR',
-        message: error.message,
-      });
-    }
-
-    // A body-parse or routing failure Fastify already classified as the
-    // caller's fault. Relaying it as a 500 would tell an operator paygate is
-    // broken when the request simply was.
-    if (typeof error.statusCode === 'number' && error.statusCode >= 400 && error.statusCode < 500) {
-      logger.warn({ err: error, path: request.url }, 'Rejected a malformed request');
-      return reply.status(error.statusCode).send({
-        error: error.code ?? 'BAD_REQUEST',
-        message: 'The request could not be read',
-      });
-    }
-
-    logger.error({ err: error, path: request.url }, 'Unhandled error');
-    return reply.status(500).send({
-      error: 'INTERNAL_ERROR',
-      message: 'An unexpected error occurred',
-    });
-  });
+  fastify.setErrorHandler<FastifyError>(createErrorHandler(logger));
 
   // Health check
   fastify.get('/health', async () => {
@@ -628,6 +554,7 @@ async function main() {
     db: paygateDb,
     billingProvider,
     platformAdminKey: config.PLATFORM_ADMIN_KEY,
+    addressOf: async (appId, userId) => (await notifications.resolveRecipient(appId, userId)).email,
     logger,
   }));
 
@@ -680,6 +607,7 @@ async function main() {
     portalUrl: config.PORTAL_PUBLIC_URL,
     orders,
     entitlements,
+    licences: licenseService,
   });
 
   await fastify.register(billingConfigRoutes, {
@@ -754,6 +682,7 @@ async function main() {
     portalUrl: config.PORTAL_PUBLIC_URL,
     orders,
     entitlements,
+    licences: licenseService,
   });
 
   // Start server

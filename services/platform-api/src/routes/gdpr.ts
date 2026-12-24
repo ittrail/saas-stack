@@ -1,9 +1,11 @@
 import type { FastifyInstance } from 'fastify';
+import { z } from 'zod';
 import { NotFoundError, AppError, ValidationError, type Logger } from '@saas-stack/shared';
 import type { OrchestratorService } from '../services/orchestrator.js';
 import type { PlatformApiConfig } from '../config.js';
 import type { createAdminAuthMiddleware } from '../middleware/admin-auth.js';
 import type { ConsentService } from '../services/consent-service.js';
+import type { OpenErasures } from '../services/open-erasures.js';
 import { resolveWebhookTarget } from '../services/webhook-target.js';
 import { postSignedWebhook } from '../services/app-webhook.js';
 
@@ -13,6 +15,11 @@ const APP_ID_RE = /^[a-z0-9][a-z0-9_-]{0,49}$/i;
 
 /** How long one app webhook, and one paygate call, may take. */
 const WEBHOOK_TIMEOUT_MS = 30_000;
+/** An app's half of an export. The whole export is put together in memory. */
+const MAX_APP_EXPORT_BYTES = 10 * 1024 * 1024;
+
+/** What an erasure order may say beyond whom it is about. */
+const eraseBodySchema = z.object({ evenIfSuspended: z.boolean().optional() });
 
 function validateParams(appId: string, userId: string): void {
   if (!APP_ID_RE.test(appId)) {
@@ -38,6 +45,16 @@ function validateParams(appId: string, userId: string): void {
  * another's users), and the request then fans out to every app the user is a
  * member of — each app's own webhook, signed with that app's own secret, and
  * each app's paygate rows.
+ *
+ * AN ERASURE GOES ON TO THE OTHER APPS. A marker is written by the consent gate
+ * and goes when an app removes the user, so an app without one can still hold
+ * the person's data and a subscription that goes on charging. PayGate erases
+ * for every app record there is, soft-deleted ones included, and every app that
+ * declared a delete endpoint is asked, by the user id alone. What such an app
+ * answers is reported and does not stop the erasure: otherwise one broken
+ * endpoint would stand in the way of everybody's. Until it has confirmed it
+ * stays on the list of `OpenErasures`, and the same order, given again after the
+ * identity is gone, goes to the apps on that list.
  *
  * Failure is handled differently on the two paths, on purpose:
  *
@@ -66,6 +83,27 @@ interface MemberApp {
   gdpr?: GdprWebhookConfig;
 }
 
+/** What an erasure did at one app. */
+interface AppErasure {
+  appId: string;
+  /**
+   * `success`; `held`: the app answered 409, it keeps the data for now on
+   * purpose; `failed:<status>`; `unreachable`; `not_configured`: it declared no
+   * delete endpoint; `app_deleted`: a soft-deleted app the account is not
+   * marked for, not asked; `unknown_app`: a marker names an app that is gone.
+   */
+  appDeletion: string;
+  billingErasure?: Record<string, unknown>;
+}
+
+/** The account as the realm-wide directory shows it. */
+interface DirectoryEntry {
+  email?: string;
+  apps: string[];
+  suspension?: unknown;
+  [key: string]: unknown;
+}
+
 export interface GdprRouteOptions {
   /** Injected by the tests; the platform's own `fetch` otherwise. Used for the stack's own services, never for app webhooks. */
   fetch?: typeof globalThis.fetch;
@@ -77,6 +115,7 @@ export function gdprRoutes(
   logger: Logger,
   adminAuth: ReturnType<typeof createAdminAuthMiddleware>,
   consent: ConsentService,
+  openErasures: OpenErasures,
   options: GdprRouteOptions = {},
 ) {
   const fetchImpl = options.fetch ?? globalThis.fetch;
@@ -84,6 +123,11 @@ export function gdprRoutes(
 
   function authGatewayUserUrl(appId: string, userId: string): string {
     return `${config.AUTH_GATEWAY_URL}/api/v1/${encodeURIComponent(appId)}/users/${encodeURIComponent(userId)}`;
+  }
+
+  /** The operator's own route to one account, whatever apps it is in. */
+  function directoryUrl(userId: string): string {
+    return `${config.AUTH_GATEWAY_URL}/internal/users/${encodeURIComponent(userId)}`;
   }
 
   /**
@@ -117,14 +161,13 @@ export function gdprRoutes(
   }
 
   /**
-   * Every app the user is a member of, from the realm-wide directory. With a
-   * realm per tenant there is no directory (the gateway answers 400) and the
-   * realm IS the app, so the list is the requesting app alone.
+   * The account in the realm-wide directory, or null with a realm per tenant,
+   * where there is none (the gateway answers 400).
    */
-  async function memberAppIds(appId: string, userId: string): Promise<string[]> {
+  async function directoryEntry(userId: string): Promise<DirectoryEntry | null> {
     let res: Response;
     try {
-      res = await fetchImpl(`${config.AUTH_GATEWAY_URL}/internal/users/${encodeURIComponent(userId)}`, {
+      res = await fetchImpl(directoryUrl(userId), {
         headers: adminHeaders,
         signal: AbortSignal.timeout(15000),
       });
@@ -132,21 +175,25 @@ export function gdprRoutes(
       logger.error({ err, userId }, 'Failed to reach auth-gateway for the user directory');
       throw new AppError('Could not list the apps this user belongs to', 502, 'UPSTREAM_ERROR');
     }
-    if (res.status === 400) return [appId];
+    if (res.status === 400) return null;
     if (res.status === 404) throw new NotFoundError('User', userId);
     if (!res.ok) {
       logger.error({ userId, status: res.status }, 'User directory lookup failed');
       throw new AppError('Could not list the apps this user belongs to', 502, 'UPSTREAM_ERROR');
     }
-    const body = (await res.json()) as { data?: { apps?: unknown } };
-    const listed = Array.isArray(body.data?.apps) ? (body.data!.apps as unknown[]).filter((a): a is string => typeof a === 'string') : [];
-    // The requesting app first, then the rest in a stable order.
-    return [appId, ...listed.filter((a) => a !== appId).sort()];
+    const { data = {} } = (await res.json()) as { data?: { apps?: unknown; [key: string]: unknown } };
+    const apps = Array.isArray(data.apps) ? (data.apps as unknown[]).filter((a): a is string => typeof a === 'string') : [];
+    return { ...data, apps };
+  }
+
+  /** The requesting app first, then the other apps the account is marked for in a stable order; with a realm per tenant, the realm IS the app. */
+  function memberAppIds(appId: string, entry: DirectoryEntry | null): string[] {
+    return [appId, ...(entry?.apps ?? []).filter((a) => a !== appId).sort()];
   }
 
   /** The apps, with each one's GDPR declaration — secrets included, for signing. */
   async function memberApps(appId: string, userId: string): Promise<MemberApp[]> {
-    const ids = await memberAppIds(appId, userId);
+    const ids = memberAppIds(appId, await directoryEntry(userId));
     const out: MemberApp[] = [];
     for (const id of ids) {
       try {
@@ -205,7 +252,31 @@ export function gdprRoutes(
       throw new AppError(`GDPR webhook secret not configured for app '${appId}'`, 500, 'GDPR_CONFIG_ERROR');
     }
 
-    return postSignedWebhook(target, label, gdpr.webhookSecret, JSON.stringify({ userId, email }), WEBHOOK_TIMEOUT_MS);
+    return postSignedWebhook(
+      target,
+      label,
+      gdpr.webhookSecret,
+      JSON.stringify({ userId, email }),
+      WEBHOOK_TIMEOUT_MS,
+      urlKey === 'exportUserDataUrl' ? MAX_APP_EXPORT_BYTES : undefined,
+    );
+  }
+
+  /** Ask an app whose answer does not hold up the erasure, by the id alone; what came of it, in the words `appDeletion` uses. */
+  async function askToDelete(appId: string, gdpr: GdprWebhookConfig, userId: string): Promise<string> {
+    try {
+      const res = await callAppWebhook(appId, gdpr, 'deleteUserUrl', userId, '');
+      if (res.ok) return 'success';
+      if (res.status === 409) {
+        logger.warn({ appId, userId, body: res.body.slice(0, 400) }, 'An app holds a deletion back; the erasure goes on');
+        return 'held';
+      }
+      logger.error({ appId, userId, status: res.status, body: res.body.slice(0, 400) }, 'App delete endpoint failed; the erasure goes on');
+      return `failed:${res.status}`;
+    } catch (err) {
+      logger.error({ err, appId, userId }, 'Failed to call app delete endpoint; the erasure goes on');
+      return 'unreachable';
+    }
   }
 
   return async function (fastify: FastifyInstance): Promise<void> {
@@ -250,7 +321,6 @@ export function gdprRoutes(
                 logger.warn({ appId: member.appId, userId, status: res.status }, 'App export endpoint failed');
               }
             } catch (err) {
-              if (err instanceof ValidationError) throw err;
               warnings.push(err instanceof AppError ? err.message : 'App export endpoint unreachable');
               logger.warn({ err, appId: member.appId, userId }, 'Failed to call app export endpoint');
             }
@@ -319,6 +389,13 @@ export function gdprRoutes(
       },
     );
 
+    // GET /api/v1/erasures/open — the apps that still have to confirm an
+    // erasure. The page an operator ordered it on is long closed by then, and
+    // a person who deleted their own account cannot follow it up at all.
+    fastify.get('/api/v1/erasures/open', { preHandler: adminAuth }, async (_request, reply) => {
+      reply.send({ open: await openErasures.list() });
+    });
+
     // POST /api/v1/apps/:appId/users/:userId/delete — Account Deletion (DSGVO Art. 17)
     fastify.post<{ Params: { appId: string; userId: string } }>(
       '/api/v1/apps/:appId/users/:userId/delete',
@@ -326,19 +403,51 @@ export function gdprRoutes(
       async (request, reply) => {
         const { appId, userId } = request.params;
         validateParams(appId, userId);
+        const order = eraseBodySchema.safeParse(request.body ?? {});
+        if (!order.success) {
+          throw new ValidationError('Invalid request body', { issues: order.error.issues });
+        }
 
-        await orchestrator.getApp(appId);
+        let entry: DirectoryEntry | null = null;
+        let email = '';
+        /** The apps an earlier order left open, when the identity is gone already. */
+        let open: string[] | null = null;
+        try {
+          entry = await directoryEntry(userId);
+          await orchestrator.getApp(appId);
+          // Before anything is erased: with the account the suspension would go
+          // too, and what the apps kept because of it. The person's own order
+          // comes through here as well, from a page that stays open for minutes
+          // after the suspension; whether a suspended account goes is the
+          // operator's to say.
+          if (entry?.suspension && !order.data.evenIfSuspended) {
+            throw new AppError(
+              'This account is suspended, so it is not deleted on its own request. The operator of the platform decides about it.',
+              409,
+              'USER_SUSPENDED',
+            );
+          }
+          // Scope the order to the app: a user of other apps only 404s here. An
+          // account that carries no membership at all belongs to no other app
+          // either, and has to be erasable through some app.
+          const identity = entry && entry.apps.length === 0 ? entry : await requireUserInApp(appId, userId);
+          email = (identity.email as string) || '';
+        } catch (err) {
+          // With an entry the account is there, and only not this app's.
+          if (!(err instanceof NotFoundError) || entry) throw err;
+          open = await openErasures.appsFor(userId);
+          if (open.length === 0) throw err;
+        }
 
-        // Scope the order to the app: a user outside this app 404s here, so
-        // an app can never order the erasure of somebody who is not its user.
-        const identity = await requireUserInApp(appId, userId);
-        const email = (identity.email as string) || '';
-
-        const members = await memberApps(appId, userId);
-        const results: Array<{ appId: string; appDeletion: string; billingErasure?: Record<string, unknown> }> = [];
-        const abort = (message: string, code: string): never => {
-          throw new AppError(message, 502, code, {
+        const records = new Map((await orchestrator.listAppSecrets()).map((app) => [app.appId, app]));
+        const declared = (id: string) => records.get(id)?.config.gdpr as GdprWebhookConfig | undefined;
+        const members = open ? [] : memberAppIds(appId, entry);
+        const results: AppErasure[] = [];
+        const others: AppErasure[] = [];
+        const abort: (message: string, code: string, status?: number) => never = (message, code, status = 502) => {
+          throw new AppError(message, status, code, {
             apps: results,
+            otherApps: others,
             retry: 'Every step is idempotent: give the order again once the failing endpoint answers.',
           });
         };
@@ -346,53 +455,86 @@ export function gdprRoutes(
         // Step 1: every app's delete endpoint, each signed with its own
         // secret. A refusal or an unreachable endpoint aborts before any
         // identity is touched; the apps already called have deleted their
-        // half, and will answer 200 to the retry (deletion is idempotent).
-        for (const member of members) {
-          if (!member.registered) {
-            results.push({ appId: member.appId, appDeletion: 'unknown_app' });
+        // half, and will answer 200 to the retry (deletion is idempotent). A
+        // soft-deleted app is out of service, so it is asked like the apps in
+        // step 2, by the id alone: its silence would block the erasure for good.
+        for (const memberId of members) {
+          const record = records.get(memberId);
+          const gdpr = declared(memberId);
+          if (!record) {
+            results.push({ appId: memberId, appDeletion: 'unknown_app' });
             continue;
           }
-          if (!member.gdpr?.deleteUserUrl) {
-            logger.warn({ appId: member.appId, userId }, 'No GDPR delete endpoint configured for this app; its half is not called');
-            results.push({ appId: member.appId, appDeletion: 'not_configured' });
+          if (!gdpr?.deleteUserUrl) {
+            logger.warn({ appId: memberId, userId }, 'No GDPR delete endpoint configured for this app; its half is not called');
+            results.push({ appId: memberId, appDeletion: 'not_configured' });
             continue;
           }
+          if (record.deleted) {
+            results.push({ appId: memberId, appDeletion: await askToDelete(memberId, gdpr, userId) });
+            continue;
+          }
+          let res: { ok: boolean; status: number; body: string };
           try {
-            const res = await callAppWebhook(member.appId, member.gdpr, 'deleteUserUrl', userId, email);
-            if (res.ok) {
-              results.push({ appId: member.appId, appDeletion: 'success' });
-            } else {
-              logger.error({ appId: member.appId, userId, status: res.status, body: res.body.slice(0, 400) }, 'App delete endpoint failed');
-              results.push({ appId: member.appId, appDeletion: `failed:${res.status}` });
-              // A 404 is ambiguous — "user already gone" and "deleteUserUrl points at a
-              // route that does not exist" are indistinguishable from here. Both must
-              // abort: treating it as success would delete the Keycloak identity while
-              // the app silently keeps the personal data, unlinkable.
-              const hint = res.status === 404
-                ? ' A 404 means either the user is already gone from the app — return 200 instead, deletion is idempotent — or deleteUserUrl points at a route that does not exist.'
-                : '';
-              abort(
-                `App '${member.appId}' deletion endpoint returned ${res.status}. User NOT deleted to prevent data inconsistency.${hint}`,
-                'GDPR_APP_DELETION_FAILED',
-              );
-            }
+            res = await callAppWebhook(memberId, gdpr, 'deleteUserUrl', userId, email);
           } catch (err) {
-            if (err instanceof AppError && err.code !== 'GDPR_WEBHOOK_REDIRECT') throw err;
-            logger.error({ err, appId: member.appId, userId }, 'Failed to call app delete endpoint');
-            results.push({ appId: member.appId, appDeletion: 'unreachable' });
+            logger.error({ err, appId: memberId, userId }, 'Failed to call app delete endpoint');
+            results.push({ appId: memberId, appDeletion: 'unreachable' });
             abort(
-              `App '${member.appId}' deletion endpoint unreachable${err instanceof AppError ? ` (${err.message})` : ''}. ` +
+              `App '${memberId}' deletion endpoint unreachable${err instanceof AppError ? ` (${err.message})` : ''}. ` +
                 'User NOT deleted to prevent data inconsistency.',
+              'GDPR_APP_DELETION_FAILED',
+            );
+          }
+          if (res.ok) {
+            results.push({ appId: memberId, appDeletion: 'success' });
+          } else if (res.status === 409) {
+            logger.warn({ appId: memberId, userId, body: res.body.slice(0, 400) }, 'An app holds a deletion back');
+            results.push({ appId: memberId, appDeletion: 'held' });
+            abort(
+              `App '${memberId}' holds the deletion back for now. User NOT deleted: give the order again once the app lets go.`,
+              'GDPR_APP_DELETION_HELD',
+              409,
+            );
+          } else {
+            logger.error({ appId: memberId, userId, status: res.status, body: res.body.slice(0, 400) }, 'App delete endpoint failed');
+            results.push({ appId: memberId, appDeletion: `failed:${res.status}` });
+            // A 404 is ambiguous — "user already gone" and "deleteUserUrl points at a
+            // route that does not exist" are indistinguishable from here. Both must
+            // abort: treating it as success would delete the Keycloak identity while
+            // the app silently keeps the personal data, unlinkable.
+            const hint = res.status === 404
+              ? ' A 404 means either the user is already gone from the app — return 200 instead, deletion is idempotent — or deleteUserUrl points at a route that does not exist.'
+              : '';
+            abort(
+              `App '${memberId}' deletion endpoint returned ${res.status}. User NOT deleted to prevent data inconsistency.${hint}`,
               'GDPR_APP_DELETION_FAILED',
             );
           }
         }
 
-        // Step 2: erase everything PayGate holds, per app — BEFORE the
+        // Step 2: every other app on the platform, or on a repeat the ones
+        // still open. The person's address is not theirs to learn; an app that
+        // holds them finds them by the id.
+        others.push(
+          ...(await Promise.all(
+            [...records.values()]
+              .filter((app) => (open ? open.includes(app.appId) : !members.includes(app.appId)))
+              .sort((a, b) => a.appId.localeCompare(b.appId))
+              .map(async (app): Promise<AppErasure> => {
+                const gdpr = declared(app.appId);
+                if (!gdpr?.deleteUserUrl) return { appId: app.appId, appDeletion: 'not_configured' };
+                if (app.deleted && !open) return { appId: app.appId, appDeletion: 'app_deleted' };
+                return { appId: app.appId, appDeletion: await askToDelete(app.appId, gdpr, userId) };
+              }),
+          )),
+        );
+
+        // Step 3: erase everything PayGate holds, per app — BEFORE the
         // identity goes. The Keycloak user is the only thing that makes these
-        // rows findable by the person they describe.
-        for (const result of results) {
-          if (result.appDeletion === 'unknown_app') continue;
+        // rows findable by the person they describe. PayGate keeps an app's
+        // rows when the app is deleted, so the app's own state does not matter.
+        for (const result of [...results, ...others]) {
           try {
             const res = await callPaygate('POST', paygateUserUrl(result.appId, userId, 'erase'));
             if (!res.ok) {
@@ -415,7 +557,7 @@ export function gdprRoutes(
           }
         }
 
-        // Step 3: the consents — every scope, because the person is going.
+        // Step 4: the consents — every scope, because the person is going.
         // What survives is an anonymous count in `consent_erasures`: scope,
         // version, decision and the DAY. See ConsentService.erase.
         let consentErasure: { recordsDeleted: number; anonymisedKept: number };
@@ -430,53 +572,80 @@ export function gdprRoutes(
           );
         }
 
-        // Step 4: the identity. The platform key on the app-scoped route is a
-        // real delete (an app's own key would only leave the app). A failure
-        // here is a 502 like every other: the data is gone and the account
-        // is not, and a 200 would record an erasure that did not finish.
+        // Step 5: who has not confirmed. An app that was open before and has no
+        // endpoint any more has not confirmed either.
+        const confirms = (r: AppErasure) => r.appDeletion === 'success';
+        const isOpen = (r: AppErasure) =>
+          ['held', 'unreachable'].includes(r.appDeletion) || r.appDeletion.startsWith('failed') || (open !== null && !confirms(r));
+        const asked = [...results, ...others];
+        const unconfirmed = asked.filter(isOpen).map((r) => r.appId);
         try {
-          const res = await fetchImpl(authGatewayUserUrl(appId, userId), {
-            method: 'DELETE',
-            headers: adminHeaders,
-            signal: AbortSignal.timeout(15000),
-          });
-          if (!res.ok && res.status !== 204) {
-            const errBody = await res.text().catch(() => '');
-            logger.error({ appId, userId, status: res.status, body: errBody }, 'Keycloak user deletion failed');
-            throw new AppError(
-              `The identity could not be deleted (auth-gateway answered ${res.status}) after every app and PayGate ` +
-                'erased their data. Give the order again; every step is idempotent.',
-              502,
-              'GDPR_IDENTITY_DELETION_FAILED',
-              { apps: results, consentErasure: consentErasure! },
-            );
-          }
+          await openErasures.record(userId, asked.filter(confirms).map((r) => r.appId), unconfirmed);
         } catch (err) {
-          if (err instanceof AppError) throw err;
-          logger.error({ err, appId, userId }, 'Failed to delete user from Keycloak');
-          throw new AppError(
-            'The identity could not be deleted (auth-gateway unreachable) after every app and PayGate erased ' +
-              'their data. Give the order again; every step is idempotent.',
-            502,
-            'GDPR_IDENTITY_DELETION_FAILED',
-            { apps: results, consentErasure: consentErasure! },
+          logger.error({ err, appId, userId, unconfirmed }, 'Could not note which apps have not confirmed an erasure');
+          abort(
+            'It could not be noted which apps have not confirmed. Without the identity nobody could ask them again, so give the order again.',
+            'GDPR_OPEN_APPS_NOT_RECORDED',
           );
         }
 
-        logger.warn({ appId, userId, apps: results.map((r) => r.appId) }, 'Erased a user across every app they belonged to (GDPR Art. 17)');
+        // Step 6: the identity, on the operator's own route where there is a
+        // directory: an account without a membership is in no app's reach. A
+        // failure here is a 502 like every other: the data is gone and the
+        // account is not, and a 200 would record an erasure that did not finish.
+        if (!open) {
+          try {
+            const target = entry ? directoryUrl(userId) : authGatewayUserUrl(appId, userId);
+            const res = await fetchImpl(order.data.evenIfSuspended ? `${target}?evenIfSuspended=true` : target, {
+              method: 'DELETE',
+              headers: adminHeaders,
+              signal: AbortSignal.timeout(15000),
+            });
+            if (!res.ok && res.status !== 204) {
+              const errBody = await res.text().catch(() => '');
+              logger.error({ appId, userId, status: res.status, body: errBody }, 'Keycloak user deletion failed');
+              throw new AppError(
+                `The identity could not be deleted (auth-gateway answered ${res.status}) after every app and PayGate ` +
+                  'erased their data. Give the order again; every step is idempotent.',
+                502,
+                'GDPR_IDENTITY_DELETION_FAILED',
+                { apps: results, otherApps: others, consentErasure: consentErasure! },
+              );
+            }
+          } catch (err) {
+            if (err instanceof AppError) throw err;
+            logger.error({ err, appId, userId }, 'Failed to delete user from Keycloak');
+            throw new AppError(
+              'The identity could not be deleted (auth-gateway unreachable) after every app and PayGate erased ' +
+                'their data. Give the order again; every step is idempotent.',
+              502,
+              'GDPR_IDENTITY_DELETION_FAILED',
+              { apps: results, otherApps: others, consentErasure: consentErasure! },
+            );
+          }
+        }
 
-        const requesting = results[0];
+        logger.warn(
+          { appId, userId, apps: asked.filter(confirms).map((r) => r.appId), unconfirmed, repeated: open !== null },
+          unconfirmed.length > 0
+            ? 'Erased a user (GDPR Art. 17); the apps in `unconfirmed` may still hold data under this user id: give the order again'
+            : 'Erased a user across every app (GDPR Art. 17)',
+        );
+
+        const requesting = asked.find((r) => r.appId === appId);
         reply.send({
           appId,
           userId,
           deletedAt: new Date().toISOString(),
           // The requesting app's halves, where they always were; every app's
           // under `apps`, the requesting one first.
-          appDeletion: requesting.appDeletion,
-          billingErasure: requesting.billingErasure ?? null,
+          appDeletion: requesting?.appDeletion ?? 'not_asked',
+          billingErasure: requesting?.billingErasure ?? null,
           apps: results,
+          otherApps: others,
+          unconfirmed,
           consentErasure: consentErasure!,
-          keycloakDeletion: 'success',
+          keycloakDeletion: open ? 'already_deleted' : 'success',
         });
       },
     );

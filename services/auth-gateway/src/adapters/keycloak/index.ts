@@ -24,6 +24,7 @@ import type {
   RealmPolicyUpdate,
   SuspensionResult,
   UserSuspension,
+  AppMcpNames,
 } from '@saas-stack/shared';
 import {
   NotFoundError,
@@ -31,11 +32,18 @@ import {
   ProviderError,
   ValidationError,
   cliClientIdProblem,
+  mcpResourceTaken,
+  mcpScopeOwner,
+  mcpScopeTaken,
+  sameMcpResource,
+  AppError,
+  MCP_DCR_DEFAULT_MAX_CLIENTS,
   SUSPENDED_AT_ATTRIBUTE,
   SUSPENDED_BY_ATTRIBUTE,
   SUSPENSION_REASON_ATTRIBUTE,
   SUSPENSION_ATTRIBUTES,
   suspensionFromAttributes,
+  UserSuspendedError,
 } from '@saas-stack/shared';
 import type { Logger } from '@saas-stack/shared';
 import {
@@ -48,6 +56,8 @@ import {
   type RealmPolicyFields,
   type RequiredActionState,
 } from './realm-policy.js';
+import { MCP_CIMD_DOCUMENT_HOSTS, type CimdClients } from '../../services/cimd-clients.js';
+import { pathSegment } from '../../http/path-segment.js';
 
 interface AdminToken {
   accessToken: string;
@@ -61,6 +71,9 @@ interface AdminToken {
  * hangs the app's boot with it (audit F-19).
  */
 const ADMIN_REQUEST_TIMEOUT_MS = 15_000;
+
+/** Changes to one account that may be waiting or running at a time; see `inTurn`. */
+const MAX_OPEN_USER_WRITES = 10;
 
 /** The gateway's own public client, which sits in every gated session. */
 const SESSION_CHECK_CLIENT_ID = 'auth-gateway-session-check';
@@ -138,6 +151,11 @@ export interface KeycloakAdapterOptions {
    * `mcp.dcr.maxClients` can raise it and never lower it.
    */
   mcpMaxClients?: number;
+  /**
+   * The client metadata documents that may sign in (`MCP_CIMD_ENABLED`,
+   * `MCP_CIMD_CLIENT_IDS`). None, and switched off, when not given.
+   */
+  cimdClients?: CimdClients;
 }
 
 /**
@@ -146,13 +164,14 @@ export interface KeycloakAdapterOptions {
  * MCP client ever registered — and one shared realm serves every app, so the
  * number has to be the stack's rather than one app's guess.
  */
-export const MCP_DCR_DEFAULT_MAX_CLIENTS = 5000;
 
 /** One client of the realm, as the DCR janitor needs to see it. */
 export interface RealmClient {
   /** Keycloak's internal id, which the admin API addresses a client by. */
   id: string;
   clientId: string;
+  /** Keycloak made it from a client metadata document: `clientId` is that document's URL. */
+  fromDocument?: boolean;
 }
 
 /**
@@ -162,20 +181,28 @@ export interface RealmClient {
  */
 const CLIENT_LIST_PAGE_SIZE = 200;
 const CLIENT_LIST_MAX_PAGES = 200;
+/** How many clients whose id is a URL one request asks for, and how many are read in one go; what is past it is seen on the next look. */
+const URL_CLIENT_PAGE_SIZE = 100;
+const URL_CLIENTS_PER_LOOK = 5_000;
 
 /**
  * The hosts a dynamically registered MCP client's URIs may name on every
  * stack: loopback, for native clients (Claude Code, IDEs) listening on a local
- * port, and the vendors whose hosted clients register from their own clouds.
- * The operator adds to it (`MCP_DCR_TRUSTED_HOSTS`), an app adds to it
- * (`mcp.dcr.trustedHosts`); nothing takes from it.
+ * port, and the vendors whose clients register. The operator adds to it
+ * (`MCP_DCR_TRUSTED_HOSTS`), an app adds to it (`mcp.dcr.trustedHosts`);
+ * nothing takes from it.
  *
  * ONE URI ON ANOTHER HOST FAILS THE WHOLE REGISTRATION, and from Keycloak
  * 26.8.3 on the logo, the terms and the keys count as well as the home page
- * and the redirects. ChatGPT has its logo on persistent.oaistatic.com.
+ * and the redirects. So the hosts are the ones each vendor's client names,
+ * in what it registers or, where that is not published, in its metadata
+ * document (checked 2026-12-22): ChatGPT and Codex have their logo on
+ * persistent.oaistatic.com; VS Code gives code.visualstudio.com as its home
+ * page; Zed and OpenCode their own sites.
  *
  * Exact hosts, never a whole domain, because the policy has one list for
- * everything and a redirect may go to any of them.
+ * everything and a redirect may go to any of them: other people have sites
+ * under visualstudio.com.
  */
 export const MCP_DCR_DEFAULT_TRUSTED_HOSTS = [
   'localhost',
@@ -188,6 +215,10 @@ export const MCP_DCR_DEFAULT_TRUSTED_HOSTS = [
   'persistent.oaistatic.com',
   'vscode.dev',
   'insiders.vscode.dev',
+  'code.visualstudio.com',
+  'zed.dev',
+  'cdn.zed.dev',
+  'opencode.ai',
 ];
 
 /** What any registered client may ask for, whichever app it is for. */
@@ -211,6 +242,14 @@ const MCP_CLI_CLIENT_APP_ATTRIBUTE = 'stack.mcp.cli.app';
 const ROLE_SCOPE_ATTRIBUTE = 'stack.role.scope';
 const ROLE_SCOPE_REALM_ROLES = 'realm-roles';
 
+/**
+ * The attribute that marks a client which started with no other app's MCP
+ * scopes, or was freed of them (`ensureOwnMcpScopes`). That happens once: a
+ * scope an operator attaches in Keycloak after it is there on purpose.
+ */
+const MCP_SCOPES_ATTRIBUTE = 'stack.mcp.scopes';
+const MCP_SCOPES_OWN = 'own';
+
 /** Redirect URIs of a CLI client: a native tool listens on loopback, on any port (RFC 8252 section 7.3). */
 const MCP_CLI_REDIRECT_URIS = ['http://127.0.0.1/*', 'http://localhost/*'];
 
@@ -224,11 +263,43 @@ const MCP_CLI_REDIRECT_URIS = ['http://127.0.0.1/*', 'http://localhost/*'];
  */
 const MCP_CLI_DEFAULT_SCOPES = ['basic'];
 
+/**
+ * How long a device code lives, in seconds.
+ *
+ * Whoever holds a device code gets the tokens of the person who says yes to
+ * it, on a page that is the real sign-in page: a link is all it takes. Any
+ * client that registers itself may ask for the flow (Keycloak has no policy
+ * against it, and VS Code's registration names the grant, so refusing it would
+ * keep VS Code out). In the realm a code is therefore over before a person
+ * could enter it. A client that an app declared for the flow
+ * (`mcp.cliClient.deviceFlow`) has the usual ten minutes, as an attribute of
+ * its own, which a registration cannot set.
+ */
+const REALM_DEVICE_CODE_SECONDS = 1;
+const DECLARED_DEVICE_CODE_SECONDS = 600;
+
+/**
+ * The attribute that names the app an MCP scope belongs to. Only that app
+ * converges or withdraws the scope. Scopes from before the mark get it at
+ * start-up (`ensureOwnMcpScopes`).
+ */
+const MCP_SCOPE_APP_ATTRIBUTE = 'stack.mcp.app';
+
 /** The mapper that makes a client scope an MCP scope: the one carrying the audience. */
 const MCP_AUDIENCE_MAPPER = 'mcp-audience';
 
 /** The client profile and client policy that enforce PKCE on anonymous registrations. */
 const MCP_PKCE_POLICY = 'mcp-dcr-pkce';
+
+/** The client profile and client policy that let a client sign in by its metadata document. */
+const MCP_CIMD_POLICY = 'mcp-cimd';
+
+/**
+ * The attribute Keycloak writes on a client it made from a metadata document:
+ * when the document has to be fetched again. No other client carries it, so it
+ * is what tells such a client from one an operator made with a URL for an id.
+ */
+const CIMD_CACHE_ATTRIBUTE = 'cimd.cache.expiry.time.in.sec';
 
 /**
  * A locale code the stack puts into a realm localization URL: a conservative
@@ -263,9 +334,31 @@ function messageFormatLiteral(text: string): string {
   return text.replace(/'/g, "''").replace(/[{}]/g, (brace) => `'${brace}'`);
 }
 
+/** Keycloak answered the request for an admin token, and said no. */
+class AdminTokenRefused extends ProviderError {
+  constructor(readonly status: number) {
+    super('keycloak', `Failed to obtain admin token: ${status}`);
+  }
+}
+
 /** A request body Keycloak takes as `text/plain` (a realm localization text), not as JSON. */
 class PlainText {
   constructor(readonly text: string) {}
+}
+
+/**
+ * Does what Keycloak holds already say everything wanted? Keycloak adds fields
+ * of its own to what it is given, so only the wanted ones are compared.
+ */
+function says(held: unknown, wanted: unknown): boolean {
+  if (Array.isArray(wanted)) {
+    return Array.isArray(held) && held.length === wanted.length && wanted.every((entry, i) => says(held[i], entry));
+  }
+  if (wanted !== null && typeof wanted === 'object') {
+    return held !== null && typeof held === 'object'
+      && Object.entries(wanted).every(([key, value]) => says((held as Record<string, unknown>)[key], value));
+  }
+  return held === wanted;
 }
 
 /** A list with every entry once, in first-seen order, blanks dropped. */
@@ -417,6 +510,8 @@ interface ConsentReturnClient {
 
 export class KeycloakAdapter implements AuthProvider {
   private adminToken: AdminToken | null = null;
+  /** Keycloak has refused the bootstrap administrator's password since it was last away. */
+  private bootstrapAdminRefused = false;
   private readonly baseUrl: string;
   private readonly adminUser?: string;
   private readonly adminPassword?: string;
@@ -452,6 +547,9 @@ export class KeycloakAdapter implements AuthProvider {
   private readonly themeName: string;
   private readonly mcpTrustedHosts: string[];
   private readonly mcpMaxClients: number;
+  private readonly cimdClients: CimdClients;
+  /** The last write to each account and how many are not done, while there are any; see `inTurn`. */
+  private readonly userWrites = new Map<string, { last: Promise<void>; open: number }>();
   /** Which of the installed themes `themeName` resolved to, remembered a minute. */
   private themeCache?: { at: number; name: string | undefined };
 
@@ -482,6 +580,7 @@ export class KeycloakAdapter implements AuthProvider {
     this.themeName = options.themeName ?? 'saas-stack';
     this.mcpTrustedHosts = options.mcpTrustedHosts ?? [];
     this.mcpMaxClients = options.mcpMaxClients ?? MCP_DCR_DEFAULT_MAX_CLIENTS;
+    this.cimdClients = options.cimdClients ?? { enabled: false, ids: new Set(), hosts: [] };
   }
 
   /**
@@ -503,6 +602,18 @@ export class KeycloakAdapter implements AuthProvider {
   }
 
   /**
+   * A partial update of a realm: what is not named stays, except for the
+   * lifetime of device codes, which Keycloak puts back to its default unless
+   * it is named (`DefaultExportImportManager.updateRealm`).
+   */
+  private updateRealm(realm: string, fields: Record<string, unknown>): Promise<Response> {
+    return this.adminRequest('PUT', adminPath`/admin/realms/${realm}`, {
+      oauth2DeviceCodeLifespan: REALM_DEVICE_CODE_SECONDS,
+      ...fields,
+    });
+  }
+
+  /**
    * Fill in the realm's SMTP settings when it has none.
    *
    * Deliberately fill-in-only. The admin portal has a form for these, and an
@@ -514,7 +625,7 @@ export class KeycloakAdapter implements AuthProvider {
     if (!this.smtp?.host || !this.smtp.from) return;
 
     try {
-      const res = await this.adminRequest('GET', `/admin/realms/${realm}`);
+      const res = await this.adminRequest('GET', adminPath`/admin/realms/${realm}`);
       if (!res.ok) {
         this.logger.warn({ realm, status: res.status }, 'Could not read the realm to check its SMTP settings');
         return;
@@ -525,9 +636,7 @@ export class KeycloakAdapter implements AuthProvider {
         return;
       }
 
-      const update = await this.adminRequest('PUT', `/admin/realms/${realm}`, {
-        smtpServer: smtpServerMap(this.smtp),
-      });
+      const update = await this.updateRealm(realm, { smtpServer: smtpServerMap(this.smtp) });
       if (update.ok) {
         this.logger.info({ realm, host: this.smtp.host }, 'Configured the realm SMTP relay');
       } else {
@@ -598,6 +707,7 @@ export class KeycloakAdapter implements AuthProvider {
       // Keycloak's five minutes ran out while people looked in the wrong
       // mailbox or waited for a slow delivery (2026-10-25).
       actionTokenGeneratedByUserLifespan: 1800,
+      oauth2DeviceCodeLifespan: REALM_DEVICE_CODE_SECONDS,
       // NOT here, deliberately: the brute-force limits and the SSO session
       // lifetimes used to be converged on every boot, and they are now the
       // operator's, set from the admin portal's sign-in policy card through
@@ -636,7 +746,7 @@ export class KeycloakAdapter implements AuthProvider {
    */
   async getRealmPolicy(tenantId: string): Promise<RealmPolicy> {
     const realm = this.getRealmName(tenantId);
-    const res = await this.adminRequest('GET', `/admin/realms/${realm}`);
+    const res = await this.adminRequest('GET', adminPath`/admin/realms/${realm}`);
     const rep = await this.handleResponse<RealmPolicyFields>(res, 'Tenant', tenantId);
     const mfa = await this.readMfa(realm, rep.browserFlow ?? 'browser');
     return policyFromRealm(rep, mfa);
@@ -651,12 +761,12 @@ export class KeycloakAdapter implements AuthProvider {
    */
   async setRealmPolicy(tenantId: string, update: RealmPolicyUpdate): Promise<RealmPolicy> {
     const realm = this.getRealmName(tenantId);
-    const before = await this.adminRequest('GET', `/admin/realms/${realm}`);
+    const before = await this.adminRequest('GET', adminPath`/admin/realms/${realm}`);
     const rep = await this.handleResponse<RealmPolicyFields>(before, 'Tenant', tenantId);
 
     const patch = realmPatchFor(rep, update);
     if (Object.keys(patch).length > 0) {
-      const res = await this.adminRequest('PUT', `/admin/realms/${realm}`, patch);
+      const res = await this.updateRealm(realm, patch);
       await this.handleResponse<void>(res, 'Tenant', tenantId);
       this.logger.info({ realm, fields: Object.keys(patch) }, 'Sign-in policy written to the realm');
     }
@@ -667,12 +777,12 @@ export class KeycloakAdapter implements AuthProvider {
   }
 
   private async flowExecutions(realm: string, flowAlias: string): Promise<FlowExecution[]> {
-    const res = await this.adminRequest('GET', `/admin/realms/${realm}/authentication/flows/${encodeURIComponent(flowAlias)}/executions`);
+    const res = await this.adminRequest('GET', adminPath`/admin/realms/${realm}/authentication/flows/${flowAlias}/executions`);
     return this.handleResponse<FlowExecution[]>(res, 'AuthenticationFlow', flowAlias);
   }
 
   private async requiredAction(realm: string, alias: string): Promise<Record<string, unknown> & RequiredActionState> {
-    const res = await this.adminRequest('GET', `/admin/realms/${realm}/authentication/required-actions/${alias}`);
+    const res = await this.adminRequest('GET', adminPath`/admin/realms/${realm}/authentication/required-actions/${alias}`);
     return this.handleResponse<Record<string, unknown> & RequiredActionState>(res, 'RequiredAction', alias);
   }
 
@@ -700,7 +810,7 @@ export class KeycloakAdapter implements AuthProvider {
         `The realm's browser flow '${flowAlias}' has no OTP form, so a second-factor rule cannot be applied to it`,
       );
     }
-    const path = `/admin/realms/${realm}/authentication/flows/${encodeURIComponent(flowAlias)}/executions`;
+    const path = adminPath`/admin/realms/${realm}/authentication/flows/${flowAlias}/executions`;
     for (const [execution, requirement] of [
       [otp.subflow, wanted.subflow],
       [otp.otpForm, wanted.otpForm],
@@ -712,7 +822,7 @@ export class KeycloakAdapter implements AuthProvider {
 
     const action = await this.requiredAction(realm, 'CONFIGURE_TOTP');
     if (action.enabled !== wanted.action.enabled || action.defaultAction !== wanted.action.defaultAction) {
-      const res = await this.adminRequest('PUT', `/admin/realms/${realm}/authentication/required-actions/CONFIGURE_TOTP`, {
+      const res = await this.adminRequest('PUT', adminPath`/admin/realms/${realm}/authentication/required-actions/CONFIGURE_TOTP`, {
         ...action,
         enabled: wanted.action.enabled,
         defaultAction: wanted.action.defaultAction,
@@ -734,7 +844,7 @@ export class KeycloakAdapter implements AuthProvider {
    */
   private async ensureRealmSettings(realm: string): Promise<void> {
     try {
-      const res = await this.adminRequest('PUT', `/admin/realms/${realm}`, await this.ownedRealmSettings());
+      const res = await this.updateRealm(realm, await this.ownedRealmSettings());
       if (res.ok) {
         this.logger.info({ realm }, 'Realm settings converged (themes, locales, reset-password, sign-up, token lifetimes)');
       } else {
@@ -793,7 +903,7 @@ export class KeycloakAdapter implements AuthProvider {
     if (this.themeCache && Date.now() - this.themeCache.at < 60_000) return this.themeCache.name;
     let name: string | undefined;
     try {
-      const res = await this.adminRequest('GET', '/admin/serverinfo');
+      const res = await this.adminRequest('GET', adminPath`/admin/serverinfo`);
       if (res.ok) {
         const info = (await res.json()) as { themes?: Record<string, Array<{ name: string }>> };
         const installed = new Set((info.themes?.login ?? []).map((t) => t.name));
@@ -920,7 +1030,7 @@ export class KeycloakAdapter implements AuthProvider {
     if (!res.ok) {
       const text = await res.text();
       this.logger.error({ status: res.status, body: text.slice(0, 500) }, 'Keycloak refused the admin token request');
-      throw new ProviderError('keycloak', `Failed to obtain admin token: ${res.status}`);
+      throw new AdminTokenRefused(res.status);
     }
 
     const data = (await res.json()) as { access_token: string; expires_in: number };
@@ -965,10 +1075,15 @@ export class KeycloakAdapter implements AuthProvider {
    * client-credentials instead of the master admin user's password. Provisions
    * using the bootstrap admin; idempotent; no-op if the service account isn't
    * configured or no bootstrap admin is available.
+   *
+   * A password Keycloak has refused is not tried again while that Keycloak is
+   * up: this is called whenever the realm cannot be checked, twice a minute,
+   * and a master realm with brute-force detection would lock the account.
    */
   async ensureServiceAccount(): Promise<void> {
     if (!this.svcClientId || !this.svcClientSecret) return;
     if (!this.adminUser || !this.adminPassword) return; // can't provision; assume it exists
+    if (this.bootstrapAdminRefused) return;
 
     // Wait for Keycloak to become reachable (it may still be starting), then provision.
     let token: string | null = null;
@@ -981,12 +1096,18 @@ export class KeycloakAdapter implements AuthProvider {
           password: this.adminPassword,
         }));
         break;
-      } catch {
+      } catch (err) {
+        // The answer to a wrong password does not change; a Keycloak that is
+        // still starting answers 503, or nothing.
+        if (err instanceof AdminTokenRefused && (err.status === 400 || err.status === 401)) {
+          this.bootstrapAdminRefused = true;
+          break;
+        }
         await new Promise((resolve) => setTimeout(resolve, 3000));
       }
     }
     if (!token) {
-      this.logger.warn('Keycloak not reachable to provision the service account; relying on fallback credentials');
+      this.logger.warn('No bootstrap administrator to provision the service account with; using it as it is');
       return;
     }
 
@@ -1095,14 +1216,30 @@ export class KeycloakAdapter implements AuthProvider {
 
   // ── HTTP Helpers ──────────────────────────────────────────────
 
+  /** How many admin calls Keycloak has answered with an error of its own (5xx), or not at all. */
+  private serverErrors = 0;
+
+  /**
+   * What `work` answers, but false when Keycloak met one of its calls with a
+   * 5xx or with nothing. Many steps of the realm's set-up only warn about an answer they
+   * cannot use and go on, which is right for a refusal: it would be the same
+   * the next time. A Keycloak that is starting or overloaded gives another
+   * answer later, so whoever runs the set-up has to know that it is not done.
+   */
+  async withoutServerErrors(work: () => Promise<boolean>): Promise<boolean> {
+    const before = this.serverErrors;
+    const done = await work();
+    return done && this.serverErrors === before;
+  }
+
   private async adminRequest(
     method: string,
-    path: string,
+    path: AdminPath,
     body?: unknown,
     retried = false,
   ): Promise<Response> {
     const token = await this.getAdminToken();
-    const url = `${this.baseUrl}${path}`;
+    const url = `${this.baseUrl}${path.value}`;
 
     const headers: Record<string, string> = {
       Authorization: `Bearer ${token}`,
@@ -1122,6 +1259,9 @@ export class KeycloakAdapter implements AuthProvider {
       headers,
       body: payload,
       signal: AbortSignal.timeout(ADMIN_REQUEST_TIMEOUT_MS),
+    }).catch((err: unknown) => {
+      this.serverErrors += 1;
+      throw err;
     });
 
     // A cached token that Keycloak no longer accepts — Keycloak restarted, or
@@ -1129,11 +1269,12 @@ export class KeycloakAdapter implements AuthProvider {
     // ensureServiceAccount — is discarded and the call made once more with a
     // fresh one. Once: a second 401 is a real refusal.
     if (res.status === 401 && !retried) {
-      this.logger.info({ path }, 'Keycloak refused the cached admin token; minting a fresh one');
+      this.logger.info({ path: path.value }, 'Keycloak refused the cached admin token; minting a fresh one');
       this.adminToken = null;
       return this.adminRequest(method, path, body, true);
     }
 
+    if (res.status >= 500) this.serverErrors += 1;
     return res;
   }
 
@@ -1201,7 +1342,7 @@ export class KeycloakAdapter implements AuthProvider {
         realmPayload.smtpServer = smtpServerMap(this.smtp);
       }
 
-      const res = await this.adminRequest('POST', '/admin/realms', realmPayload);
+      const res = await this.adminRequest('POST', adminPath`/admin/realms`, realmPayload);
       if (res.status === 409) {
         this.logger.info({ realm: this.sharedRealmName }, 'Shared realm already exists');
         // An existing realm predates a setting, or predates a theme this
@@ -1220,8 +1361,9 @@ export class KeycloakAdapter implements AuthProvider {
       // PUTs of their own, so they run on both paths rather than only on
       // creation — a realm created by an older release has neither.
       await this.ensureTermsRequiredAction(this.sharedRealmName);
-      await this.enableDeleteAccount(this.sharedRealmName);
+      await this.disableDeleteAccount(this.sharedRealmName);
       await this.ensureNoBrokerReviewProfile(this.sharedRealmName);
+      await this.ensureMicrosoftEmailsProven(this.sharedRealmName);
 
       return {
         tenantId: config.tenantId,
@@ -1238,6 +1380,7 @@ export class KeycloakAdapter implements AuthProvider {
       registrationAllowed: config.registrationEnabled ?? false,
       ...this.initialSecurityDefaults(),
       accessTokenLifespan: 300,
+      oauth2DeviceCodeLifespan: REALM_DEVICE_CODE_SECONDS,
       accessTokenLifespanForImplicitFlow: 900,
     };
 
@@ -1245,7 +1388,7 @@ export class KeycloakAdapter implements AuthProvider {
       realmPayload.attributes = this.themeToAttributes(config.theme);
     }
 
-    const res = await this.adminRequest('POST', '/admin/realms', realmPayload);
+    const res = await this.adminRequest('POST', adminPath`/admin/realms`, realmPayload);
     await this.handleResponse<void>(res, 'Tenant', config.tenantId);
     this.invalidateAdminTokenAfterRealmCreate(config.tenantId);
 
@@ -1254,9 +1397,7 @@ export class KeycloakAdapter implements AuthProvider {
     // gate is only constructed in shared-realm mode and so never sees this
     // realm's sign-ins. See ensureTermsRequiredAction and docs/authentication.md, "Versioned consent".
     await this.ensureTermsRequiredAction(config.tenantId);
-    // …and let a user delete their own account, on the same terms as the
-    // shared realm.
-    await this.enableDeleteAccount(config.tenantId);
+    await this.disableDeleteAccount(config.tenantId);
 
     return {
       tenantId: config.tenantId,
@@ -1275,7 +1416,7 @@ export class KeycloakAdapter implements AuthProvider {
       return;
     }
 
-    const res = await this.adminRequest('DELETE', `/admin/realms/${this.getRealmName(tenantId)}`);
+    const res = await this.adminRequest('DELETE', adminPath`/admin/realms/${this.getRealmName(tenantId)}`);
     await this.handleResponse<void>(res, 'Tenant', tenantId);
   }
 
@@ -1315,7 +1456,7 @@ export class KeycloakAdapter implements AuthProvider {
       ];
     }
 
-    const res = await this.adminRequest('POST', `/admin/realms/${this.getRealmName(tenantId)}/users`, kcUser);
+    const res = await this.adminRequest('POST', adminPath`/admin/realms/${this.getRealmName(tenantId)}/users`, kcUser);
 
     if (res.status === 201) {
       const locationHeader = res.headers.get('location');
@@ -1337,7 +1478,7 @@ export class KeycloakAdapter implements AuthProvider {
   }
 
   async getUser(tenantId: string, userId: string): Promise<UserResult> {
-    const res = await this.adminRequest('GET', `/admin/realms/${this.getRealmName(tenantId)}/users/${userId}`);
+    const res = await this.adminRequest('GET', adminPath`/admin/realms/${this.getRealmName(tenantId)}/users/${userId}`);
     const kcUser = await this.handleResponse<KeycloakUser>(res, 'User', userId);
     return this.mapUser(kcUser, tenantId);
   }
@@ -1345,7 +1486,7 @@ export class KeycloakAdapter implements AuthProvider {
   async getUserByEmail(tenantId: string, email: string): Promise<UserResult | null> {
     const res = await this.adminRequest(
       'GET',
-      `/admin/realms/${this.getRealmName(tenantId)}/users?email=${encodeURIComponent(email)}&exact=true`,
+      adminPath`/admin/realms/${this.getRealmName(tenantId)}/users?email=${email}&exact=true`,
     );
     const users = await this.handleResponse<KeycloakUser[]>(res);
 
@@ -1356,26 +1497,79 @@ export class KeycloakAdapter implements AuthProvider {
     return this.mapUser(users[0], tenantId);
   }
 
+  /**
+   * Do `work` when everything ordered for the account before it is done.
+   *
+   * Keycloak takes the attribute map whole: adding a key means reading the map
+   * and sending all of it back. Of two such writes at once, the later one puts
+   * back what it read before the other, and a suspension that lands in between
+   * would be gone again while the operator was told that it holds. The turns
+   * are this process's; a deployment runs one gateway.
+   *
+   * While Keycloak hangs, each turn takes until its requests time out. So that
+   * a suspension never stands behind a long row of them, more than
+   * `MAX_OPEN_USER_WRITES` for one account are refused.
+   */
+  private async inTurn<T>(userId: string, work: () => Promise<T>): Promise<T> {
+    const writes = this.userWrites.get(userId) ?? { last: Promise.resolve(), open: 0 };
+    if (writes.open >= MAX_OPEN_USER_WRITES) {
+      throw new AppError('Too many changes to this account are waiting for Keycloak; try again later', 503, 'SERVICE_UNAVAILABLE');
+    }
+    const result = writes.last.then(work);
+    writes.last = result.then(() => undefined, () => undefined);
+    writes.open += 1;
+    this.userWrites.set(userId, writes);
+    try {
+      return await result;
+    } finally {
+      writes.open -= 1;
+      if (writes.open === 0) this.userWrites.delete(userId);
+    }
+  }
+
+  /** Read an account and write what follows from it, in the account's turn. */
+  private async changeUser(
+    realmName: string,
+    userId: string,
+    change: (current: KeycloakUser) => Partial<KeycloakUser>,
+  ): Promise<KeycloakUser> {
+    return this.inTurn(userId, async () => {
+      const res = await this.adminRequest('GET', adminPath`/admin/realms/${realmName}/users/${userId}`);
+      const current = await this.handleResponse<KeycloakUser>(res, 'User', userId);
+      const changed = change(current);
+      if (Object.keys(changed).length === 0) return current;
+
+      // Only what changes: Keycloak leaves what the body does not name, so an
+      // ordinary write can never bring back an `enabled` it read a moment ago.
+      // With attributes in the body the name and the address count as part of
+      // the map, and a missing one is cleared; so they go along.
+      const { username, email, firstName, lastName } = current;
+      const body = changed.attributes ? { username, email, firstName, lastName, ...changed } : changed;
+      const put = await this.adminRequest('PUT', adminPath`/admin/realms/${realmName}/users/${userId}`, body);
+      await this.handleResponse<void>(put, 'User', userId);
+      return { ...current, ...changed };
+    });
+  }
+
   async updateUser(tenantId: string, userId: string, data: UpdateUserInput): Promise<UserResult> {
     this.logger.info({ tenantId, userId }, 'Updating user');
 
-    // GET current user first — Keycloak PUT requires the full representation
-    const realmName = this.getRealmName(tenantId);
-    const getRes = await this.adminRequest('GET', `/admin/realms/${realmName}/users/${userId}`);
-    const current = await this.handleResponse<KeycloakUser>(getRes, 'User', userId);
+    const updated = await this.changeUser(this.getRealmName(tenantId), userId, (current) => {
+      if (data.enabled === true && suspensionFromAttributes(current.attributes)) throw new UserSuspendedError('enable');
+      const changed: Partial<KeycloakUser> = {};
+      if (data.email !== undefined) {
+        changed.email = data.email;
+        // createUser sets username = email; keep that invariant on update so the
+        // two never diverge (login-with-email realms would otherwise leave the old
+        // address lingering as the username).
+        changed.username = data.email;
+      }
+      if (data.firstName !== undefined) changed.firstName = data.firstName;
+      if (data.lastName !== undefined) changed.lastName = data.lastName;
+      if (data.emailVerified !== undefined) changed.emailVerified = data.emailVerified;
+      if (data.enabled !== undefined) changed.enabled = data.enabled;
+      if (data.attributes === undefined) return changed;
 
-    if (data.email !== undefined) {
-      current.email = data.email;
-      // createUser sets username = email; keep that invariant on update so the
-      // two never diverge (login-with-email realms would otherwise leave the old
-      // address lingering as the username).
-      current.username = data.email;
-    }
-    if (data.firstName !== undefined) current.firstName = data.firstName;
-    if (data.lastName !== undefined) current.lastName = data.lastName;
-    if (data.emailVerified !== undefined) current.emailVerified = data.emailVerified;
-    if (data.enabled !== undefined) current.enabled = data.enabled;
-    if (data.attributes !== undefined) {
       // The caller's attributes REPLACE the caller's own — and nothing else.
       // In an app's view that is the app's namespace; every other app's keys
       // and every membership marker are carried over untouched. In the
@@ -1388,19 +1582,23 @@ export class KeycloakAdapter implements AuthProvider {
         if (keep) next[key] = Array.isArray(value) ? value : [value];
       }
       Object.assign(next, this.storedAttributes(tenantId, data.attributes));
-      current.attributes = next;
-    }
+      changed.attributes = next;
+      return changed;
+    });
 
-    const res = await this.adminRequest('PUT', `/admin/realms/${realmName}/users/${userId}`, current);
-    await this.handleResponse<void>(res, 'User', userId);
-
-    return this.mapUser(current, tenantId);
+    return this.mapUser(updated, tenantId);
   }
 
-  async deleteUser(tenantId: string, userId: string): Promise<void> {
+  async deleteUser(tenantId: string, userId: string, evenIfSuspended = false): Promise<void> {
     this.logger.info({ tenantId, userId }, 'Deleting user');
-    const res = await this.adminRequest('DELETE', `/admin/realms/${this.getRealmName(tenantId)}/users/${userId}`);
-    await this.handleResponse<void>(res, 'User', userId);
+    const path = adminPath`/admin/realms/${this.getRealmName(tenantId)}/users/${userId}`;
+    await this.inTurn(userId, async () => {
+      if (!evenIfSuspended) {
+        const current = await this.handleResponse<KeycloakUser>(await this.adminRequest('GET', path), 'User', userId);
+        if (suspensionFromAttributes(current.attributes)) throw new UserSuspendedError('delete');
+      }
+      await this.handleResponse<void>(await this.adminRequest('DELETE', path), 'User', userId);
+    });
   }
 
   /**
@@ -1423,20 +1621,15 @@ export class KeycloakAdapter implements AuthProvider {
     this.logger.info({ tenantId, userId }, 'Removing a user from an app');
 
     const realm = this.getRealmName(tenantId);
-    const getRes = await this.adminRequest('GET', `/admin/realms/${realm}/users/${userId}`);
-    const current = await this.handleResponse<KeycloakUser>(getRes, 'User', userId);
-
     const marker = `${APP_ACCESS_PREFIX}${tenantId}`;
-    const kept: Record<string, string[]> = {};
-    for (const [key, value] of Object.entries(current.attributes ?? {})) {
-      if (key === marker || key.startsWith(ns)) continue;
-      kept[key] = Array.isArray(value) ? value : [value];
-    }
-    const put = await this.adminRequest('PUT', `/admin/realms/${realm}/users/${userId}`, {
-      ...current,
-      attributes: kept,
+    await this.changeUser(realm, userId, (current) => {
+      const kept: Record<string, string[]> = {};
+      for (const [key, value] of Object.entries(current.attributes ?? {})) {
+        if (key === marker || key.startsWith(ns)) continue;
+        kept[key] = Array.isArray(value) ? value : [value];
+      }
+      return { attributes: kept };
     });
-    await this.handleResponse<void>(put, 'User', userId);
 
     await this.endAppSessions(realm, userId, `${tenantId}-app`);
   }
@@ -1448,20 +1641,20 @@ export class KeycloakAdapter implements AuthProvider {
     // confidential client that asks for no consent.
     const consent = await this.adminRequest(
       'DELETE',
-      `/admin/realms/${realm}/users/${userId}/consents/${encodeURIComponent(clientId)}`,
+      adminPath`/admin/realms/${realm}/users/${userId}/consents/${clientId}`,
     );
     if (!consent.ok && consent.status !== 404) {
       this.logger.warn({ realm, userId, clientId, status: consent.status }, 'Could not revoke the app client consent');
     }
 
-    const res = await this.adminRequest('GET', `/admin/realms/${realm}/users/${userId}/sessions`);
+    const res = await this.adminRequest('GET', adminPath`/admin/realms/${realm}/users/${userId}/sessions`);
     const sessions = await this.handleResponse<Array<{ id: string; clients?: Record<string, string> }>>(res);
     for (const session of sessions ?? []) {
       const others = Object.values(session.clients ?? {}).filter(
         (c) => c !== clientId && c !== SESSION_CHECK_CLIENT_ID,
       );
       if (others.length > 0) continue;
-      const del = await this.adminRequest('DELETE', `/admin/realms/${realm}/sessions/${session.id}`);
+      const del = await this.adminRequest('DELETE', adminPath`/admin/realms/${realm}/sessions/${session.id}`);
       if (!del.ok && del.status !== 404) {
         this.logger.warn({ realm, userId, sessionId: session.id, status: del.status }, 'Could not end an app session');
       }
@@ -1484,8 +1677,8 @@ export class KeycloakAdapter implements AuthProvider {
     applyUserSearch(params, pagination.search, !!this.sharedRealmName);
 
     const [usersRes, countRes] = await Promise.all([
-      this.adminRequest('GET', `/admin/realms/${this.getRealmName(tenantId)}/users?${params.toString()}`),
-      this.adminRequest('GET', `/admin/realms/${this.getRealmName(tenantId)}/users/count?${params.toString()}`),
+      this.adminRequest('GET', adminPath`/admin/realms/${this.getRealmName(tenantId)}/users?${params}`),
+      this.adminRequest('GET', adminPath`/admin/realms/${this.getRealmName(tenantId)}/users/count?${params}`),
     ]);
 
     const users = await this.handleResponse<KeycloakUser[]>(usersRes);
@@ -1548,8 +1741,8 @@ export class KeycloakAdapter implements AuthProvider {
     countParams.delete('briefRepresentation');
 
     const [usersRes, countRes] = await Promise.all([
-      this.adminRequest('GET', `/admin/realms/${this.sharedRealmName}/users?${params.toString()}`),
-      this.adminRequest('GET', `/admin/realms/${this.sharedRealmName}/users/count?${countParams.toString()}`),
+      this.adminRequest('GET', adminPath`/admin/realms/${this.sharedRealmName}/users?${params}`),
+      this.adminRequest('GET', adminPath`/admin/realms/${this.sharedRealmName}/users/count?${countParams}`),
     ]);
 
     const users = await this.handleResponse<KeycloakUser[]>(usersRes);
@@ -1580,7 +1773,7 @@ export class KeycloakAdapter implements AuthProvider {
   async getFederatedIdentities(tenantId: string, userId: string): Promise<FederatedIdentityResult[]> {
     const res = await this.adminRequest(
       'GET',
-      `/admin/realms/${this.getRealmName(tenantId)}/users/${userId}/federated-identity`,
+      adminPath`/admin/realms/${this.getRealmName(tenantId)}/users/${userId}/federated-identity`,
     );
     const links = await this.handleResponse<
       { identityProvider: string; userId?: string; userName?: string }[]
@@ -1596,7 +1789,7 @@ export class KeycloakAdapter implements AuthProvider {
   async countUserSessions(tenantId: string, userId: string): Promise<number> {
     const res = await this.adminRequest(
       'GET',
-      `/admin/realms/${this.getRealmName(tenantId)}/users/${userId}/sessions`,
+      adminPath`/admin/realms/${this.getRealmName(tenantId)}/users/${userId}/sessions`,
     );
     const sessions = await this.handleResponse<unknown[]>(res);
     return Array.isArray(sessions) ? sessions.length : 0;
@@ -1616,33 +1809,26 @@ export class KeycloakAdapter implements AuthProvider {
 
   async suspendUser(tenantId: string, userId: string, suspension: UserSuspension): Promise<SuspensionResult> {
     const realm = this.getRealmName(tenantId);
-    const getRes = await this.adminRequest('GET', `/admin/realms/${realm}/users/${userId}`);
-    const current = await this.handleResponse<KeycloakUser>(getRes, 'User', userId);
-
-    // A repeat is the operator's retry: it keeps when and by whom the
-    // suspension began, and the reason unless a new one is given.
-    const existing = suspensionFromAttributes(current.attributes);
-    const record: UserSuspension = existing
-      ? { at: existing.at, by: existing.by || suspension.by, reason: suspension.reason || existing.reason }
-      : suspension;
-
-    const attributes: Record<string, string[]> = {};
-    for (const [key, value] of Object.entries(current.attributes ?? {})) {
-      attributes[key] = Array.isArray(value) ? value : [value];
-    }
-    attributes[SUSPENDED_AT_ATTRIBUTE] = [record.at];
-    attributes[SUSPENDED_BY_ATTRIBUTE] = [record.by];
-    if (record.reason) attributes[SUSPENSION_REASON_ATTRIBUTE] = [record.reason];
-    else delete attributes[SUSPENSION_REASON_ATTRIBUTE];
-
+    let record = suspension;
     // FIRST, and the only step that can fail the call: from here on no new
     // session can start, so the logout below cannot race a fresh sign-in.
-    const put = await this.adminRequest('PUT', `/admin/realms/${realm}/users/${userId}`, {
-      ...current,
-      enabled: false,
-      attributes,
+    const suspended = await this.changeUser(realm, userId, (current) => {
+      // A repeat is the operator's retry: it keeps when and by whom the
+      // suspension began, and the reason unless a new one is given.
+      const existing = suspensionFromAttributes(current.attributes);
+      if (existing) {
+        record = { at: existing.at, by: existing.by || suspension.by, reason: suspension.reason || existing.reason };
+      }
+      const attributes: Record<string, string[]> = {};
+      for (const [key, value] of Object.entries(current.attributes ?? {})) {
+        attributes[key] = Array.isArray(value) ? value : [value];
+      }
+      attributes[SUSPENDED_AT_ATTRIBUTE] = [record.at];
+      attributes[SUSPENDED_BY_ATTRIBUTE] = [record.by];
+      if (record.reason) attributes[SUSPENSION_REASON_ATTRIBUTE] = [record.reason];
+      else delete attributes[SUSPENSION_REASON_ATTRIBUTE];
+      return { enabled: false, attributes };
     });
-    await this.handleResponse<void>(put, 'User', userId);
     this.logger.warn({ realm, userId, by: record.by, reason: record.reason }, 'Suspended a user');
 
     // Everything after the disable is reported, never allowed to undo it: a
@@ -1657,7 +1843,7 @@ export class KeycloakAdapter implements AuthProvider {
       // Counted or not, the logout runs.
     }
     try {
-      const logout = await this.adminRequest('POST', `/admin/realms/${realm}/users/${userId}/logout`);
+      const logout = await this.adminRequest('POST', adminPath`/admin/realms/${realm}/users/${userId}/logout`);
       if (!logout.ok) {
         warnings.push(`Keycloak refused to end the sessions (${logout.status})`);
         this.logger.error({ realm, userId, status: logout.status }, 'Could not end the sessions of a suspended user');
@@ -1671,13 +1857,13 @@ export class KeycloakAdapter implements AuthProvider {
     // offline token here too, and revoking the consent revokes the token.
     const consentsRevoked: string[] = [];
     try {
-      const listRes = await this.adminRequest('GET', `/admin/realms/${realm}/users/${userId}/consents`);
+      const listRes = await this.adminRequest('GET', adminPath`/admin/realms/${realm}/users/${userId}/consents`);
       const consents = await this.handleResponse<Array<{ clientId?: string }>>(listRes);
       const clientIds = [...new Set((consents ?? []).map((c) => c.clientId).filter((c): c is string => !!c))];
       for (const clientId of clientIds) {
         const del = await this.adminRequest(
           'DELETE',
-          `/admin/realms/${realm}/users/${userId}/consents/${encodeURIComponent(clientId)}`,
+          adminPath`/admin/realms/${realm}/users/${userId}/consents/${clientId}`,
         );
         if (del.ok) {
           consentsRevoked.push(clientId);
@@ -1691,7 +1877,7 @@ export class KeycloakAdapter implements AuthProvider {
       this.logger.error({ err, realm, userId }, 'Could not list a suspended user\'s consents');
     }
 
-    const user = this.mapUser({ ...current, enabled: false, attributes }, tenantId);
+    const user = this.mapUser(suspended, tenantId);
     return {
       userId: user.userId,
       email: user.email,
@@ -1699,7 +1885,7 @@ export class KeycloakAdapter implements AuthProvider {
       sessionsEnded,
       consentsRevoked,
       warnings,
-      apps: Object.keys(attributes)
+      apps: Object.keys(suspended.attributes ?? {})
         .filter((k) => k.startsWith(APP_ACCESS_PREFIX))
         .map((k) => k.slice(APP_ACCESS_PREFIX.length))
         .sort(),
@@ -1708,40 +1894,22 @@ export class KeycloakAdapter implements AuthProvider {
 
   async unsuspendUser(tenantId: string, userId: string): Promise<UserResult> {
     const realm = this.getRealmName(tenantId);
-    const getRes = await this.adminRequest('GET', `/admin/realms/${realm}/users/${userId}`);
-    const current = await this.handleResponse<KeycloakUser>(getRes, 'User', userId);
-
-    const attributes: Record<string, string[]> = {};
-    for (const [key, value] of Object.entries(current.attributes ?? {})) {
-      if ((SUSPENSION_ATTRIBUTES as readonly string[]).includes(key)) continue;
-      attributes[key] = Array.isArray(value) ? value : [value];
-    }
-    const put = await this.adminRequest('PUT', `/admin/realms/${realm}/users/${userId}`, {
-      ...current,
-      enabled: true,
-      attributes,
+    const reinstated = await this.changeUser(realm, userId, (current) => {
+      const attributes: Record<string, string[]> = {};
+      for (const [key, value] of Object.entries(current.attributes ?? {})) {
+        if ((SUSPENSION_ATTRIBUTES as readonly string[]).includes(key)) continue;
+        attributes[key] = Array.isArray(value) ? value : [value];
+      }
+      return { enabled: true, attributes };
     });
-    await this.handleResponse<void>(put, 'User', userId);
     this.logger.warn({ realm, userId }, 'Lifted the suspension of a user');
-    return this.mapUser({ ...current, enabled: true, attributes }, tenantId);
-  }
-
-  /**
-   * The suspension on the account, read from the attributes AS STORED —
-   * whichever view `tenantId` names. An app's view never shows the
-   * attributes; this only answers whether they are there, so an enable
-   * through any door can be refused while they are.
-   */
-  async getUserSuspension(tenantId: string, userId: string): Promise<UserSuspension | null> {
-    const res = await this.adminRequest('GET', `/admin/realms/${this.getRealmName(tenantId)}/users/${userId}`);
-    const kcUser = await this.handleResponse<KeycloakUser>(res, 'User', userId);
-    return suspensionFromAttributes(kcUser.attributes);
+    return this.mapUser(reinstated, tenantId);
   }
 
   async getEffectiveRealmRoles(tenantId: string, userId: string): Promise<string[]> {
     const res = await this.adminRequest(
       'GET',
-      `/admin/realms/${this.getRealmName(tenantId)}/users/${userId}/role-mappings/realm/composite`,
+      adminPath`/admin/realms/${this.getRealmName(tenantId)}/users/${userId}/role-mappings/realm/composite`,
     );
     const roles = await this.handleResponse<Array<{ name?: string }>>(res, 'User', userId);
     return (roles ?? []).map((r) => r.name ?? '').filter(Boolean);
@@ -1752,28 +1920,19 @@ export class KeycloakAdapter implements AuthProvider {
   async setUserAttributes(tenantId: string, userId: string, attrs: Record<string, string>): Promise<void> {
     this.logger.info({ tenantId, userId }, 'Setting user attributes');
 
-    // Get existing user first to merge attributes
-    const userRes = await this.adminRequest('GET', `/admin/realms/${this.getRealmName(tenantId)}/users/${userId}`);
-    const kcUser = await this.handleResponse<KeycloakUser>(userRes, 'User', userId);
-
     // Everything stored stays; the caller's keys land in the caller's own
     // namespace, and a marker sent by an app is dropped on the way.
-    const mergedAttributes: Record<string, string[]> = {};
-    for (const [key, value] of Object.entries(kcUser.attributes ?? {})) {
-      mergedAttributes[key] = Array.isArray(value) ? value : [value];
-    }
-    Object.assign(mergedAttributes, this.storedAttributes(tenantId, attrs));
-
-    // Keycloak PUT /users/{id} replaces the full user — send everything back
-    const res = await this.adminRequest('PUT', `/admin/realms/${this.getRealmName(tenantId)}/users/${userId}`, {
-      ...kcUser,
-      attributes: mergedAttributes,
+    await this.changeUser(this.getRealmName(tenantId), userId, (current) => {
+      const attributes: Record<string, string[]> = {};
+      for (const [key, value] of Object.entries(current.attributes ?? {})) {
+        attributes[key] = Array.isArray(value) ? value : [value];
+      }
+      return { attributes: Object.assign(attributes, this.storedAttributes(tenantId, attrs)) };
     });
-    await this.handleResponse<void>(res, 'User', userId);
   }
 
   async getUserAttributes(tenantId: string, userId: string): Promise<Record<string, string>> {
-    const userRes = await this.adminRequest('GET', `/admin/realms/${this.getRealmName(tenantId)}/users/${userId}`);
+    const userRes = await this.adminRequest('GET', adminPath`/admin/realms/${this.getRealmName(tenantId)}/users/${userId}`);
     const kcUser = await this.handleResponse<KeycloakUser>(userRes, 'User', userId);
     return this.presentAttributes(tenantId, kcUser.attributes);
   }
@@ -1803,7 +1962,7 @@ export class KeycloakAdapter implements AuthProvider {
 
     const res = await this.adminRequest(
       'POST',
-      `/admin/realms/${this.getRealmName(tenantId)}/identity-provider/instances`,
+      adminPath`/admin/realms/${this.getRealmName(tenantId)}/identity-provider/instances`,
       kcIdp,
     );
     await this.handleResponse<void>(res, 'IdentityProvider', alias);
@@ -1813,7 +1972,7 @@ export class KeycloakAdapter implements AuthProvider {
     this.logger.info({ tenantId, idpAlias }, 'Removing identity provider');
     const res = await this.adminRequest(
       'DELETE',
-      `/admin/realms/${this.getRealmName(tenantId)}/identity-provider/instances/${idpAlias}`,
+      adminPath`/admin/realms/${this.getRealmName(tenantId)}/identity-provider/instances/${idpAlias}`,
     );
     await this.handleResponse<void>(res, 'IdentityProvider', idpAlias);
   }
@@ -1821,7 +1980,7 @@ export class KeycloakAdapter implements AuthProvider {
   async listIdentityProviders(tenantId: string): Promise<IdentityProviderResult[]> {
     const res = await this.adminRequest(
       'GET',
-      `/admin/realms/${this.getRealmName(tenantId)}/identity-provider/instances`,
+      adminPath`/admin/realms/${this.getRealmName(tenantId)}/identity-provider/instances`,
     );
     const idps = await this.handleResponse<KeycloakIdp[]>(res);
 
@@ -1846,15 +2005,17 @@ export class KeycloakAdapter implements AuthProvider {
       publicClient: client.publicClient ?? false,
       protocol: 'openid-connect',
       enabled: true,
+      ...(await this.newClientScopes(this.getRealmName(tenantId))),
     };
     if (client.directAccessGrants !== undefined) {
       kcClient.directAccessGrantsEnabled = client.directAccessGrants;
     }
-    if (client.postLogoutRedirectUris !== undefined) {
-      kcClient.attributes = {
-        [POST_LOGOUT_REDIRECT_URIS_ATTRIBUTE]: joinPostLogoutUris(client.postLogoutRedirectUris),
-      };
-    }
+    kcClient.attributes = {
+      [MCP_SCOPES_ATTRIBUTE]: MCP_SCOPES_OWN,
+      ...(client.postLogoutRedirectUris !== undefined
+        ? { [POST_LOGOUT_REDIRECT_URIS_ATTRIBUTE]: joinPostLogoutUris(client.postLogoutRedirectUris) }
+        : {}),
+    };
 
     if (client.secret) {
       kcClient.secret = client.secret;
@@ -1862,7 +2023,7 @@ export class KeycloakAdapter implements AuthProvider {
 
     const res = await this.adminRequest(
       'POST',
-      `/admin/realms/${this.getRealmName(tenantId)}/clients`,
+      adminPath`/admin/realms/${this.getRealmName(tenantId)}/clients`,
       kcClient,
     );
 
@@ -1900,6 +2061,121 @@ export class KeycloakAdapter implements AuthProvider {
   }
 
   /**
+   * The scopes a new client starts with: what the realm gives every client,
+   * without the apps' MCP scopes.
+   *
+   * They have to be named. Keycloak hands a client created without scope lists
+   * all of the realm's default-optional ones, and those are every app's MCP
+   * scopes, so that a registering MCP client can ask for them. An app signs
+   * people in on its own client, without a consent screen: holding another
+   * app's scope there, it could ask for a token with that app's audience and
+   * nobody would be told. `configureMcp` adds the scopes the app declares.
+   */
+  private async newClientScopes(realm: string): Promise<{ defaultClientScopes: string[]; optionalClientScopes: string[] }> {
+    const own = new Set(
+      (await this.realmClientScopes(realm))
+        .filter((scope) => (scope.protocol ?? 'openid-connect') === 'openid-connect' && !carriesMcpAudience(scope))
+        .map((scope) => scope.id),
+    );
+    const listed = async (kind: 'default' | 'optional') => {
+      const res = await this.adminRequest('GET', adminPath`/admin/realms/${realm}/default-${kind}-client-scopes`);
+      const scopes = (await this.handleResponse<Array<{ id: string; name: string }>>(res)) ?? [];
+      return scopes.filter((scope) => own.has(scope.id)).map((scope) => scope.name);
+    };
+    return { defaultClientScopes: await listed('default'), optionalClientScopes: await listed('optional') };
+  }
+
+  /**
+   * Take the other apps' MCP scopes off the clients that got them before a new
+   * client started without (`newClientScopes`): every app's `<appId>-app`, the
+   * admin portal's among them, and the gateway's session-check client. At
+   * start-up; `apps` are the registered ones, oldest first.
+   *
+   * ONCE PER CLIENT, and OPTIONAL SCOPES ONLY, for the operator's sake. The
+   * realm hands an MCP scope on as an optional one, so a default one was put
+   * there by hand; and once the client carries the mark, so was every other.
+   * Before it, Keycloak does not tell one from the other. What goes is named
+   * in the log.
+   *
+   * On the way it marks the scopes from before the mark with the app each
+   * belongs to (`mcpScopeOwner`), so that the first registrations after an
+   * update find out whose is whose from a record and not from who comes first.
+   *
+   * Everything MCP clients sign in with keeps its scopes: clients that
+   * registered themselves, those made from a metadata document, and the apps'
+   * CLI clients. So does a client an operator made, unless its id ends in `-app`.
+   */
+  async ensureOwnMcpScopes(tenantId: string, apps: readonly AppMcpNames[]): Promise<void> {
+    const realm = this.getRealmName(tenantId);
+    const find = async (query: Record<string, string>) => {
+      const res = await this.adminRequest('GET', adminPath`/admin/realms/${realm}/clients?${new URLSearchParams(query)}`);
+      return (await this.handleResponse<KeycloakClient[]>(res)) ?? [];
+    };
+    const clients = [
+      ...(await find({ clientId: '-app', search: 'true' })).filter((client) => client.clientId.endsWith('-app')),
+      ...(await find({ clientId: SESSION_CHECK_CLIENT_ID })),
+    ].filter((client) => client.attributes?.[MCP_SCOPES_ATTRIBUTE] !== MCP_SCOPES_OWN);
+
+    // Whose each scope is: the mark, and for a scope from before it, the
+    // registered apps. The app then finds its scopes marked as its own.
+    let failure: unknown;
+    const mcpScopes = new Map<string, string | undefined>();
+    for (const scope of (await this.realmClientScopes(realm)).filter(carriesMcpAudience)) {
+      const marked = scope.attributes?.[MCP_SCOPE_APP_ATTRIBUTE];
+      const owner = marked ?? mcpScopeOwner(apps, scope.name);
+      mcpScopes.set(scope.id, owner);
+      if (marked !== undefined || owner === undefined) continue;
+      try {
+        const res = await this.adminRequest('PUT', adminPath`/admin/realms/${realm}/client-scopes/${scope.id}`, {
+          id: scope.id,
+          name: scope.name,
+          description: scope.description,
+          protocol: scope.protocol ?? 'openid-connect',
+          attributes: { ...(scope.attributes ?? {}), [MCP_SCOPE_APP_ATTRIBUTE]: owner },
+        });
+        await this.handleResponse<void>(res, 'ClientScope', scope.name);
+        this.logger.info({ realm, scope: scope.name, appId: owner }, 'MCP scope marked with the app it belongs to');
+      } catch (err) {
+        this.logger.warn({ err, realm, scope: scope.name, appId: owner }, 'Could not mark an MCP scope with the app it belongs to');
+        failure ??= err;
+      }
+    }
+
+    for (const client of clients) {
+      const base = adminPath`/admin/realms/${realm}/clients/${client.id}`;
+      const appId = client.clientId.replace(/-app$/, '');
+      try {
+        const held = await this.handleResponse<Array<{ id: string; name: string }>>(
+          await this.adminRequest('GET', adminPath`${base}/optional-client-scopes`),
+        );
+        const foreign = (held ?? []).filter((scope) => mcpScopes.has(scope.id) && mcpScopes.get(scope.id) !== appId);
+        for (const scope of foreign) {
+          const res = await this.adminRequest('DELETE', adminPath`${base}/optional-client-scopes/${scope.id}`);
+          if (!res.ok && res.status !== 404) await this.handleResponse<void>(res, 'ClientScope', scope.name);
+        }
+        const res = await this.adminRequest('PUT', base, { attributes: { [MCP_SCOPES_ATTRIBUTE]: MCP_SCOPES_OWN } });
+        await this.handleResponse<void>(res, 'Client', client.clientId);
+        if (foreign.length > 0) {
+          this.logger.warn(
+            { clientId: client.clientId, scopes: foreign.map((scope) => scope.name) },
+            "Other apps' MCP scopes were taken off this client; one that belongs there can be attached again in Keycloak and stays",
+          );
+        }
+      } catch (err) {
+        this.logger.warn({ err, clientId: client.clientId }, "Could not take the other apps' MCP scopes off this client");
+        failure ??= err;
+      }
+    }
+    if (failure !== undefined) throw failure;
+  }
+
+  /** The realm's client scopes, with their mappers. */
+  private async realmClientScopes(realm: string): Promise<KeycloakClientScope[]> {
+    const res = await this.adminRequest('GET', adminPath`/admin/realms/${realm}/client-scopes`);
+    return (await this.handleResponse<KeycloakClientScope[]>(res)) ?? [];
+  }
+
+  /**
    * A new client gets the narrow role scope at once (`ensureNarrowRoleScope`).
    * Best effort: a failure leaves it with Keycloak's full scope, as every
    * client had before, and the next start converges it.
@@ -1915,7 +2191,7 @@ export class KeycloakAdapter implements AuthProvider {
   async getClient(tenantId: string, clientId: string): Promise<ClientResult> {
     const res = await this.adminRequest(
       'GET',
-      `/admin/realms/${this.getRealmName(tenantId)}/clients?clientId=${encodeURIComponent(clientId)}`,
+      adminPath`/admin/realms/${this.getRealmName(tenantId)}/clients?clientId=${clientId}`,
     );
     const clients = await this.handleResponse<KeycloakClient[]>(res);
 
@@ -1932,7 +2208,7 @@ export class KeycloakAdapter implements AuthProvider {
     // First, find the internal Keycloak ID
     const findRes = await this.adminRequest(
       'GET',
-      `/admin/realms/${this.getRealmName(tenantId)}/clients?clientId=${encodeURIComponent(clientId)}`,
+      adminPath`/admin/realms/${this.getRealmName(tenantId)}/clients?clientId=${clientId}`,
     );
     const clients = await this.handleResponse<KeycloakClient[]>(findRes);
 
@@ -1960,7 +2236,7 @@ export class KeycloakAdapter implements AuthProvider {
 
     const res = await this.adminRequest(
       'PUT',
-      `/admin/realms/${this.getRealmName(tenantId)}/clients/${internalId}`,
+      adminPath`/admin/realms/${this.getRealmName(tenantId)}/clients/${internalId}`,
       payload,
     );
     await this.handleResponse<void>(res, 'Client', clientId);
@@ -1983,7 +2259,7 @@ export class KeycloakAdapter implements AuthProvider {
 
     const findRes = await this.adminRequest(
       'GET',
-      `/admin/realms/${this.getRealmName(tenantId)}/clients?clientId=${encodeURIComponent(clientId)}`,
+      adminPath`/admin/realms/${this.getRealmName(tenantId)}/clients?clientId=${clientId}`,
     );
     const clients = await this.handleResponse<KeycloakClient[]>(findRes);
 
@@ -1994,7 +2270,7 @@ export class KeycloakAdapter implements AuthProvider {
     const internalId = clients[0].id;
     const res = await this.adminRequest(
       'DELETE',
-      `/admin/realms/${this.getRealmName(tenantId)}/clients/${internalId}`,
+      adminPath`/admin/realms/${this.getRealmName(tenantId)}/clients/${internalId}`,
     );
     await this.handleResponse<void>(res, 'Client', clientId);
   }
@@ -2057,7 +2333,7 @@ export class KeycloakAdapter implements AuthProvider {
     internalClientId: string,
     appId: string,
   ): Promise<void> {
-    const base = `/admin/realms/${realm}/clients/${internalClientId}/protocol-mappers/models`;
+    const base = adminPath`/admin/realms/${realm}/clients/${internalClientId}/protocol-mappers/models`;
     const payload = this.appAccessMapperPayload(appId);
 
     const res = await this.adminRequest('POST', base, payload);
@@ -2082,7 +2358,7 @@ export class KeycloakAdapter implements AuthProvider {
     }
     const putRes = await this.adminRequest(
       'PUT',
-      `${base}/${existing.id}`,
+      adminPath`${base}/${existing.id}`,
       { ...payload, id: existing.id },
     );
     await this.handleResponse<void>(putRes, 'ProtocolMapper', KeycloakAdapter.APP_ACCESS_MAPPER_NAME);
@@ -2093,7 +2369,7 @@ export class KeycloakAdapter implements AuthProvider {
   private async findClientInternalId(tenantId: string, clientId: string): Promise<string | null> {
     const res = await this.adminRequest(
       'GET',
-      `/admin/realms/${this.getRealmName(tenantId)}/clients?clientId=${encodeURIComponent(clientId)}`,
+      adminPath`/admin/realms/${this.getRealmName(tenantId)}/clients?clientId=${clientId}`,
     );
     const clients = await this.handleResponse<KeycloakClient[]>(res);
     return clients && clients.length > 0 ? clients[0].id : null;
@@ -2113,10 +2389,10 @@ export class KeycloakAdapter implements AuthProvider {
   // only when a client actually requests one of those scopes, which is what
   // keeps one app's tokens out of another app's reach in a shared realm.
   //
-  // Keycloak 26.6 added RFC 8707 behind an EXPERIMENTAL feature flag. It must
-  // stay off, as must `cimd`: this block's audience binding and the consent
-  // gate's app resolution both assume `resource` is inert at Keycloak
-  // (docs/mcp.md).
+  // Keycloak 26.6 added RFC 8707 behind an EXPERIMENTAL feature flag,
+  // `resource-indicators`. It must stay off: this block's audience binding and
+  // the consent gate's app resolution both assume `resource` is inert at
+  // Keycloak (docs/mcp.md).
   //
   // EVERY STEP IS CONVERGENT, AND THE REALM IS SHARED (docs/mcp.md,
   // "How tokens get bound to your app"). An app registers on every boot, other apps register beside it,
@@ -2137,11 +2413,12 @@ export class KeycloakAdapter implements AuthProvider {
         throw new ValidationError(`mcp.cliClient.clientId ${JSON.stringify(config.cliClient.clientId)} ${problem}`);
       }
     }
+    await this.refuseForeignMcpNames(realm, tenantId, config);
     this.logger.info({ tenantId, resourceUrl: config.resourceUrl }, 'Configuring MCP authorization');
 
     const scopeNames: string[] = [];
     for (const scope of config.scopes) {
-      const scopeId = await this.upsertMcpClientScope(realm, scope, config.resourceUrl);
+      const scopeId = await this.upsertMcpClientScope(realm, tenantId, scope, config.resourceUrl);
       // A REALM default-optional scope, so a client that registers without
       // naming any scope — Keycloak copies the realm's defaults onto a new
       // client — can still request it later instead of getting invalid_scope.
@@ -2157,6 +2434,7 @@ export class KeycloakAdapter implements AuthProvider {
 
     if (config.dcr?.enabled) {
       await this.openAnonymousRegistration(realm, scopeNames, config.dcr);
+      await this.attachToDocumentClients(realm, scopeNames);
     }
 
     // The app's command-line client: converged when declared. A registration
@@ -2178,8 +2456,8 @@ export class KeycloakAdapter implements AuthProvider {
 
   /**
    * The static public client of an app's command-line tool (the Git
-   * Credential Manager): authorization code + PKCE on a loopback redirect, or
-   * the device flow, holding exactly the app's MCP scopes (plus
+   * Credential Manager): authorization code + PKCE on a loopback redirect, and
+   * the device flow where the app declares it, holding exactly the app's MCP scopes (plus
    * `offline_access`) as OPTIONAL scopes, so a token carries the app's
    * audience only when the tool asks for it.
    *
@@ -2223,7 +2501,8 @@ export class KeycloakAdapter implements AuthProvider {
 
     const desiredAttributes: Record<string, string> = {
       'pkce.code.challenge.method': 'S256',
-      'oauth2.device.authorization.grant.enabled': 'true',
+      'oauth2.device.authorization.grant.enabled': String(cli.deviceFlow === true),
+      ...(cli.deviceFlow ? { 'oauth2.device.code.lifespan': String(DECLARED_DEVICE_CODE_SECONDS) } : {}),
       [MCP_CLI_CLIENT_APP_ATTRIBUTE]: tenantId,
     };
     const desired = {
@@ -2240,10 +2519,10 @@ export class KeycloakAdapter implements AuthProvider {
       redirectUris: MCP_CLI_REDIRECT_URIS,
       webOrigins: [] as string[],
     };
-    const clientsPath = `/admin/realms/${realm}/clients`;
+    const clientsPath = adminPath`/admin/realms/${realm}/clients`;
 
     const lookup = async (): Promise<KeycloakClient | undefined> => {
-      const res = await this.adminRequest('GET', `${clientsPath}?clientId=${encodeURIComponent(clientId)}`);
+      const res = await this.adminRequest('GET', adminPath`${clientsPath}?clientId=${clientId}`);
       const found = await this.handleResponse<KeycloakClient[]>(res);
       return found?.find((c) => c.clientId === clientId);
     };
@@ -2303,7 +2582,7 @@ export class KeycloakAdapter implements AuthProvider {
         // The attribute map of a client PUT is merged, so this touches our
         // keys and nothing else. `enabled: true` also re-enables a client
         // that a registration without `cliClient` disabled.
-        const res = await this.adminRequest('PUT', `${clientsPath}/${internalId}`, {
+        const res = await this.adminRequest('PUT', adminPath`${clientsPath}/${internalId}`, {
           ...desired,
           attributes: desiredAttributes,
         });
@@ -2322,7 +2601,7 @@ export class KeycloakAdapter implements AuthProvider {
 
   /** name -> id of the realm's client scopes. */
   private async realmScopeIds(realm: string): Promise<Map<string, string>> {
-    const res = await this.adminRequest('GET', `/admin/realms/${realm}/client-scopes`);
+    const res = await this.adminRequest('GET', adminPath`/admin/realms/${realm}/client-scopes`);
     const scopes = (await this.handleResponse<Array<{ id: string; name: string }>>(res)) ?? [];
     return new Map(scopes.map((s) => [s.name, s.id]));
   }
@@ -2340,7 +2619,7 @@ export class KeycloakAdapter implements AuthProvider {
   ): Promise<void> {
     const held: Record<'default' | 'optional', Array<{ id: string; name: string }>> = { default: [], optional: [] };
     for (const role of ['default', 'optional'] as const) {
-      const res = await this.adminRequest('GET', `/admin/realms/${realm}/clients/${internalId}/${role}-client-scopes`);
+      const res = await this.adminRequest('GET', adminPath`/admin/realms/${realm}/clients/${internalId}/${role}-client-scopes`);
       held[role] = (await this.handleResponse<Array<{ id: string; name: string }>>(res)) ?? [];
     }
     for (const role of ['default', 'optional'] as const) {
@@ -2348,7 +2627,7 @@ export class KeycloakAdapter implements AuthProvider {
         if (wanted[role].includes(scope.name)) continue;
         const res = await this.adminRequest(
           'DELETE',
-          `/admin/realms/${realm}/clients/${internalId}/${role}-client-scopes/${scope.id}`,
+          adminPath`/admin/realms/${realm}/clients/${internalId}/${role}-client-scopes/${scope.id}`,
         );
         if (!res.ok && res.status !== 404) await this.handleResponse<void>(res, 'ClientScope', scope.name);
         this.logger.info({ realm, scope: scope.name, role }, 'MCP CLI client: a scope it should not hold was removed');
@@ -2360,7 +2639,7 @@ export class KeycloakAdapter implements AuthProvider {
         if (have.has(name)) continue;
         const res = await this.adminRequest(
           'PUT',
-          `/admin/realms/${realm}/clients/${internalId}/${role}-client-scopes/${realmScopes.get(name)}`,
+          adminPath`/admin/realms/${realm}/clients/${internalId}/${role}-client-scopes/${realmScopes.get(name)!}`,
           {},
         );
         if (!res.ok && res.status !== 409) await this.handleResponse<void>(res, 'ClientScope', name);
@@ -2376,7 +2655,7 @@ export class KeycloakAdapter implements AuthProvider {
    */
   async appOfCliClient(realm: string, clientId: string): Promise<string | null> {
     if (cliClientIdProblem(clientId)) return null;
-    const res = await this.adminRequest('GET', `/admin/realms/${realm}/clients?clientId=${encodeURIComponent(clientId)}`);
+    const res = await this.adminRequest('GET', adminPath`/admin/realms/${realm}/clients?clientId=${clientId}`);
     const found = (await this.handleResponse<KeycloakClient[]>(res)) ?? [];
     const app = found.find((c) => c.clientId === clientId)?.attributes?.[MCP_CLI_CLIENT_APP_ATTRIBUTE];
     return typeof app === 'string' && app !== '' ? app : null;
@@ -2386,7 +2665,7 @@ export class KeycloakAdapter implements AuthProvider {
   private async markedCliClients(realm: string, tenantId: string): Promise<KeycloakClient[]> {
     const res = await this.adminRequest(
       'GET',
-      `/admin/realms/${realm}/clients?q=${encodeURIComponent(`${MCP_CLI_CLIENT_APP_ATTRIBUTE}:${tenantId}`)}`,
+      adminPath`/admin/realms/${realm}/clients?q=${MCP_CLI_CLIENT_APP_ATTRIBUTE}:${tenantId}`,
     );
     const found = (await this.handleResponse<KeycloakClient[]>(res)) ?? [];
     return found.filter((c) => c.attributes?.[MCP_CLI_CLIENT_APP_ATTRIBUTE] === tenantId);
@@ -2401,7 +2680,7 @@ export class KeycloakAdapter implements AuthProvider {
   private async disableMcpCliClients(realm: string, tenantId: string): Promise<void> {
     for (const client of await this.markedCliClients(realm, tenantId)) {
       if (client.enabled === false) continue;
-      const res = await this.adminRequest('PUT', `/admin/realms/${realm}/clients/${client.id}`, { enabled: false });
+      const res = await this.adminRequest('PUT', adminPath`/admin/realms/${realm}/clients/${client.id}`, { enabled: false });
       await this.handleResponse<void>(res, 'Client', client.clientId);
       this.logger.warn(
         { tenantId, clientId: client.clientId },
@@ -2414,7 +2693,7 @@ export class KeycloakAdapter implements AuthProvider {
   private async deleteMcpCliClients(realm: string, tenantId: string, keep?: string): Promise<void> {
     for (const client of await this.markedCliClients(realm, tenantId)) {
       if (client.clientId === keep) continue;
-      const del = await this.adminRequest('DELETE', `/admin/realms/${realm}/clients/${client.id}`);
+      const del = await this.adminRequest('DELETE', adminPath`/admin/realms/${realm}/clients/${client.id}`);
       if (!del.ok && del.status !== 404) await this.handleResponse<void>(del, 'Client', client.clientId);
       this.logger.info({ tenantId, clientId: client.clientId }, 'MCP CLI client deleted');
     }
@@ -2479,6 +2758,52 @@ export class KeycloakAdapter implements AuthProvider {
   }
 
   /**
+   * Refuse a declaration that names another app's scope or resource, or a
+   * scope of Keycloak's own, before anything is written.
+   *
+   * The platform API refuses it already, from the apps' records. The realm is
+   * asked too, because that is where it counts: a scope converged for the
+   * wrong app moves its audience, and with it every token of the app that
+   * owned it.
+   */
+  private async refuseForeignMcpNames(realm: string, appId: string, config: McpConfig): Promise<void> {
+    const existing = await this.realmClientScopes(realm);
+    for (const { name } of config.scopes) {
+      const found = existing.find((scope) => scope.name === name);
+      if (found) this.refuseForeignMcpScope(found, appId, config.resourceUrl);
+    }
+    const other = existing.find((scope) => {
+      const owner = scope.attributes?.[MCP_SCOPE_APP_ATTRIBUTE];
+      return owner !== undefined && owner !== appId && sameMcpResource(mcpAudienceOf(scope), config.resourceUrl);
+    });
+    if (other) {
+      const owner = other.attributes![MCP_SCOPE_APP_ATTRIBUTE];
+      const { code, message } = mcpResourceTaken(config.resourceUrl, owner);
+      throw new AppError(`${message} (If that app is gone, DELETE /internal/tenants/${owner}/mcp gives it up.)`, 409, code);
+    }
+  }
+
+  /**
+   * An existing scope an app declares has to be that app's: marked with it, or
+   * unmarked and named after it, or unmarked with the app's own audience.
+   */
+  private refuseForeignMcpScope(scope: KeycloakClientScope, appId: string, resourceUrl: string): void {
+    const owner = scope.attributes?.[MCP_SCOPE_APP_ATTRIBUTE];
+    if (owner === appId) return;
+    const own = owner === undefined && (
+      mcpScopeOwner([{ appId, scopes: [] }], scope.name) === appId || sameMcpResource(mcpAudienceOf(scope), resourceUrl)
+    );
+    if (own) return;
+    const why = owner !== undefined
+      ? `belongs to the app '${owner}' (if that app is gone, DELETE /internal/tenants/${owner}/mcp gives its scopes up)`
+      : carriesMcpAudience(scope)
+        ? "exists already, with another resource's audience"
+        : 'is a client scope of the realm that is no app\'s';
+    const { code, message } = mcpScopeTaken(scope.name, why);
+    throw new AppError(message, 409, code);
+  }
+
+  /**
    * Create one MCP client scope, or bring an existing one in line; returns
    * its id.
    *
@@ -2504,6 +2829,7 @@ export class KeycloakAdapter implements AuthProvider {
    */
   private async upsertMcpClientScope(
     realm: string,
+    appId: string,
     scope: McpScopeConfig,
     resourceUrl: string,
   ): Promise<string> {
@@ -2524,9 +2850,10 @@ export class KeycloakAdapter implements AuthProvider {
       'include.in.token.scope': 'true',
       'display.on.consent.screen': 'true',
       'consent.screen.text': localizedText ?? label,
+      [MCP_SCOPE_APP_ATTRIBUTE]: appId,
     };
     const mappers = this.mcpScopeMappers(resourceUrl);
-    const base = `/admin/realms/${realm}/client-scopes`;
+    const base = adminPath`/admin/realms/${realm}/client-scopes`;
 
     const res = await this.adminRequest('POST', base, {
       name: scope.name,
@@ -2544,20 +2871,14 @@ export class KeycloakAdapter implements AuthProvider {
       await this.handleResponse<void>(res, 'ClientScope', scope.name);
     }
 
-    const listRes = await this.adminRequest('GET', base);
-    const scopes = await this.handleResponse<Array<{
-      id: string;
-      name: string;
-      description?: string;
-      protocol?: string;
-      attributes?: Record<string, string>;
-    }>>(listRes);
-    const existing = scopes?.find((s) => s.name === scope.name);
+    const existing = (await this.realmClientScopes(realm)).find((s) => s.name === scope.name);
     if (!existing) {
       throw new ProviderError('keycloak', `Client scope ${scope.name} reported as existing but not found`);
     }
+    // Another app may have created it since `refuseForeignMcpNames` looked.
+    this.refuseForeignMcpScope(existing, appId, resourceUrl);
 
-    const putRes = await this.adminRequest('PUT', `${base}/${existing.id}`, {
+    const putRes = await this.adminRequest('PUT', adminPath`${base}/${existing.id}`, {
       id: existing.id,
       name: scope.name,
       description: label,
@@ -2579,7 +2900,7 @@ export class KeycloakAdapter implements AuthProvider {
       }
     }
 
-    const modelsPath = `${base}/${existing.id}/protocol-mappers/models`;
+    const modelsPath = adminPath`${base}/${existing.id}/protocol-mappers/models`;
     const currentRes = await this.adminRequest('GET', modelsPath);
     const current = (await this.handleResponse<Array<{
       id: string;
@@ -2600,7 +2921,7 @@ export class KeycloakAdapter implements AuthProvider {
         found.protocolMapper !== mapper.protocolMapper ||
         Object.entries(mapper.config).some(([k, v]) => found.config?.[k] !== v);
       if (differs) {
-        const updated = await this.adminRequest('PUT', `${modelsPath}/${found.id}`, { ...mapper, id: found.id });
+        const updated = await this.adminRequest('PUT', adminPath`${modelsPath}/${found.id}`, { ...mapper, id: found.id });
         await this.handleResponse<void>(updated, 'ProtocolMapper', mapper.name);
       }
     }
@@ -2648,7 +2969,7 @@ export class KeycloakAdapter implements AuthProvider {
    * that does; no other key is written or deleted, whoever made it.
    */
   private async convergeRealmTexts(realm: string, key: string, texts: Map<string, string>): Promise<void> {
-    const base = `/admin/realms/${realm}/localization`;
+    const base = adminPath`/admin/realms/${realm}/localization`;
     const listed = (await this.handleResponse<string[]>(await this.adminRequest('GET', base))) ?? [];
     // A locale Keycloak lists in a shape the stack would not write cannot hold its key.
     const withTexts = new Set(listed.filter((locale) => LOCALE_CODE_RE.test(locale)));
@@ -2658,12 +2979,12 @@ export class KeycloakAdapter implements AuthProvider {
       const wanted = declared === undefined ? undefined : messageFormatLiteral(declared);
       let current: string | undefined;
       if (withTexts.has(locale)) {
-        const res = await this.adminRequest('GET', `${base}/${encodeURIComponent(locale)}`);
+        const res = await this.adminRequest('GET', adminPath`${base}/${locale}`);
         current = (await this.handleResponse<Record<string, string>>(res))?.[key];
       }
       if (current === wanted) continue;
 
-      const path = `${base}/${encodeURIComponent(locale)}/${encodeURIComponent(key)}`;
+      const path = adminPath`${base}/${locale}/${key}`;
       if (wanted === undefined) {
         const res = await this.adminRequest('DELETE', path);
         if (!res.ok && res.status !== 404) await this.handleResponse<void>(res, 'LocalizationText', `${locale}/${key}`);
@@ -2678,14 +2999,14 @@ export class KeycloakAdapter implements AuthProvider {
 
   /** Make a client scope one of the realm's default-OPTIONAL scopes. 409: it already is. */
   private async addRealmOptionalScope(realm: string, scopeId: string, name: string): Promise<void> {
-    const res = await this.adminRequest('PUT', `/admin/realms/${realm}/default-optional-client-scopes/${scopeId}`, {});
+    const res = await this.adminRequest('PUT', adminPath`/admin/realms/${realm}/default-optional-client-scopes/${scopeId}`, {});
     if (!res.ok && res.status !== 409) {
       await this.handleResponse<void>(res, 'ClientScope', name);
     }
   }
 
   private async findClientScopeId(realm: string, name: string): Promise<string | null> {
-    const res = await this.adminRequest('GET', `/admin/realms/${realm}/client-scopes`);
+    const res = await this.adminRequest('GET', adminPath`/admin/realms/${realm}/client-scopes`);
     const scopes = await this.handleResponse<{ id: string; name: string }[]>(res);
     return scopes?.find((s) => s.name === name)?.id ?? null;
   }
@@ -2694,7 +3015,7 @@ export class KeycloakAdapter implements AuthProvider {
   private async attachOptionalScopes(realm: string, clientId: string, scopeNames: string[]): Promise<void> {
     const findRes = await this.adminRequest(
       'GET',
-      `/admin/realms/${realm}/clients?clientId=${encodeURIComponent(clientId)}`,
+      adminPath`/admin/realms/${realm}/clients?clientId=${clientId}`,
     );
     const clients = await this.handleResponse<KeycloakClient[]>(findRes);
     if (!clients || clients.length === 0) {
@@ -2710,12 +3031,49 @@ export class KeycloakAdapter implements AuthProvider {
       }
       const res = await this.adminRequest(
         'PUT',
-        `/admin/realms/${realm}/clients/${internalId}/optional-client-scopes/${scopeId}`,
+        adminPath`/admin/realms/${realm}/clients/${internalId}/optional-client-scopes/${scopeId}`,
         {},
       );
       if (!res.ok && res.status !== 409) {
         await this.handleResponse<void>(res, 'ClientScope', name);
       }
+    }
+  }
+
+  /**
+   * Give an app's scopes to the clients Keycloak made from metadata documents.
+   *
+   * A dynamically registered client belongs to one connector and copies the
+   * realm's default-optional scopes when it registers. A document's client is
+   * ONE client for everybody who uses that product, made when the first of
+   * them signed in, so an app that registers later has to bring its scopes to
+   * it: without them Keycloak answers `invalid_scope`, for this app alone and
+   * for good. Refreshing the document leaves the scopes as they are.
+   *
+   * Best effort: an app must register whatever happens to these clients, and
+   * its next start tries again.
+   */
+  private async attachToDocumentClients(realm: string, scopeNames: string[]): Promise<void> {
+    if (!this.cimdClients.enabled) return;
+    try {
+      const params = new URLSearchParams({ clientId: 'https://', search: 'true' });
+      const res = await this.adminRequest('GET', adminPath`/admin/realms/${realm}/clients?${params}`);
+      const clients = (await this.handleResponse<KeycloakClient[]>(res)) ?? [];
+      const ours = clients.filter((c) => c.attributes?.[CIMD_CACHE_ATTRIBUTE] !== undefined && this.cimdClients.ids.has(c.clientId));
+      if (ours.length === 0) return;
+      const scopeIds = await this.realmScopeIds(realm);
+      for (const client of ours) {
+        const base = adminPath`/admin/realms/${realm}/clients/${client.id}/optional-client-scopes`;
+        const held = await this.handleResponse<Array<{ name: string }>>(await this.adminRequest('GET', base));
+        const missing = scopeNames.filter((name) => scopeIds.has(name) && !(held ?? []).some((scope) => scope.name === name));
+        for (const name of missing) {
+          const put = await this.adminRequest('PUT', adminPath`${base}/${scopeIds.get(name)!}`, {});
+          await this.handleResponse<void>(put, 'ClientScope', name);
+        }
+        if (missing.length > 0) this.logger.info({ clientId: client.clientId, scopes: missing }, 'MCP scopes added to a metadata document\'s client');
+      }
+    } catch (err) {
+      this.logger.warn({ err, scopes: scopeNames }, 'Could not bring the MCP scopes to the metadata documents\' clients; the app\'s next registration tries again');
     }
   }
 
@@ -2860,7 +3218,7 @@ export class KeycloakAdapter implements AuthProvider {
   private async anonymousPolicies(realm: string): Promise<KeycloakComponent[]> {
     const res = await this.adminRequest(
       'GET',
-      `/admin/realms/${realm}/components?type=${CLIENT_REGISTRATION_POLICY_TYPE}`,
+      adminPath`/admin/realms/${realm}/components?type=${CLIENT_REGISTRATION_POLICY_TYPE}`,
     );
     const components = await this.handleResponse<KeycloakComponent[]>(res);
     return (components ?? []).filter((c) => c.subType === 'anonymous');
@@ -2882,23 +3240,11 @@ export class KeycloakAdapter implements AuthProvider {
    * that does not exist is refused.
    */
   private async ensureMcpPkcePolicy(realm: string): Promise<void> {
-    const base = `/admin/realms/${realm}/client-policies`;
-
-    const profilesRes = await this.adminRequest('GET', `${base}/profiles`);
-    const profiles = (await this.handleResponse<{ profiles?: Array<Record<string, unknown>> }>(profilesRes))?.profiles ?? [];
-    const profile = {
+    await this.putClientPolicy(realm, {
       name: MCP_PKCE_POLICY,
       description: 'PKCE (S256) for clients registered anonymously, i.e. MCP clients. Managed by the SaaS Stack.',
       executors: [{ executor: 'pkce-enforcer', configuration: { 'auto-configure': true } }],
-    };
-    const putProfiles = await this.adminRequest('PUT', `${base}/profiles`, {
-      profiles: [...profiles.filter((p) => p.name !== MCP_PKCE_POLICY), profile],
-    });
-    await this.handleResponse<void>(putProfiles, 'ClientProfile', MCP_PKCE_POLICY);
-
-    const policiesRes = await this.adminRequest('GET', `${base}/policies`);
-    const policies = (await this.handleResponse<{ policies?: Array<Record<string, unknown>> }>(policiesRes))?.policies ?? [];
-    const policy = {
+    }, {
       name: MCP_PKCE_POLICY,
       description: 'Applies mcp-dcr-pkce to every anonymous registration. Managed by the SaaS Stack.',
       enabled: true,
@@ -2906,11 +3252,124 @@ export class KeycloakAdapter implements AuthProvider {
         { condition: 'client-updater-context', configuration: { 'update-client-source': ['ByAnonymous'] } },
       ],
       profiles: [MCP_PKCE_POLICY],
-    };
-    const putPolicies = await this.adminRequest('PUT', `${base}/policies`, {
-      policies: [...policies.filter((p) => p.name !== MCP_PKCE_POLICY), policy],
     });
-    await this.handleResponse<void>(putPolicies, 'ClientPolicy', MCP_PKCE_POLICY);
+  }
+
+  /**
+   * One client profile and one client policy, merged by name into the realm's
+   * lists. Written only where the realm does not say it already: this is asked
+   * twice a minute, and every write throws Keycloak's copy of the realm away.
+   */
+  private async putClientPolicy(
+    realm: string,
+    profile: { name: string } & Record<string, unknown>,
+    policy: { name: string } & Record<string, unknown>,
+  ): Promise<void> {
+    const base = adminPath`/admin/realms/${realm}/client-policies`;
+    const profiles = await this.clientPolicyList(realm, 'profiles');
+    if (!says(profiles.find((p) => p.name === profile.name), profile)) {
+      const put = await this.adminRequest('PUT', adminPath`${base}/profiles`, {
+        profiles: [...profiles.filter((p) => p.name !== profile.name), profile],
+      });
+      await this.handleResponse<void>(put, 'ClientProfile', profile.name);
+      this.logger.info({ realm, profile: profile.name }, 'Client profile written');
+    }
+
+    const policies = await this.clientPolicyList(realm, 'policies');
+    if (!says(policies.find((p) => p.name === policy.name), policy)) {
+      const put = await this.adminRequest('PUT', adminPath`${base}/policies`, {
+        policies: [...policies.filter((p) => p.name !== policy.name), policy],
+      });
+      await this.handleResponse<void>(put, 'ClientPolicy', policy.name);
+      this.logger.info({ realm, policy: policy.name }, 'Client policy written');
+    }
+  }
+
+  private async clientPolicyList(realm: string, kind: 'profiles' | 'policies'): Promise<Array<Record<string, unknown>>> {
+    const res = await this.adminRequest('GET', adminPath`/admin/realms/${realm}/client-policies/${kind}`);
+    const lists = await this.handleResponse<Partial<Record<typeof kind, Array<Record<string, unknown>>>>>(res);
+    return lists?.[kind] ?? [];
+  }
+
+  /**
+   * Let the listed clients sign in by their metadata document, or stop it
+   * (docs/mcp.md, "Client ID Metadata Documents"). Asked at every start and
+   * twice a minute after that (`CimdWatch`); writes only what is not so yet.
+   *
+   * One client policy does it: its condition says which `client_id`s Keycloak
+   * may take for a document — https URLs on the listed documents' hosts — and
+   * its executor fetches and checks the document. Keycloak matches hosts only;
+   * the exact URLs are held at the authorization endpoint
+   * (`checkAuthorizationRequest`).
+   *
+   * PKCE COMES FROM THE OTHER POLICY. Keycloak's condition for document
+   * clients does not answer while a client is being created, so an enforcer
+   * beside the document executor never ran. The creation does count as an
+   * anonymous registration, and so `ensureMcpPkcePolicy` covers it.
+   *
+   * THE POLICY AND KEYCLOAK'S FEATURE GO TOGETHER. A Keycloak started without
+   * `cimd` that finds this policy answers EVERY authorization request of the
+   * realm with a 500, app sign-ins included (measured on 26.8.4). So it is
+   * taken out as soon as the feature is not there, whatever the setting says.
+   * An auth-gateway from before this policy does not know to: going back to
+   * one needs the setting off first (docs/upgrading.md).
+   *
+   * True when documents work now, so that discovery may offer them.
+   */
+  async ensureMcpDocumentClients(): Promise<boolean> {
+    if (!this.sharedRealmName) return false;
+    const realm = this.sharedRealmName;
+
+    const res = await this.fetchImpl(`${this.baseUrl}/realms/${realm}/.well-known/oauth-authorization-server`, {
+      signal: AbortSignal.timeout(ADMIN_REQUEST_TIMEOUT_MS),
+    });
+    if (!res.ok) throw new ProviderError('keycloak', `The realm's discovery document could not be read (${res.status})`);
+    const supported = ((await res.json()) as Record<string, unknown>).client_id_metadata_document_supported === true;
+
+    if (this.cimdClients.enabled && supported) {
+      await this.ensureMcpPkcePolicy(realm);
+      await this.putClientPolicy(realm, {
+        name: MCP_CIMD_POLICY,
+        description: 'Fetches and checks the metadata document of an MCP client. Managed by the SaaS Stack.',
+        executors: [{
+          executor: 'client-id-metadata-document',
+          configuration: {
+            'cimd-allow-http-scheme': false,
+            // The hosts any URI in a document may name, not only its own.
+            'cimd-allow-permitted-domains': union(this.cimdClients.hosts, MCP_CIMD_DOCUMENT_HOSTS, this.mcpTrustedHosts),
+            // One document, one host for all its URIs: no vendor's is like that.
+            'cimd-restrict-same-domain': false,
+            'only-allow-confidential-client': false,
+            // claude.ai's public client also lists the JWT bearer grant.
+            'accept-public-client-with-confidential-client-only-grant': true,
+          },
+        }],
+      }, {
+        name: MCP_CIMD_POLICY,
+        description: 'Applies mcp-cimd to a client_id that is the URL of a listed metadata document. Managed by the SaaS Stack.',
+        enabled: true,
+        conditions: [{
+          condition: 'client-id-uri',
+          configuration: {
+            'client-id-uri-scheme': ['https'],
+            'client-id-uri-allow-permitted-domains': [...this.cimdClients.hosts],
+          },
+        }],
+        profiles: [MCP_CIMD_POLICY],
+      });
+      return true;
+    }
+
+    // The policy first: Keycloak refuses to drop a profile a policy names.
+    for (const kind of ['policies', 'profiles'] as const) {
+      const list = await this.clientPolicyList(realm, kind);
+      const kept = list.filter((entry) => entry.name !== MCP_CIMD_POLICY);
+      if (kept.length === list.length) continue;
+      const put = await this.adminRequest('PUT', adminPath`/admin/realms/${realm}/client-policies/${kind}`, { [kind]: kept });
+      await this.handleResponse<void>(put, 'ClientPolicy', MCP_CIMD_POLICY);
+      this.logger.info({ realm, kind }, 'The policy for client metadata documents was taken out of the realm');
+    }
+    return false;
   }
 
   /**
@@ -2932,7 +3391,7 @@ export class KeycloakAdapter implements AuthProvider {
     const found = existing.find((c) => c.providerId === providerId);
 
     if (found) {
-      const res = await this.adminRequest('PUT', `/admin/realms/${realm}/components/${found.id}`, {
+      const res = await this.adminRequest('PUT', adminPath`/admin/realms/${realm}/components/${found.id}`, {
         ...found,
         config,
       });
@@ -2943,7 +3402,7 @@ export class KeycloakAdapter implements AuthProvider {
     }
 
     const parentId = await this.realmId(realm);
-    const res = await this.adminRequest('POST', `/admin/realms/${realm}/components`, {
+    const res = await this.adminRequest('POST', adminPath`/admin/realms/${realm}/components`, {
       name: providerId,
       providerId,
       providerType: CLIENT_REGISTRATION_POLICY_TYPE,
@@ -2959,7 +3418,21 @@ export class KeycloakAdapter implements AuthProvider {
   async revokeMcp(tenantId: string, config: McpConfig): Promise<void> {
     const realm = this.getRealmName(tenantId);
     this.logger.info({ tenantId }, 'Revoking MCP authorization');
-    const names = config.scopes.map((s) => s.name);
+
+    // The body says which scopes, and it is only as good as whoever wrote it:
+    // what belongs to another app or to Keycloak stays.
+    const existing = await this.realmClientScopes(realm);
+    const names = config.scopes.map((s) => s.name).filter((name) => {
+      const found = existing.find((scope) => scope.name === name);
+      if (!found) return true;
+      try {
+        this.refuseForeignMcpScope(found, tenantId, config.resourceUrl);
+        return true;
+      } catch (err) {
+        this.logger.warn({ err, tenantId, scope: name }, "Not withdrawn: the scope is not this app's");
+        return false;
+      }
+    });
 
     // Remove the scopes first. That is what actually cuts access: without them
     // no token can carry this app's audience, so every existing client — including
@@ -2973,11 +3446,11 @@ export class KeycloakAdapter implements AuthProvider {
       if (!id) {
         continue;
       }
-      const unlisted = await this.adminRequest('DELETE', `/admin/realms/${realm}/default-optional-client-scopes/${id}`);
+      const unlisted = await this.adminRequest('DELETE', adminPath`/admin/realms/${realm}/default-optional-client-scopes/${id}`);
       if (!unlisted.ok && unlisted.status !== 404) {
         await this.handleResponse<void>(unlisted, 'ClientScope', name);
       }
-      const res = await this.adminRequest('DELETE', `/admin/realms/${realm}/client-scopes/${id}`);
+      const res = await this.adminRequest('DELETE', adminPath`/admin/realms/${realm}/client-scopes/${id}`);
       if (!res.ok && res.status !== 404) {
         await this.handleResponse<void>(res, 'ClientScope', name);
       }
@@ -3027,11 +3500,7 @@ export class KeycloakAdapter implements AuthProvider {
 
   /** The names of the realm's client scopes that carry the MCP audience mapper. */
   private async mcpScopeNames(realm: string): Promise<string[]> {
-    const res = await this.adminRequest('GET', `/admin/realms/${realm}/client-scopes`);
-    const scopes = await this.handleResponse<Array<{ name: string; protocolMappers?: Array<{ name: string }> }>>(res);
-    return (scopes ?? [])
-      .filter((s) => (s.protocolMappers ?? []).some((m) => m.name === MCP_AUDIENCE_MAPPER))
-      .map((s) => s.name);
+    return (await this.realmClientScopes(realm)).filter(carriesMcpAudience).map((s) => s.name);
   }
 
   /**
@@ -3053,7 +3522,7 @@ export class KeycloakAdapter implements AuthProvider {
 
   /** The realm's internal id, which is what a component's parentId must be. */
   private async realmId(realm: string): Promise<string> {
-    const res = await this.adminRequest('GET', `/admin/realms/${realm}`);
+    const res = await this.adminRequest('GET', adminPath`/admin/realms/${realm}`);
     const r = await this.handleResponse<{ id: string }>(res, 'Tenant', realm);
     return r.id;
   }
@@ -3085,11 +3554,12 @@ export class KeycloakAdapter implements AuthProvider {
         first: String(page * CLIENT_LIST_PAGE_SIZE),
         max: String(CLIENT_LIST_PAGE_SIZE),
       });
-      const res = await this.adminRequest('GET', `/admin/realms/${realm}/clients?${params.toString()}`);
+      const res = await this.adminRequest('GET', adminPath`/admin/realms/${realm}/clients?${params}`);
       const clients = (await this.handleResponse<KeycloakClient[]>(res)) ?? [];
       for (const c of clients) {
         if (typeof c.id === 'string' && typeof c.clientId === 'string') {
-          seen.set(c.id, { id: c.id, clientId: c.clientId });
+          const fromDocument = c.attributes?.[CIMD_CACHE_ATTRIBUTE] !== undefined;
+          seen.set(c.id, { id: c.id, clientId: c.clientId, ...(fromDocument ? { fromDocument } : {}) });
         }
       }
       if (clients.length < CLIENT_LIST_PAGE_SIZE) return [...seen.values()];
@@ -3105,9 +3575,9 @@ export class KeycloakAdapter implements AuthProvider {
    * for as long as it keeps a refresh token issued for `offline_access`.
    */
   async clientSessionCounts(tenantId: string, internalId: string): Promise<{ online: number; offline: number }> {
-    const base = `/admin/realms/${this.getRealmName(tenantId)}/clients/${encodeURIComponent(internalId)}`;
+    const base = adminPath`/admin/realms/${this.getRealmName(tenantId)}/clients/${internalId}`;
     const count = async (path: string): Promise<number> => {
-      const res = await this.adminRequest('GET', `${base}/${path}`);
+      const res = await this.adminRequest('GET', adminPath`${base}/${path}`);
       const body = await this.handleResponse<{ count?: unknown }>(res, 'Client', internalId);
       const value = Number(body?.count);
       // An answer that is not a count is not a zero: deleting on it would be
@@ -3128,10 +3598,57 @@ export class KeycloakAdapter implements AuthProvider {
   async deleteClientByInternalId(tenantId: string, internalId: string): Promise<void> {
     const res = await this.adminRequest(
       'DELETE',
-      `/admin/realms/${this.getRealmName(tenantId)}/clients/${encodeURIComponent(internalId)}`,
+      adminPath`/admin/realms/${this.getRealmName(tenantId)}/clients/${internalId}`,
     );
     if (res.status === 404) return;
     await this.handleResponse<void>(res, 'Client', internalId);
+  }
+
+  // ── The metadata documents' clients, for CimdWatch ──────────────
+
+  /**
+   * The clients Keycloak made from a document that is not listed. With
+   * `enough`, it stops reading once it has that many: Keycloak answers with
+   * everything it knows about each client, and whoever only asks whether there
+   * is a crowd should not have to wait for all of it.
+   */
+  async unlistedDocumentClients(enough = Infinity): Promise<RealmClient[]> {
+    if (!this.sharedRealmName) return [];
+    const found = new Map<string, RealmClient>();
+    for (let first = 0; first < URL_CLIENTS_PER_LOOK && found.size < enough; first += URL_CLIENT_PAGE_SIZE) {
+      const params = new URLSearchParams({ clientId: 'https://', search: 'true', first: String(first), max: String(URL_CLIENT_PAGE_SIZE) });
+      const res = await this.adminRequest('GET', adminPath`/admin/realms/${this.sharedRealmName}/clients?${params}`);
+      const page = (await this.handleResponse<KeycloakClient[]>(res)) ?? [];
+      for (const c of page) {
+        if (c.attributes?.[CIMD_CACHE_ATTRIBUTE] !== undefined && !this.cimdClients.ids.has(c.clientId)) {
+          found.set(c.id, { id: c.id, clientId: c.clientId, fromDocument: true });
+        }
+      }
+      if (page.length < URL_CLIENT_PAGE_SIZE) break;
+    }
+    return [...found.values()];
+  }
+
+  /** The internal ids of the realm's clients that hold an online or an offline session, in one call. */
+  async clientsWithSessions(): Promise<ReadonlySet<string>> {
+    if (!this.sharedRealmName) return new Set();
+    const res = await this.adminRequest('GET', adminPath`/admin/realms/${this.sharedRealmName}/client-session-stats`);
+    const stats = await this.handleResponse<Array<{ id?: unknown }>>(res);
+    if (!Array.isArray(stats)) throw new ProviderError('keycloak', 'Keycloak answered client-session-stats without a list');
+    return new Set(stats.map((s) => s.id).filter((id): id is string => typeof id === 'string'));
+  }
+
+  async deleteDocumentClient(client: RealmClient): Promise<void> {
+    if (this.sharedRealmName) await this.deleteClientByInternalId(this.sharedRealmName, client.id);
+  }
+
+  /** Whether Keycloak is up and serves requests at all. */
+  async answers(): Promise<boolean> {
+    const up = await this.fetchImpl(`${this.baseUrl}/realms/master`, { signal: AbortSignal.timeout(3_000) })
+      .then((res) => res.ok, () => false);
+    // The next one may have another database, and another administrator in it.
+    if (!up) this.bootstrapAdminRefused = false;
+    return up;
   }
 
   /** The anonymous Max Clients policy's cap, or null when the realm has no such policy. */
@@ -3149,7 +3666,7 @@ export class KeycloakAdapter implements AuthProvider {
       const clientId = `${tenantId}-app`;
       const findRes = await this.adminRequest(
         'GET',
-        `/admin/realms/${this.sharedRealmName}/clients?clientId=${encodeURIComponent(clientId)}`,
+        adminPath`/admin/realms/${this.sharedRealmName}/clients?clientId=${clientId}`,
       );
       const clients = await this.handleResponse<KeycloakClient[]>(findRes);
 
@@ -3164,14 +3681,14 @@ export class KeycloakAdapter implements AuthProvider {
 
       const res = await this.adminRequest(
         'PUT',
-        `/admin/realms/${this.sharedRealmName}/clients/${internalId}`,
+        adminPath`/admin/realms/${this.sharedRealmName}/clients/${internalId}`,
         { attributes: mergedAttrs },
       );
       await this.handleResponse<void>(res, 'Client', clientId);
       return;
     }
 
-    const res = await this.adminRequest('PUT', `/admin/realms/${this.getRealmName(tenantId)}`, {
+    const res = await this.updateRealm(this.getRealmName(tenantId), {
       attributes: this.themeToAttributes(theme),
     });
     await this.handleResponse<void>(res, 'Tenant', tenantId);
@@ -3183,7 +3700,7 @@ export class KeycloakAdapter implements AuthProvider {
       const clientId = `${tenantId}-app`;
       const findRes = await this.adminRequest(
         'GET',
-        `/admin/realms/${this.sharedRealmName}/clients?clientId=${encodeURIComponent(clientId)}`,
+        adminPath`/admin/realms/${this.sharedRealmName}/clients?clientId=${clientId}`,
       );
       const clients = await this.handleResponse<KeycloakClient[]>(findRes);
 
@@ -3195,7 +3712,7 @@ export class KeycloakAdapter implements AuthProvider {
       return this.attributesToTheme(attrs);
     }
 
-    const res = await this.adminRequest('GET', `/admin/realms/${this.getRealmName(tenantId)}`);
+    const res = await this.adminRequest('GET', adminPath`/admin/realms/${this.getRealmName(tenantId)}`);
     const realmData = await this.handleResponse<{ attributes?: Record<string, string> }>(
       res,
       'Tenant',
@@ -3211,7 +3728,7 @@ export class KeycloakAdapter implements AuthProvider {
     this.logger.info({ tenantId, userId, temporary }, 'Setting password');
     const res = await this.adminRequest(
       'PUT',
-      `/admin/realms/${this.getRealmName(tenantId)}/users/${userId}/reset-password`,
+      adminPath`/admin/realms/${this.getRealmName(tenantId)}/users/${userId}/reset-password`,
       {
         type: 'password',
         value: password,
@@ -3225,7 +3742,7 @@ export class KeycloakAdapter implements AuthProvider {
     this.logger.info({ tenantId, userId }, 'Sending password reset email');
     const res = await this.adminRequest(
       'PUT',
-      `/admin/realms/${this.getRealmName(tenantId)}/users/${userId}/execute-actions-email`,
+      adminPath`/admin/realms/${this.getRealmName(tenantId)}/users/${userId}/execute-actions-email`,
       ['UPDATE_PASSWORD'],
     );
     await this.handleResponse<void>(res, 'User', userId);
@@ -3235,7 +3752,7 @@ export class KeycloakAdapter implements AuthProvider {
     this.logger.info({ tenantId, userId }, 'Sending email verification');
     const res = await this.adminRequest(
       'PUT',
-      `/admin/realms/${this.getRealmName(tenantId)}/users/${userId}/execute-actions-email`,
+      adminPath`/admin/realms/${this.getRealmName(tenantId)}/users/${userId}/execute-actions-email`,
       ['VERIFY_EMAIL'],
     );
     await this.handleResponse<void>(res, 'User', userId);
@@ -3303,7 +3820,7 @@ export class KeycloakAdapter implements AuthProvider {
    */
   private async ensureTermsRequiredAction(realmName: string): Promise<void> {
     const alias = 'TERMS_AND_CONDITIONS';
-    const path = `/admin/realms/${realmName}/authentication/required-actions/${alias}`;
+    const path = adminPath`/admin/realms/${realmName}/authentication/required-actions/${alias}`;
     // The gate replaces it, or it does not. There is no third state, and
     // nothing else in this class may decide differently.
     const wanted = !this.gateOwnsPlatformTerms;
@@ -3372,7 +3889,7 @@ export class KeycloakAdapter implements AuthProvider {
    * would buy nothing.
    */
   async ensureConsentRedirectUri(realmName: string, returnUri: string): Promise<void> {
-    const res = await this.adminRequest('GET', `/admin/realms/${realmName}/clients`);
+    const res = await this.adminRequest('GET', adminPath`/admin/realms/${realmName}/clients`);
     if (!res.ok) {
       this.logger.warn(
         { realm: realmName, status: res.status },
@@ -3397,7 +3914,7 @@ export class KeycloakAdapter implements AuthProvider {
   async ensureConsentRedirectUriOn(realmName: string, clientId: string, returnUri: string): Promise<boolean> {
     const res = await this.adminRequest(
       'GET',
-      `/admin/realms/${realmName}/clients?clientId=${encodeURIComponent(clientId)}`,
+      adminPath`/admin/realms/${realmName}/clients?clientId=${clientId}`,
     );
     if (!res.ok) {
       this.logger.warn(
@@ -3424,9 +3941,12 @@ export class KeycloakAdapter implements AuthProvider {
     // client); widening it would only make its redirect list drift from
     // what upsertMcpCliClient converges.
     if (client.attributes?.[MCP_CLI_CLIENT_APP_ATTRIBUTE] !== undefined) return true;
+    // Nor does a client made from a metadata document, whose redirect list is
+    // the document's and is written again whenever Keycloak refreshes it.
+    if (client.attributes?.[CIMD_CACHE_ATTRIBUTE] !== undefined) return true;
     const uris = client.redirectUris ?? [];
     if (uris.includes(returnUri)) return true;
-    const put = await this.adminRequest('PUT', `/admin/realms/${realmName}/clients/${client.id}`, {
+    const put = await this.adminRequest('PUT', adminPath`/admin/realms/${realmName}/clients/${client.id}`, {
       redirectUris: [...uris, returnUri],
     });
     if (put.ok) {
@@ -3471,7 +3991,7 @@ export class KeycloakAdapter implements AuthProvider {
    * narrow by design, it must not gain realm roles it never had.
    */
   async ensureNarrowRoleScope(realmName: string): Promise<void> {
-    const res = await this.adminRequest('GET', `/admin/realms/${realmName}/clients`);
+    const res = await this.adminRequest('GET', adminPath`/admin/realms/${realmName}/clients`);
     if (!res.ok) {
       this.logger.warn({ realm: realmName, status: res.status }, 'Could not list clients to narrow their role scope');
       return;
@@ -3486,7 +4006,7 @@ export class KeycloakAdapter implements AuthProvider {
   async ensureNarrowRoleScopeOn(realmName: string, clientId: string): Promise<boolean> {
     const res = await this.adminRequest(
       'GET',
-      `/admin/realms/${realmName}/clients?clientId=${encodeURIComponent(clientId)}`,
+      adminPath`/admin/realms/${realmName}/clients?clientId=${clientId}`,
     );
     if (!res.ok) {
       this.logger.warn({ realm: realmName, clientId, status: res.status }, 'Could not read the client to narrow its role scope');
@@ -3501,7 +4021,7 @@ export class KeycloakAdapter implements AuthProvider {
 
   /** The realm roles an app's token keeps: all of them but the default-roles composite. */
   private async realmRolesForAppScope(realmName: string): Promise<RealmRoleRef[] | null> {
-    const res = await this.adminRequest('GET', `/admin/realms/${realmName}/roles?briefRepresentation=true`);
+    const res = await this.adminRequest('GET', adminPath`/admin/realms/${realmName}/roles?briefRepresentation=true`);
     if (!res.ok) {
       this.logger.warn({ realm: realmName, status: res.status }, 'Could not list the realm roles; role scopes left as they are');
       return null;
@@ -3518,7 +4038,7 @@ export class KeycloakAdapter implements AuthProvider {
 
     // Map first: a client narrowed before its realm roles are mapped would
     // issue tokens without them in between, or for good if the mapping failed.
-    const mappings = `/admin/realms/${realmName}/clients/${client.id}/scope-mappings/realm`;
+    const mappings = adminPath`/admin/realms/${realmName}/clients/${client.id}/scope-mappings/realm`;
     const held = await this.adminRequest('GET', mappings);
     if (!held.ok) {
       this.logger.warn({ realm: realmName, clientId: client.clientId, status: held.status }, 'Could not read the client\'s role scope; left as it is');
@@ -3539,7 +4059,7 @@ export class KeycloakAdapter implements AuthProvider {
     if (client.fullScopeAllowed === false) return true; // marked: narrow already, realm roles topped up
 
     // Keycloak merges the attribute map on PUT, so the marker goes alone.
-    const put = await this.adminRequest('PUT', `/admin/realms/${realmName}/clients/${client.id}`, {
+    const put = await this.adminRequest('PUT', adminPath`/admin/realms/${realmName}/clients/${client.id}`, {
       fullScopeAllowed: false,
       attributes: { [ROLE_SCOPE_ATTRIBUTE]: ROLE_SCOPE_REALM_ROLES },
     });
@@ -3562,7 +4082,7 @@ export class KeycloakAdapter implements AuthProvider {
    */
   async ensureNoAdminCliPasswordGrant(realmName: string): Promise<void> {
     if (realmName === 'master') return;
-    const res = await this.adminRequest('GET', `/admin/realms/${realmName}/clients?clientId=admin-cli`);
+    const res = await this.adminRequest('GET', adminPath`/admin/realms/${realmName}/clients?clientId=admin-cli`);
     if (!res.ok) {
       this.logger.warn({ realm: realmName, status: res.status }, 'Could not read admin-cli to turn off its password grant');
       return;
@@ -3570,7 +4090,7 @@ export class KeycloakAdapter implements AuthProvider {
     const client = ((await res.json()) as Array<{ id: string; clientId: string; directAccessGrantsEnabled?: boolean }>)
       .find((c) => c.clientId === 'admin-cli');
     if (!client || client.directAccessGrantsEnabled === false) return;
-    const put = await this.adminRequest('PUT', `/admin/realms/${realmName}/clients/${client.id}`, {
+    const put = await this.adminRequest('PUT', adminPath`/admin/realms/${realmName}/clients/${client.id}`, {
       directAccessGrantsEnabled: false,
     });
     if (put.ok) this.logger.info({ realm: realmName }, 'Password grant turned off on admin-cli');
@@ -3588,7 +4108,7 @@ export class KeycloakAdapter implements AuthProvider {
   async endUserSessions(tenantId: string, userId: string): Promise<void> {
     const res = await this.adminRequest(
       'POST',
-      `/admin/realms/${this.getRealmName(tenantId)}/users/${userId}/logout`,
+      adminPath`/admin/realms/${this.getRealmName(tenantId)}/users/${userId}/logout`,
     );
     if (!res.ok) {
       this.logger.error(
@@ -3598,34 +4118,6 @@ export class KeycloakAdapter implements AuthProvider {
     }
   }
 
-  /**
-   * Let a user delete their own account from the account console.
-   *
-   * Keycloak needs BOTH halves of this and shows the button for neither on
-   * its own:
-   *
-   *   1. the realm's `delete_account` required action has to be enabled —
-   *      this is what makes the deletion endpoint exist at all;
-   *   2. the user has to hold the `delete-account` role of the built-in
-   *      `account` client — this is what makes the console render the
-   *      "Delete account" card. It is granted through the realm's
-   *      `default-roles-<realm>` composite, so every user has it, including
-   *      the ones who already existed.
-   *
-   * `defaultAction: false` matters: a required action marked default is
-   * assigned to every new user and would present deleting your account as a
-   * step in signing up.
-   *
-   * WHAT THIS DELETES, AND WHAT IT DOES NOT. Keycloak's own flow removes the
-   * Keycloak identity and nothing else — no app webhook is called, and
-   * paygate's subscriptions, the credit ledger and financial_transactions all
-   * keep the user_id. The full erasure is platform-api's
-   * `POST /api/v1/apps/:appId/users/:userId/delete`, which calls each app's
-   * configured `deleteUserUrl` first and refuses to delete the identity if an
-   * app cannot confirm. That route is behind PLATFORM_ADMIN_KEY and cannot be
-   * driven by a browser session, so the console cannot be pointed at it —
-   * see docs/authentication.md, "Data export and deletion", for the whole story.
-   */
   /**
    * NO "REVIEW PROFILE" FORM AFTER A SOCIAL LOGIN (2026-10-25).
    *
@@ -3647,8 +4139,8 @@ export class KeycloakAdapter implements AuthProvider {
   private async ensureNoBrokerReviewProfile(realmName: string): Promise<void> {
     const key = 'update.profile.on.first.login';
     try {
-      const flow = encodeURIComponent('first broker login');
-      const execRes = await this.adminRequest('GET', `/admin/realms/${realmName}/authentication/flows/${flow}/executions`);
+      const flow = 'first broker login';
+      const execRes = await this.adminRequest('GET', adminPath`/admin/realms/${realmName}/authentication/flows/${flow}/executions`);
       if (!execRes.ok) throw new Error(`the first broker login flow answered ${execRes.status}`);
       const executions = (await execRes.json()) as Array<{ id: string; providerId?: string; authenticationConfig?: string }>;
       const review = executions.find((e) => e.providerId === 'idp-review-profile');
@@ -3657,16 +4149,16 @@ export class KeycloakAdapter implements AuthProvider {
 
       let res: Response;
       if (review.authenticationConfig) {
-        const cfgRes = await this.adminRequest('GET', `/admin/realms/${realmName}/authentication/config/${encodeURIComponent(review.authenticationConfig)}`);
+        const cfgRes = await this.adminRequest('GET', adminPath`/admin/realms/${realmName}/authentication/config/${review.authenticationConfig}`);
         if (!cfgRes.ok) throw new Error(`the review profile config answered ${cfgRes.status}`);
         const cfg = (await cfgRes.json()) as { id: string; alias?: string; config?: Record<string, string> };
         if (cfg.config?.[key] === 'off') return;
-        res = await this.adminRequest('PUT', `/admin/realms/${realmName}/authentication/config/${encodeURIComponent(cfg.id)}`, {
+        res = await this.adminRequest('PUT', adminPath`/admin/realms/${realmName}/authentication/config/${cfg.id}`, {
           ...cfg,
           config: { ...(cfg.config ?? {}), [key]: 'off' },
         });
       } else {
-        res = await this.adminRequest('POST', `/admin/realms/${realmName}/authentication/executions/${encodeURIComponent(review.id)}/config`, {
+        res = await this.adminRequest('POST', adminPath`/admin/realms/${realmName}/authentication/executions/${review.id}/config`, {
           alias: 'review profile config',
           config: { [key]: 'off' },
         });
@@ -3678,80 +4170,83 @@ export class KeycloakAdapter implements AuthProvider {
     }
   }
 
-  private async enableDeleteAccount(realmName: string): Promise<void> {
-    const action = await this.adminRequest(
-      'PUT',
-      `/admin/realms/${realmName}/authentication/required-actions/delete_account`,
-      {
-        alias: 'delete_account',
-        name: 'Delete Account',
-        enabled: true,
-        // Never a step in signing up.
-        defaultAction: false,
-        priority: 60,
-      },
-    );
-    if (!action.ok) {
-      this.logger.warn(
-        { realm: realmName, status: action.status },
-        'Failed to enable the delete_account required action; self-service deletion stays hidden',
-      );
-      return;
-    }
-
+  /**
+   * A MICROSOFT ACCOUNT'S ADDRESS IS PROVEN BY MAIL, unless the provider is
+   * limited to one organisation.
+   *
+   * Keycloak reads the address from Graph's `mail`, which the administrator of
+   * the account's own organisation fills in and Microsoft does not check. The
+   * provider takes accounts of any organisation until a tenant is named, so
+   * with `trustEmail` a stranger's entry would count as a verified address in
+   * every app. Without it Keycloak sends its own verification mail, once, on
+   * the first sign-in; accounts that exist are not asked again.
+   *
+   * An operator whose people all come from one organisation sets the
+   * provider's tenant id in Keycloak; `trustEmail` is theirs from there on.
+   *
+   * Converged on every boot, because the portal wrote `trustEmail` for every
+   * provider until this rule. Never fatal, like the step above.
+   */
+  private async ensureMicrosoftEmailsProven(realmName: string): Promise<void> {
     try {
-      const clientsRes = await this.adminRequest(
-        'GET',
-        `/admin/realms/${realmName}/clients?clientId=account`,
-      );
-      if (!clientsRes.ok) throw new Error(`account client lookup returned ${clientsRes.status}`);
-      const clients = (await clientsRes.json()) as Array<{ id: string }>;
-      if (clients.length === 0) throw new Error('the built-in account client is missing');
-      const accountClientUuid = clients[0].id;
-
-      const roleRes = await this.adminRequest(
-        'GET',
-        `/admin/realms/${realmName}/clients/${accountClientUuid}/roles/delete-account`,
-      );
-      if (!roleRes.ok) throw new Error(`delete-account role lookup returned ${roleRes.status}`);
-      const role = (await roleRes.json()) as { id: string; name: string };
-
-      // Keycloak names the realm's default-role composite after the realm,
-      // lowercased. Every user is a member of it from creation.
-      const defaultRoleName = `default-roles-${realmName.toLowerCase()}`;
-      const defaultRoleRes = await this.adminRequest(
-        'GET',
-        `/admin/realms/${realmName}/roles/${encodeURIComponent(defaultRoleName)}`,
-      );
-      if (!defaultRoleRes.ok) throw new Error(`${defaultRoleName} lookup returned ${defaultRoleRes.status}`);
-      const defaultRole = (await defaultRoleRes.json()) as { id: string };
-
-      // Adding a composite that is already there is a no-op, so this needs no
-      // read-before-write.
-      const addRes = await this.adminRequest(
-        'POST',
-        `/admin/realms/${realmName}/roles-by-id/${defaultRole.id}/composites`,
-        [role],
-      );
-      if (!addRes.ok && addRes.status !== 409) {
-        throw new Error(`granting delete-account returned ${addRes.status}`);
+      const instances = adminPath`/admin/realms/${realmName}/identity-provider/instances`;
+      const res = await this.adminRequest('GET', instances);
+      if (!res.ok) throw new Error(`the identity providers answered ${res.status}`);
+      for (const { alias, providerId, trustEmail, config } of (await res.json()) as KeycloakIdp[]) {
+        if (providerId !== 'microsoft' || trustEmail !== true || namesOneTenant(config?.tenantId)) continue;
+        const path = adminPath`${instances}/${alias}`;
+        const read = await this.adminRequest('GET', path);
+        if (!read.ok) throw new Error(`the identity provider ${alias} answered ${read.status}`);
+        // The secret comes back masked, and Keycloak keeps the stored one for the mask.
+        const written = await this.adminRequest('PUT', path, { ...((await read.json()) as KeycloakIdp), trustEmail: false });
+        if (!written.ok) throw new Error(`writing the identity provider ${alias} answered ${written.status}`);
+        this.logger.info(
+          { realm: realmName, alias },
+          'Microsoft sign-in: a new account confirms its address by mail, because any organisation can enter any address',
+        );
       }
-
-      this.logger.info({ realm: realmName }, 'Self-service account deletion enabled');
     } catch (err) {
-      // The required action is on; only the button is missing. Not worth
-      // failing a boot over, but it must not pass silently either.
-      this.logger.warn(
-        { err, realm: realmName },
-        'delete_account is enabled but the delete-account role could not be granted; the console will not show the button',
-      );
+      this.logger.warn({ err, realm: realmName }, 'Could not check whether Microsoft sign-ins confirm their address; the next start tries again');
+    }
+  }
+
+  /**
+   * KEYCLOAK'S OWN "DELETE ACCOUNT" IS OFF.
+   *
+   * It removes the Keycloak identity and nothing else: no app is told, and
+   * PayGate's subscriptions and the consent records stay under an id nobody
+   * can look up any more. A suspension could not reach such an account either.
+   * The deletion a person can order is the portal's `/account/delete`, which
+   * runs platform-api's erasure over every app before the identity goes (see
+   * docs/authentication.md, "Data export and deletion"); the SDKs link there.
+   *
+   * Earlier releases switched the step on for its button in the account
+   * console and led the button to that page. But the step itself takes the
+   * form's answer from whoever sends it, so with the step on, the identity
+   * alone could still go. Off, Keycloak refuses it and the console does not
+   * show the button. The `delete-account` role that everybody was given then
+   * opens nothing without the step.
+   */
+  private async disableDeleteAccount(realmName: string): Promise<void> {
+    const path = adminPath`/admin/realms/${realmName}/authentication/required-actions/delete_account`;
+    try {
+      const res = await this.adminRequest('GET', path);
+      if (res.status === 404) return;
+      if (!res.ok) throw new Error(`the required action answered ${res.status}`);
+      const action = (await res.json()) as { enabled?: boolean };
+      if (!action.enabled) return;
+      const put = await this.adminRequest('PUT', path, { ...action, enabled: false, defaultAction: false });
+      if (!put.ok) throw new Error(`writing the required action answered ${put.status}`);
+      this.logger.info({ realm: realmName }, "Keycloak's own account deletion is off; accounts are deleted on the portal's account page");
+    } catch (err) {
+      this.logger.warn({ err, realm: realmName }, "Could not switch Keycloak's own account deletion off; the next start tries again");
     }
   }
 
   private async getClientByInternalId(tenantId: string, internalId: string): Promise<ClientResult> {
     const res = await this.adminRequest(
       'GET',
-      `/admin/realms/${this.getRealmName(tenantId)}/clients/${internalId}`,
+      adminPath`/admin/realms/${this.getRealmName(tenantId)}/clients/${internalId}`,
     );
     const kcClient = await this.handleResponse<KeycloakClient>(res, 'Client', internalId);
     return this.mapClient(kcClient);
@@ -3866,10 +4361,59 @@ interface KeycloakClient {
   attributes?: Record<string, string>;
 }
 
+/** A path of Keycloak's admin API; only `adminPath` makes one. */
+class AdminPath {
+  constructor(readonly value: string) {}
+}
+
+/**
+ * The admin API's paths are written with this tag, and `adminRequest` takes
+ * nothing else: every value put into one is encoded, a path segment as
+ * `pathSegment` does it, so an id from a request stays an id. Only a path made
+ * by the tag, as the front part of a longer one, and `URLSearchParams` go in
+ * as they are.
+ */
+function adminPath(strings: TemplateStringsArray, ...values: Array<string | AdminPath | URLSearchParams>): AdminPath {
+  let path = strings[0];
+  values.forEach((value, i) => {
+    if (value instanceof AdminPath) path += value.value;
+    else if (value instanceof URLSearchParams) path += value.toString();
+    else path += path.includes('?') ? encodeURIComponent(value) : pathSegment(value);
+    path += strings[i + 1];
+  });
+  return new AdminPath(path);
+}
+
+interface KeycloakClientScope {
+  id: string;
+  name: string;
+  description?: string;
+  protocol?: string;
+  attributes?: Record<string, string>;
+  protocolMappers?: Array<{ name: string; config?: Record<string, string> }>;
+}
+
+/** The resource an MCP scope puts into the token's audience. */
+function mcpAudienceOf(scope: KeycloakClientScope): string | undefined {
+  return scope.protocolMappers?.find((mapper) => mapper.name === MCP_AUDIENCE_MAPPER)?.config?.['included.custom.audience'];
+}
+
+/** Whether a client scope is an app's MCP scope: one that puts the app's audience into the token. */
+function carriesMcpAudience(scope: KeycloakClientScope): boolean {
+  return (scope.protocolMappers ?? []).some((mapper) => mapper.name === MCP_AUDIENCE_MAPPER);
+}
+
 interface KeycloakIdp {
   alias: string;
   displayName?: string;
   providerId: string;
   enabled: boolean;
+  trustEmail?: boolean;
   config?: Record<string, string>;
+}
+
+/** Whether a Microsoft provider's tenant is one organisation; the aliases, and none at all, take any. */
+function namesOneTenant(tenantId: string | undefined): boolean {
+  const tenant = tenantId?.trim().toLowerCase();
+  return !!tenant && !['common', 'organizations', 'consumers'].includes(tenant);
 }

@@ -1,10 +1,10 @@
-import Fastify from 'fastify';
+import Fastify, { type FastifyBaseLogger } from 'fastify';
 import cors from '@fastify/cors';
 import helmet from '@fastify/helmet';
 import { eq } from 'drizzle-orm';
-import { createLogger, AppError, checkRateLimit, createOriginChecker, appWebOriginsFromConfig } from '@saas-stack/shared';
+import { createLogger, AppError, createRateLimitHook, createOriginChecker, appWebOriginsFromConfig, mcpClaimants } from '@saas-stack/shared';
 import { registerErrorHandler } from './http/error-handler.js';
-import type { RateLimitConfig } from '@saas-stack/shared';
+import { ADDRESS_LIMIT, gatewayBucket } from './rate-limits.js';
 import { createMailer, createRedisClient } from '@saas-stack/shared';
 import { createPlatformDb, apps } from '@saas-stack/db';
 import { resolvePlatformTerms } from '@saas-stack/shared';
@@ -12,8 +12,11 @@ import { loadAuthGatewayConfig } from './config.js';
 import { KeycloakAdapter } from './adapters/keycloak/index.js';
 import { createAuthMiddleware } from './middleware/auth.js';
 import { createRequireUserInApp } from './middleware/app-membership.js';
+import { createMailLimit } from './middleware/mail-limit.js';
 import { oidcRoutes } from './routes/oidc.js';
-import { consentGateRoutes, gateReturnUri } from './routes/consent-gate.js';
+import { consentGateRoutes, gateReturnUri, mcpAppsFrom } from './routes/consent-gate.js';
+import { cimdClients, usableClientIds } from './services/cimd-clients.js';
+import { CimdWatch } from './services/cimd-watch.js';
 import { ConsentStore } from './services/consent-store.js';
 import { DcrJanitor, alertSmtpConfig } from './services/dcr-janitor.js';
 import { userRoutes } from './routes/users.js';
@@ -39,6 +42,13 @@ function redactUrl(url: string): string {
   const qs = params.toString();
   return qs ? `${path}?${qs}` : path;
 }
+
+/**
+ * How long a start waits for Keycloak before it opens the API without it. The
+ * realm is then set up as soon as Keycloak answers.
+ */
+const KEYCLOAK_WAIT_SECONDS = 90;
+const KEYCLOAK_POLL_SECONDS = 2;
 
 async function main() {
   // ── Config & Logger ─────────────────────────────────────────
@@ -66,6 +76,10 @@ async function main() {
   const consentGateEnabled = Boolean(
     config.CONSENT_GATE_ENABLED && config.AUTH_GATEWAY_PUBLIC_URL && config.SHARED_REALM_NAME,
   );
+
+  // The client metadata documents that may sign in, for everything below that
+  // has to agree on them.
+  const documentClients = cimdClients(config.MCP_CIMD_ENABLED, usableClientIds(config.MCP_CIMD_CLIENT_IDS, logger));
 
   // ── Auth Provider ───────────────────────────────────────────
   let authProvider: AuthProvider;
@@ -108,6 +122,7 @@ async function main() {
           themeName: config.KEYCLOAK_THEME,
           mcpTrustedHosts: config.MCP_DCR_TRUSTED_HOSTS,
           mcpMaxClients: config.MCP_DCR_MAX_CLIENTS,
+          cimdClients: documentClients,
         },
       );
       if (!config.KEYCLOAK_SMTP_HOST || !config.KEYCLOAK_MAIL_FROM) {
@@ -115,43 +130,6 @@ async function main() {
           'KEYCLOAK_SMTP_HOST / KEYCLOAK_MAIL_FROM are unset — Keycloak will not send email verification or password-reset mail',
         );
       }
-      // Provision the dedicated admin service account (using the bootstrap admin)
-      // so all services can authenticate with client-credentials, not the master
-      // admin user's password.
-      await keycloak.ensureServiceAccount();
-
-      // Converge the shared realm on every boot.
-      //
-      // This service owns the realm's themes, its reset-password flow, its
-      // brute-force limits and its required actions — see
-      // ownedRealmSettings(). Doing it here rather than only when an app is
-      // registered is what makes a setting added in a release actually reach
-      // a deployment that already has all the apps it is ever going to have.
-      //
-      // Not fatal: a gateway that starts with a stale realm can still serve
-      // every request, and one that refuses to start can serve none.
-      try {
-        await keycloak.ensureSharedRealm();
-      } catch (err) {
-        logger.warn({ err }, 'Could not converge the shared realm at startup');
-      }
-
-      // The hosts a registered MCP client may name and the operator's client cap
-      // reach the realm here too, not only when an app with MCP registers: a new
-      // release, or raising MCP_DCR_MAX_CLIENTS because the realm is filling up,
-      // must not also need an app redeploy. Both only add, and neither is fatal,
-      // for the same reason as the convergence above.
-      try {
-        await keycloak.ensureMcpTrustedHosts();
-      } catch (err) {
-        logger.warn({ err }, 'Could not add the hosts a registered MCP client may name at startup');
-      }
-      try {
-        await keycloak.ensureMcpClientCap();
-      } catch (err) {
-        logger.warn({ err }, "Could not raise the realm's MCP client cap at startup");
-      }
-
       authProvider = keycloak;
       keycloakAdapter = keycloak;
       logger.info('Using Keycloak auth provider');
@@ -159,46 +137,6 @@ async function main() {
     }
     default:
       throw new Error(`Unsupported auth provider: ${config.AUTH_PROVIDER}`);
-  }
-
-  // ── Account Selector: Session-check Client ────────────────
-  // Needed by BOTH the account selector and the consent gate: it is the
-  // public client the gateway probes with, and the only one whose code it
-  // can redeem to find out who is signed in.
-  if ((config.ACCOUNT_SELECTOR_ENABLED || config.CONSENT_GATE_ENABLED) && config.AUTH_GATEWAY_PUBLIC_URL && config.SHARED_REALM_NAME) {
-    const sessionCheckClientId = 'auth-gateway-session-check';
-    const callbackUrl = config.AUTH_GATEWAY_PUBLIC_URL.replace(/\/+$/, '') + '/api/v1/_session-check/callback';
-    // PUBLIC, with no password grant: the gateway redeems its probe codes
-    // with no secret, and nothing else may ever use this client. Converged
-    // through the adapter, which is the one place that holds an admin token
-    // -- this used to be a second, hand-rolled admin client that only knew
-    // the service account, so on a bootstrap-only configuration the "make
-    // public" step silently failed and every probe with it.
-    const sessionCheckClient = {
-      redirectUris: [callbackUrl],
-      webOrigins: [],
-      publicClient: true,
-      directAccessGrants: false,
-    };
-    try {
-      await authProvider.createClient(config.SHARED_REALM_NAME, {
-        clientId: sessionCheckClientId,
-        ...sessionCheckClient,
-      });
-      logger.info({ clientId: sessionCheckClientId }, 'Session-check client created');
-    } catch (err: unknown) {
-      // ConflictError (409) means the client already exists -- converge it
-      if (err instanceof AppError && err.statusCode === 409) {
-        try {
-          await authProvider.updateClient(config.SHARED_REALM_NAME, sessionCheckClientId, sessionCheckClient);
-          logger.info({ clientId: sessionCheckClientId }, 'Session-check client converged');
-        } catch (updateErr) {
-          logger.warn({ err: updateErr }, 'Failed to update session-check client');
-        }
-      } else {
-        logger.warn({ err }, 'Failed to create session-check client, account selector may not work');
-      }
-    }
   }
 
   // ── Consent ─────────────────────────────────────────────────
@@ -211,6 +149,7 @@ async function main() {
   // rather than half-configuring itself.
   const gatewayPublicUrl = config.AUTH_GATEWAY_PUBLIC_URL?.replace(/\/+$/, '');
   let consent: ConsentStore | null = null;
+  let returnUri: string | undefined;
 
   if (consentGateEnabled && gatewayPublicUrl && config.SHARED_REALM_NAME) {
     const parseTitle = (raw: string): Record<string, string> | undefined => {
@@ -240,27 +179,13 @@ async function main() {
         : null,
     );
 
-    // Record the operator's document, so a consent can name a version that
-    // something in the database actually describes. Never fatal: a gateway
-    // that refuses to boot serves no sign-ins at all.
-    try {
-      await consent.ensurePlatformDocument();
-    } catch (err) {
-      logger.error({ err }, 'Could not record the platform terms document');
-    }
-
     // Keycloak only redirects to a URI the client has registered, and the gate
     // has to sit between Keycloak finishing a login and the app receiving its
     // code. So the gate's return URL becomes a valid redirect on every client
-    // in the realm — converged here, and added to every client the adapter
-    // writes from now on.
-    const returnUri = gateReturnUri(gatewayPublicUrl);
+    // in the realm: on those it has when the realm is converged (below), and
+    // on every client the adapter writes from now on.
+    returnUri = gateReturnUri(gatewayPublicUrl);
     authProvider.setConsentReturnUri?.(returnUri);
-    try {
-      await authProvider.ensureConsentRedirectUri?.(config.SHARED_REALM_NAME, returnUri);
-    } catch (err) {
-      logger.warn({ err }, 'Could not converge the consent gate return URI');
-    }
     logger.info({ returnUri }, 'Consent gate enabled');
   } else {
     logger.warn(
@@ -271,23 +196,6 @@ async function main() {
     );
   }
 
-  // Every app signs in through the one shared realm, so no app's token may
-  // carry the identity provider's account-management roles, and no public
-  // client may mint a token from a bare password. Converged on every start;
-  // never fatal.
-  if (config.SHARED_REALM_NAME) {
-    try {
-      await authProvider.ensureNarrowRoleScope?.(config.SHARED_REALM_NAME);
-    } catch (err) {
-      logger.warn({ err }, 'Could not narrow the role scope of the app clients');
-    }
-    try {
-      await authProvider.ensureNoAdminCliPasswordGrant?.(config.SHARED_REALM_NAME);
-    } catch (err) {
-      logger.warn({ err }, 'Could not turn off the password grant on admin-cli');
-    }
-  }
-
   // ── The MCP client register ─────────────────────────────────
   //
   // Anonymous dynamic registration adds a client for every connector anyone
@@ -295,10 +203,11 @@ async function main() {
   // nobody uses before the realm reaches its cap. Shared-realm mode only:
   // that is the one realm DCR is opened on.
   let dcrJanitor: DcrJanitor | null = null;
-  if (keycloakAdapter && config.SHARED_REALM_NAME) {
-    // The capacity alert goes out through the operator's relay, the one
-    // Keycloak already sends verification mail through. Unconfigured, the
-    // mailer says so and the janitor sends nothing.
+  let cimdWatch: CimdWatch | null = null;
+  if (keycloakAdapter) {
+    // The alerts go out through the operator's relay, the one Keycloak already
+    // sends verification mail through. Unconfigured, the mailer says so and
+    // nothing is sent.
     const alertMailer = createMailer(
       alertSmtpConfig({
         host: config.KEYCLOAK_SMTP_HOST,
@@ -311,7 +220,7 @@ async function main() {
       }),
       logger,
     );
-    dcrJanitor = new DcrJanitor(keycloakAdapter, redis, alertMailer, logger, {
+    if (config.SHARED_REALM_NAME) dcrJanitor = new DcrJanitor(keycloakAdapter, redis, alertMailer, logger, {
       realm: config.SHARED_REALM_NAME,
       intervalMinutes: config.MCP_DCR_CLEANUP_INTERVAL_MINUTES,
       abandonedHours: config.MCP_DCR_ABANDONED_HOURS,
@@ -323,14 +232,226 @@ async function main() {
       // Neither can look like a registered client; named anyway, so no
       // future change to the rule can reach them.
       protectedClientIds: ['auth-gateway-session-check', config.KEYCLOAK_SVC_CLIENT_ID],
+      documentIds: documentClients.ids,
       keycloakUrl: config.KEYCLOAK_PUBLIC_URL || config.KEYCLOAK_BASE_URL,
       environment: config.ENVIRONMENT,
     });
+    cimdWatch = new CimdWatch(keycloakAdapter, documentClients, alertMailer, logger, {
+      alertRecipients: config.MCP_DCR_ALERT_EMAIL,
+      keycloakUrl: config.KEYCLOAK_PUBLIC_URL || config.KEYCLOAK_BASE_URL,
+    });
+  }
+
+  // ── The gate ────────────────────────────────────────────────
+
+  // The consent gate and the account selector: the two interactive pages the
+  // stack serves inside a sign-in, and the answer to Traefik's question before
+  // one.
+  const gate = consentGateRoutes({
+    config,
+    authProvider,
+    redis,
+    consent,
+    keycloakBase: config.KEYCLOAK_BASE_URL.replace(/\/+$/, ''),
+    keycloakPublicBase: (config.KEYCLOAK_PUBLIC_URL ?? config.KEYCLOAK_BASE_URL).replace(/\/+$/, ''),
+    gatewayPublicUrl: gatewayPublicUrl ?? '',
+    sharedRealmName: config.SHARED_REALM_NAME,
+    cimdClients: documentClients,
+    appRecord: async (appId: string) => {
+      const rows = await db.select().from(apps).where(eq(apps.appId, appId));
+      if (rows.length === 0) return null;
+      const cfg = (rows[0].config ?? {}) as Record<string, unknown>;
+      const auth = (cfg.auth ?? {}) as Record<string, unknown>;
+      return {
+        displayName: typeof rows[0].displayName === 'string' ? rows[0].displayName : undefined,
+        acceptNewUsers: typeof cfg.acceptNewUsers === 'boolean' ? cfg.acceptNewUsers : undefined,
+        // Where the gate restarts a sign-in whose flow expired under a login
+        // form (consent-gate.ts `deadFlow`); declared as auth.initiateLoginUri.
+        initiateLoginUri: typeof auth.initiateLoginUri === 'string' ? auth.initiateLoginUri : undefined,
+        domain: typeof rows[0].domain === 'string' ? rows[0].domain : undefined,
+      };
+    },
+    // The MCP gate resolves which app a sign-in is for from these. Read on
+    // every MCP authorization rather than cached: the table is small, and an
+    // app that just declared MCP is reachable on its very next sign-in.
+    mcpApps: async () => {
+      const rows = await db
+        .select({ appId: apps.appId, config: apps.config, status: apps.status, deletedAt: apps.deletedAt })
+        .from(apps)
+        .orderBy(apps.createdAt);
+      return mcpAppsFrom(rows);
+    },
+  });
+
+  // ── Traefik's question, before anything else ────────────────
+  //
+  // No sign-in reaches Keycloak without this answer, the admin portal's and
+  // the apps' own included, so it is given while the rest is still starting:
+  // it needs neither Keycloak nor the realm to be ready. On a port of its own,
+  // because PORT staying closed is how the other services know to wait.
+  const edge = Fastify({ loggerInstance: logger as FastifyBaseLogger, disableRequestLogging: true });
+  registerErrorHandler(edge, logger);
+  await edge.register(gate.edge);
+  try {
+    await edge.listen({ port: config.EDGE_PORT, host: '0.0.0.0' });
+    logger.info({ port: config.EDGE_PORT }, 'Answering for sign-ins on their way to Keycloak');
+  } catch (err) {
+    logger.fatal({ err }, 'Failed to start the server for sign-ins on their way to Keycloak');
+    process.exit(1);
+  }
+
+  // ── The realm ───────────────────────────────────────────────
+  //
+  // Everything this service writes to Keycloak at a start, and again when
+  // Keycloak comes back from being away (CimdWatch). No step is fatal: a
+  // gateway that starts with a stale realm can still serve every request, and
+  // one that refuses to start can serve none. False when one of them failed,
+  // or Keycloak answered one with a 5xx; the watch then does all of it again.
+  const convergeRealm = (keycloak: KeycloakAdapter): Promise<boolean> => keycloak.withoutServerErrors(async () => {
+    let done = true;
+    const failed = (err: unknown, what: string): void => {
+      done = false;
+      logger.warn({ err }, what);
+    };
+
+    // Provision the dedicated admin service account (using the bootstrap admin)
+    // so all services can authenticate with client-credentials, not the master
+    // admin user's password.
+    await keycloak.ensureServiceAccount();
+
+    // Client metadata documents: the realm's policy for them is written, or
+    // taken out. First, because a Keycloak that came back without the feature
+    // answers no sign-in at all while the policy is there.
+    const checked = await cimdWatch?.check();
+
+    // This service owns the realm's themes, its reset-password flow, its
+    // brute-force limits and its required actions — see
+    // ownedRealmSettings(). Doing it here rather than only when an app is
+    // registered is what makes a setting added in a release actually reach
+    // a deployment that already has all the apps it is ever going to have.
+    try {
+      await keycloak.ensureSharedRealm();
+    } catch (err) {
+      failed(err, 'Could not converge the shared realm');
+    }
+
+    // The hosts a registered MCP client may name and the operator's client cap
+    // reach the realm here too, not only when an app with MCP registers: a new
+    // release, or raising MCP_DCR_MAX_CLIENTS because the realm is filling up,
+    // must not also need an app redeploy. Both only add.
+    try {
+      await keycloak.ensureMcpTrustedHosts();
+      await keycloak.ensureMcpClientCap();
+    } catch (err) {
+      failed(err, "Could not bring the realm's limits for MCP registrations up to date");
+    }
+
+    // On a first installation there was no realm to check until now.
+    if (checked === false && (await cimdWatch?.check()) === false) done = false;
+
+    // ── Account Selector: Session-check Client ──
+    // Needed by BOTH the account selector and the consent gate: it is the
+    // public client the gateway probes with, and the only one whose code it
+    // can redeem to find out who is signed in.
+    if ((config.ACCOUNT_SELECTOR_ENABLED || config.CONSENT_GATE_ENABLED) && config.AUTH_GATEWAY_PUBLIC_URL && config.SHARED_REALM_NAME) {
+      const sessionCheckClientId = 'auth-gateway-session-check';
+      const callbackUrl = config.AUTH_GATEWAY_PUBLIC_URL.replace(/\/+$/, '') + '/api/v1/_session-check/callback';
+      // PUBLIC, with no password grant: the gateway redeems its probe codes
+      // with no secret, and nothing else may ever use this client. Converged
+      // through the adapter, which is the one place that holds an admin token
+      // -- this used to be a second, hand-rolled admin client that only knew
+      // the service account, so on a bootstrap-only configuration the "make
+      // public" step silently failed and every probe with it.
+      const sessionCheckClient = {
+        redirectUris: [callbackUrl],
+        webOrigins: [],
+        publicClient: true,
+        directAccessGrants: false,
+      };
+      try {
+        await authProvider.createClient(config.SHARED_REALM_NAME, {
+          clientId: sessionCheckClientId,
+          ...sessionCheckClient,
+        });
+        logger.info({ clientId: sessionCheckClientId }, 'Session-check client created');
+      } catch (err: unknown) {
+        // ConflictError (409) means the client already exists -- converge it
+        if (err instanceof AppError && err.statusCode === 409) {
+          try {
+            await authProvider.updateClient(config.SHARED_REALM_NAME, sessionCheckClientId, sessionCheckClient);
+            logger.info({ clientId: sessionCheckClientId }, 'Session-check client converged');
+          } catch (updateErr) {
+            failed(updateErr, 'Failed to update session-check client');
+          }
+        } else {
+          failed(err, 'Failed to create session-check client, account selector may not work');
+        }
+      }
+    }
+
+    // Record the operator's document, so a consent can name a version that
+    // something in the database actually describes.
+    try {
+      await consent?.ensurePlatformDocument();
+    } catch (err) {
+      logger.error({ err }, 'Could not record the platform terms document');
+    }
+    if (returnUri && config.SHARED_REALM_NAME) {
+      try {
+        await authProvider.ensureConsentRedirectUri?.(config.SHARED_REALM_NAME, returnUri);
+      } catch (err) {
+        failed(err, 'Could not converge the consent gate return URI');
+      }
+    }
+
+    // Every app signs in through the one shared realm, so no app's token may
+    // carry the identity provider's account-management roles, and no public
+    // client may mint a token from a bare password.
+    if (config.SHARED_REALM_NAME) {
+      try {
+        await authProvider.ensureNarrowRoleScope?.(config.SHARED_REALM_NAME);
+      } catch (err) {
+        failed(err, 'Could not narrow the role scope of the app clients');
+      }
+      // And no app's own client holds the scopes that carry another app's
+      // audience: it would get them without anybody being asked.
+      try {
+        const registered = await db
+          .select({ appId: apps.appId, config: apps.config, deletedAt: apps.deletedAt })
+          .from(apps)
+          .orderBy(apps.createdAt);
+        await authProvider.ensureOwnMcpScopes?.(config.SHARED_REALM_NAME, mcpClaimants(registered));
+      } catch (err) {
+        failed(err, "Could not take the other apps' MCP scopes off the app clients");
+      }
+      try {
+        await authProvider.ensureNoAdminCliPasswordGrant?.(config.SHARED_REALM_NAME);
+      } catch (err) {
+        failed(err, 'Could not turn off the password grant on admin-cli');
+      }
+    }
+    return done;
+  });
+
+  let keycloakAway = false;
+  let realmDone = true;
+  if (keycloakAdapter) {
+    const until = Date.now() + KEYCLOAK_WAIT_SECONDS * 1000;
+    while (!(await keycloakAdapter.answers()) && !keycloakAway) {
+      await new Promise((next) => setTimeout(next, KEYCLOAK_POLL_SECONDS * 1000));
+      keycloakAway = Date.now() >= until;
+    }
+    if (keycloakAway) logger.warn('Keycloak does not answer yet; serving with the realm as it is, and setting it up as soon as Keycloak does');
+    else realmDone = await convergeRealm(keycloakAdapter);
   }
 
   // ── Fastify Instance ────────────────────────────────────────
   const fastify = Fastify({
-    logger: false, // We use our own pino logger
+    // Requests are logged by the hooks below, without the secrets in a URL.
+    // What a route has to say itself, such as why it refused a sign-in, goes
+    // to the same log.
+    loggerInstance: logger as FastifyBaseLogger,
+    disableRequestLogging: true,
     bodyLimit: 1048576, // 1MB
     // Trust only the private ranges the Caddy gate / Traefik hop through, so
     // request.ip resolves to the real client and X-Forwarded-For sent by
@@ -370,36 +491,13 @@ async function main() {
   });
 
   // ── Rate Limiting ─────────────────────────────────────────
-  const rateLimitConfig: RateLimitConfig = {
-    keyPrefix: 'rl:auth-gw',
-    maxRequests: 100,
-    windowSeconds: 60,
-  };
-
-  fastify.addHook('onRequest', async (request, reply) => {
-    if (request.url === '/health') return;
-    let result;
-    try {
-      result = await checkRateLimit(redis, rateLimitConfig, request.ip);
-    } catch (err) {
-      // Fail closed: without Redis there is no rate limiting or lockout, so
-      // refuse traffic instead of silently dropping brute-force protection.
-      logger.error({ err }, 'Rate limiter unavailable (Redis down?), failing closed');
-      return reply.status(503).send({
-        error: { code: 'SERVICE_UNAVAILABLE', message: 'Service temporarily unavailable' },
-      });
-    }
-    reply.header('X-RateLimit-Limit', result.limit);
-    reply.header('X-RateLimit-Remaining', result.remaining);
-    if (!result.allowed) {
-      // Returned, not merely sent: that is what stops the handler in every
-      // Fastify configuration, not only while every onSend hook is
-      // synchronous (audit F-14).
-      return reply.status(429).send({
-        error: { code: 'RATE_LIMITED', message: 'Too many requests' },
-      });
-    }
-  });
+  fastify.addHook('onRequest', createRateLimitHook({
+    redis,
+    config: ADDRESS_LIMIT,
+    platformAdminKey: config.PLATFORM_ADMIN_KEY,
+    logger,
+    bucketFor: gatewayBucket,
+  }));
 
   // ── Request Logging ─────────────────────────────────────────
   fastify.addHook('onRequest', async (request) => {
@@ -451,55 +549,14 @@ async function main() {
         .limit(1);
       return rows.length > 0 && rows[0].status === 'active' && !rows[0].deletedAt;
     },
+    acceptsNewUsers: async (appId: string) => {
+      const rows = await db.select({ config: apps.config }).from(apps).where(eq(apps.appId, appId)).limit(1);
+      return (rows[0]?.config as Record<string, unknown> | null | undefined)?.acceptNewUsers !== false;
+    },
   }));
 
-  // The consent gate and the account selector: the two interactive pages the
-  // stack serves inside a sign-in. Registered BEFORE the OIDC proxy, which
-  // hands its /auth route to `startConsentFlow`.
-  const gate = consentGateRoutes({
-    config,
-    authProvider,
-    redis,
-    consent,
-    keycloakBase: config.KEYCLOAK_BASE_URL.replace(/\/+$/, ''),
-    keycloakPublicBase: (config.KEYCLOAK_PUBLIC_URL ?? config.KEYCLOAK_BASE_URL).replace(/\/+$/, ''),
-    gatewayPublicUrl: gatewayPublicUrl ?? '',
-    sharedRealmName: config.SHARED_REALM_NAME,
-    appRecord: async (appId: string) => {
-      const rows = await db.select().from(apps).where(eq(apps.appId, appId));
-      if (rows.length === 0) return null;
-      const cfg = (rows[0].config ?? {}) as Record<string, unknown>;
-      const auth = (cfg.auth ?? {}) as Record<string, unknown>;
-      return {
-        displayName: typeof rows[0].displayName === 'string' ? rows[0].displayName : undefined,
-        acceptNewUsers: typeof cfg.acceptNewUsers === 'boolean' ? cfg.acceptNewUsers : undefined,
-        // Where the gate restarts a sign-in whose flow expired under a login
-        // form (consent-gate.ts `deadFlow`); declared as auth.initiateLoginUri.
-        initiateLoginUri: typeof auth.initiateLoginUri === 'string' ? auth.initiateLoginUri : undefined,
-        domain: typeof rows[0].domain === 'string' ? rows[0].domain : undefined,
-      };
-    },
-    // The MCP gate resolves which app a sign-in is for from these. Read on
-    // every MCP authorization rather than cached: the table is small, and an
-    // app that just declared MCP is reachable on its very next sign-in.
-    mcpApps: async () => {
-      const rows = await db
-        .select({ appId: apps.appId, config: apps.config, deletedAt: apps.deletedAt })
-        .from(apps)
-        .where(eq(apps.status, 'active'));
-      return rows.flatMap((row) => {
-        const mcp = (row.config as Record<string, unknown> | null)?.mcp as
-          | { resourceUrl?: unknown; scopes?: Array<{ name?: unknown }> }
-          | undefined;
-        if (row.deletedAt || typeof mcp?.resourceUrl !== 'string') return [];
-        return [{
-          appId: row.appId,
-          resourceUrl: mcp.resourceUrl,
-          scopes: (mcp.scopes ?? []).map((s) => s.name).filter((n): n is string => typeof n === 'string'),
-        }];
-      });
-    },
-  });
+  // The two interactive pages the stack serves inside a sign-in. Registered
+  // BEFORE the OIDC proxy, which hands its /auth route to `startConsentFlow`.
   await fastify.register(gate.plugin);
 
   // OIDC proxy routes (no auth middleware - these are public)
@@ -510,6 +567,7 @@ async function main() {
     redis,
     consent,
     startConsentFlow: gate.startFlow,
+    advertiseCimd: () => cimdWatch?.offered === true,
   }));
 
   // Public self-service profile routes (JWT auth, no API key)
@@ -530,7 +588,7 @@ async function main() {
     // Enforce per-app user ownership on any :userId route (shared-realm mode).
     protectedScope.addHook('preHandler', requireUserInApp);
 
-    await protectedScope.register(userRoutes(authProvider, { sharedRealm }));
+    await protectedScope.register(userRoutes(authProvider, { sharedRealm, mailLimit: createMailLimit(redis, logger) }));
     await protectedScope.register(attributeRoutes(authProvider));
     await protectedScope.register(identityProviderRoutes(authProvider, { sharedRealm }));
     await protectedScope.register(themeRoutes(authProvider));
@@ -543,6 +601,8 @@ async function main() {
     // After listen, like paygate's sweep: a janitor run is no reason to hold
     // up the sign-ins this service exists for.
     dcrJanitor?.start();
+    const keycloak = keycloakAdapter;
+    if (keycloak) cimdWatch?.start(() => convergeRealm(keycloak), keycloakAway ? 'away' : realmDone ? 'done' : 'unfinished');
   } catch (err) {
     logger.fatal({ err }, 'Failed to start server');
     process.exit(1);
@@ -552,9 +612,12 @@ async function main() {
   const shutdown = async (signal: string) => {
     logger.info({ signal }, 'Received shutdown signal');
     dcrJanitor?.stop();
+    cimdWatch?.stop();
 
     try {
       await fastify.close();
+      // Last: sign-ins to Keycloak go on until this one closes.
+      await edge.close();
       logger.info('Fastify server closed');
     } catch (err) {
       logger.error({ err }, 'Error closing Fastify');

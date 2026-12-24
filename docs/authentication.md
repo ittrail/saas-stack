@@ -79,7 +79,16 @@ https://auth.example.com/realms/saas-stack/broker/microsoft/endpoint
 
 Enable the provider's account chooser where offered. Without it, a provider can silently
 reuse the browser's current account, which makes switching accounts after logout
-impossible. Store provider client secrets in the portal or another operator-controlled
+impossible.
+
+**Microsoft: a new account confirms its address by mail.** Microsoft hands on the address
+that the administrator of the account's own organisation entered, and does not check it.
+The Auth Gateway therefore switches *Trust Email* off on a Microsoft provider that takes
+accounts of any organisation, at every start. If all your people belong to one
+organisation, set its tenant ID on the provider in Keycloak's admin console; *Trust Email*
+is then yours to set.
+
+Store provider client secrets in the portal or another operator-controlled
 secret store, never in an application's registration payload.
 
 ## Signing out
@@ -128,6 +137,10 @@ session's own subject. Export combines identity, consent, billing and every memb
 response. Erasure calls app webhooks first, removes PayGate and consent data, and only
 then deletes the Keycloak identity. A failure is reported rather than leaving an identity
 deleted while app data remains.
+
+Keycloak's own *Delete account* step removes the identity alone. The Auth Gateway keeps it off,
+so the account console has no such button: link to the portal's `/account/delete`
+(`deleteAccountUrl()` in the [SDKs](sdks.md)).
 
 Statutorily retained accounting rows are redacted rather than treated as ordinary session
 data. Applications must implement the documented webhooks and idempotent responses; see
@@ -214,8 +227,20 @@ closed if consent state cannot be read. Declining ends the sign-in and returns a
 `access_denied` error; a silent `prompt=none` request receives `consent_required` so the
 app can restart interactively.
 
-A client that goes directly to Keycloak, uses a direct grant, or already holds a refresh
-token does not necessarily pass through an interactive gate. Resource servers that need an
+An app's sign-in that starts at Keycloak's own authorization endpoint goes to the gate
+first: Traefik asks the gateway before Keycloak sees a request of a client `<app>-app`, and
+one the gate did not let through is sent to the app's address on the gateway with everything
+it asked for. Three kinds of request get another answer:
+
+- a silent check (`prompt=none`) in a frame gets `login_required` at the app, because the
+  gate's cookie does not travel into a frame of another site;
+- a request object (`request`, or a `request_uri` that Keycloak did not issue) is refused,
+  because the gate cannot read what it asks for;
+- a request the app pushed to Keycloak with its client secret (PAR) passes. Start these at
+  the gateway as well, as the SDKs do, or the person meets no gate.
+
+A direct grant, or a refresh token somebody already holds, does not pass through an
+interactive gate. Resource servers that need an
 independent consent check, especially MCP servers, should call the documented consent-status
 endpoint. See [MCP authorization](mcp.md).
 

@@ -108,13 +108,28 @@ idempotent statements and grants for the service role.
 ### Keycloak upgrades
 
 Read Keycloak's upgrade notes for every skipped version and back up `keycloak_db`; its
-database migrations are one-way. After an upgrade, restart the Auth Gateway before the
-portal so it can converge the service account.
+database migrations are one-way. The Auth Gateway converges the service account when it
+starts, which it does before Keycloak in every `docker compose up -d` that brings a new
+release; after a Keycloak upgrade on its own, restart the gateway, then the portal.
 
 The service account needs the `kc-admin-api` client scope. If administration calls return
 `401`, check that scope on `KEYCLOAK_SVC_CLIENT_ID` and restart the gateway with the
 bootstrap administrator available for provisioning. Routine runtime calls use the service
 account, not the master administrator.
+
+### Auth Gateway restarts
+
+Traefik asks the Auth Gateway before every sign-in to Keycloak, the admin portal's and the
+account console's included, so while its container is down no sign-in starts. People who are
+signed in, token refreshes and API calls do not notice. The gateway answers that question
+before it does anything else, so sign-ins that go straight to Keycloak come back first. Those
+that begin at the gateway, which is where apps and the admin portal send people, wait until it
+has set the realm up and Traefik sees it healthy.
+
+Measured with `docker compose restart auth-gateway` and with a recreated container, three times
+each on a developer machine: **1 to 5 seconds** without sign-ins at Keycloak, **7 to 8 seconds**
+at the gateway. Traefik answers `500`, `502` or `404` in that time, and trying again is enough.
+`docker compose pull` before an update keeps the download out of it.
 
 ### Login-theme changes
 
@@ -158,7 +173,8 @@ The platform:
 1. disables the Keycloak account;
 2. records suspension time, actor and reason in the operator-only namespace;
 3. ends realm sessions and revokes offline tokens and consent;
-4. calls each member app's optional `gdpr.suspendUserUrl` with a signed notification.
+4. calls the optional `gdpr.suspendUserUrl` of every app with a signed notification, also where
+   the account shows no membership of the app.
 
 The response lists per-app outcomes. The Keycloak suspension remains in effect even if an
 app webhook fails; retrying the suspension retries the notifications. Applications must
@@ -167,7 +183,9 @@ end their own sessions/tokens and take the person's content offline where requir
 Super-administrator accounts, the configured bootstrap super-admin and the actor's own
 account cannot be suspended through this route. A suspended identity cannot be re-enabled
 by an ordinary app-key enable call. Reinstatement is an explicit operator action and sends
-`suspended: false` to the same webhooks.
+`suspended: false` to the same webhooks. The account cannot be deleted while it is suspended,
+neither by the person nor by accident: an erasure that is meant has to
+[say so](platform-api.md#post-apiv1appsapp_idusersuser_iddelete).
 
 See [GDPR integration](gdpr.md#suspend-user-endpoint-optional) for the payload and
 signature contract.
@@ -179,6 +197,10 @@ signature contract.
 | A service refuses to start | `docker compose logs <service>`; unset required variables, `CHANGE_ME` placeholders, provider mode and operator identity |
 | `db-migrate` fails | The migration SQL and database ownership/grants; PayGate intentionally waits for a successful migration |
 | Keycloak is unhealthy | Postgres readiness and credentials, realm database ownership, hostname settings and `docker compose logs keycloak` |
+| Every sign-in fails with an error, and Keycloak logs `client-id-uri not found` | Keycloak runs without its `cimd` feature while the realm still has the policy for it. An Auth Gateway that knows the policy takes it out within half a minute; without one, [Upgrading](upgrading.md#the-order-of-the-auth-gateway-and-keycloak) has the command |
+| A sign-in ends in `400 invalid_request` before the login page | The authorization request is not written the way OAuth clients write one; the page and `docker compose logs auth-gateway` say what is wrong with it ([MCP authorization](mcp.md#client-id-metadata-documents)) |
+| Sign-ins do not start at all, with `5xx` from Traefik | The Auth Gateway is down: Traefik asks it before a request reaches the authorization endpoint |
+| An MCP client is refused before the login page | `docker compose logs auth-gateway` names the reason; a client metadata document that is not listed goes into `MCP_CIMD_CLIENT_IDS` ([MCP authorization](mcp.md#client-id-metadata-documents)) |
 | Sign-in succeeds but no consent page appears | Discovery must use the Auth Gateway, with `AUTH_GATEWAY_PUBLIC_URL`, `SHARED_REALM_NAME` and both platform-terms values configured |
 | Token exchange reports `consent_required` | Complete the interactive flow through gateway discovery and send the code exchange to the gateway |
 | `app_access_<appId>` is absent in the first token | Membership is stamped after the code exchange; obtain a subsequent token and do not gate first login on this claim |

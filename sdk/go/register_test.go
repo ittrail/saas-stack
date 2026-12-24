@@ -477,6 +477,7 @@ func TestDeclarationCarriesThemeGDPRAndConsents(t *testing.T) {
 	reg.GDPR = &GDPRDeclaration{
 		DeleteUserURL:     "https://demo.example.test/gdpr/delete",
 		ExportUserDataURL: "https://demo.example.test/gdpr/export",
+		SuspendUserURL:    "https://demo.example.test/gdpr/suspend",
 		WebhookSecret:     strings.Repeat("s", 40),
 	}
 	reg.Consents = []ConsentDeclaration{
@@ -497,7 +498,8 @@ func TestDeclarationCarriesThemeGDPRAndConsents(t *testing.T) {
 	if got["theme"].(map[string]any)["primaryColor"] != "#123456" {
 		t.Fatalf("theme = %v", got["theme"])
 	}
-	if got["gdpr"].(map[string]any)["webhookSecret"] != strings.Repeat("s", 40) {
+	if got["gdpr"].(map[string]any)["suspendUserUrl"] != "https://demo.example.test/gdpr/suspend" ||
+		got["gdpr"].(map[string]any)["webhookSecret"] != strings.Repeat("s", 40) {
 		t.Fatalf("gdpr = %v", got["gdpr"])
 	}
 	consents := got["consents"].([]any)
@@ -534,6 +536,9 @@ func TestValidateGDPRAndConsents(t *testing.T) {
 		}, wantIn: "32"},
 		{name: "gdpr relative url", mutate: func(r *Registration) {
 			r.GDPR = &GDPRDeclaration{DeleteUserURL: "/gdpr/delete", ExportUserDataURL: "https://d.example.test/e"}
+		}, wantIn: "absolute"},
+		{name: "gdpr relative suspend url", mutate: func(r *Registration) {
+			r.GDPR = &GDPRDeclaration{DeleteUserURL: "https://d.example.test/d", ExportUserDataURL: "https://d.example.test/e", SuspendUserURL: "/s"}
 		}, wantIn: "absolute"},
 		{name: "uppercase consent key", mutate: func(r *Registration) {
 			r.Consents = []ConsentDeclaration{{Key: "Terms", Version: "1", URL: "https://d.example.test/t"}}

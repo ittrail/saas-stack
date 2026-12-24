@@ -14,6 +14,11 @@ PayGate endpoints fall into two categories:
 | **User-scoped** (the user is acting) | API key + User JWT | `/api/v1/{app_id}/...` |
 | **Admin** (you or your backend acting on a user) | API key only | `/api/v1/{app_id}/users/{user_id}/...` |
 
+**Limits.** Calls with your app's API key are counted per app: 600 a minute, whichever of your
+servers sends them. Everything else is counted per address, 100 a minute. Above that the
+answer is `429`; `X-RateLimit-Limit` and `X-RateLimit-Remaining` say where you stand. A
+revoked or expired key is refused from the next call on.
+
 ### 12.1 Subscriptions — User-Scoped
 
 **Auth Type:** `app_user` — requires `Authorization` + `X-User-Token`
@@ -144,8 +149,28 @@ curl -X POST https://paygate.saas-stack.${BASE_DOMAIN}/api/v1/myapp/subscription
 | `at_next_billing` | Change now; the prorated difference is put on the **next** invoice, no invoice raised now | `create_prorations` | `prorated_next_billing_period` |
 | `none` | Change now; the remainder of the current period is neither charged nor credited | `none` | `do_not_bill` |
 
+The choice is yours, not the customer's: it decides what the change costs. Don't pass a
+value on from the browser. The public route
+(`POST /public/v1/{app_id}/subscription/change`), which a customer calls with their own
+token, takes no `proration` and always settles the difference at once.
+
+A tier's credits follow the plan and the period, not the number of changes. Each period
+brings its reload once. A change inside a period takes back the unused share of what the
+old tier brought and adds the same share of what the new one brings; credits that were
+already spent are set off against the next reload. Bought credits are never touched.
+
 None of the three defers the plan change itself — the customer is on the new tier the
 moment the call returns; the values differ only in when the difference is billed.
+
+A change that charges something now is made only when that payment succeeds. A refused
+card answers `402`, and the customer stays on the plan they had. A card that insists on a
+confirmation (3-D Secure) for this charge is refused as well; the customer then changes
+the payment method in the billing portal and tries again.
+
+The running period has to be paid for before it can be prorated: a paused subscription is
+refused with `409 SUBSCRIPTION_PAUSED` (resume it first), one whose last payment is still
+open with `409 PAYMENT_OUTSTANDING`. This holds for every route that changes a plan onto
+a tier with a price.
 
 **Response `200`:** the updated subscription record (same shape as `GET /subscription`), wrapped in `data`.
 
@@ -153,7 +178,17 @@ moment the call returns; the values differ only in when the difference is billed
 
 #### `POST /api/v1/{app_id}/subscription/pause`
 
-Pause the logged-in user's subscription.
+Pause the logged-in user's subscription. Billing stops, and the plan's features stop with
+it: while `status` is `paused` the entitlement falls back to what the customer holds
+otherwise (another purchase, else the registration tier), and no licence is issued. The
+same holds for `unpaid` and `incomplete`; a `past_due` subscription keeps its tier while
+the provider retries the payment.
+
+Refused with `409 NO_SUBSCRIPTION_TO_PAUSE` when no running subscription is behind the
+plan: a plan the operator granted is paused and resumed by the operator only.
+
+On Stripe the pause takes effect at once. On Paddle it takes effect at the end of the
+paid period; until then the subscription stays `active`.
 
 ```bash
 curl -X POST https://paygate.saas-stack.${BASE_DOMAIN}/api/v1/myapp/subscription/pause \
@@ -165,7 +200,15 @@ curl -X POST https://paygate.saas-stack.${BASE_DOMAIN}/api/v1/myapp/subscription
 
 #### `POST /api/v1/{app_id}/subscription/resume`
 
-Resume a paused subscription.
+Resume a paused subscription. A period that was paid for before the pause goes on without
+a charge. Periods that began during the pause were never charged, so resuming in one of
+them starts a new billing period at that moment and charges it; when that payment is
+refused the call fails and the subscription stays paused. A bank debit that is still being
+collected counts as a charge under way: the plan goes on, and becomes `past_due` if the debit
+fails in the end.
+
+Only a paused subscription is resumed: one that has ended is refused with
+`409 NOT_PAUSED`, one that is running is answered as it is.
 
 ```bash
 curl -X POST https://paygate.saas-stack.${BASE_DOMAIN}/api/v1/myapp/subscription/resume \
@@ -240,7 +283,7 @@ curl -X POST https://paygate.saas-stack.${BASE_DOMAIN}/api/v1/myapp/credits/dedu
 **Key features:**
 
 - **Atomic** — uses SQL `FOR UPDATE` locks to prevent race conditions
-- **Idempotent** — the `idempotency_key` ensures the same deduction isn't processed twice (safe to retry)
+- **Idempotent** — the `idempotency_key` ensures the same deduction isn't processed twice (safe to retry). A key belongs to one customer in one app. Sent again with another amount or credit type it is answered `409`, and nothing is deducted: use one key per deduction
 - **Priority** — gifted credits (earliest expiry first) → tier credits → bought credits
 
 ---
@@ -326,8 +369,8 @@ Create a checkout session. Purchased prices are specified directly via `items` (
 |---|---|---|
 | `type` | yes | `subscription`, `credits`, or `one_time` |
 | `items` | yes | Array (min 1) of `{ price_id, quantity? }` — `price_id` from billing config; `quantity` defaults to 1 |
-| `success_url` | yes | Redirect URL after successful payment |
-| `cancel_url` | no | Redirect URL if the user cancels |
+| `success_url` | yes | Redirect URL after successful payment, `http(s)` |
+| `cancel_url` | no | Redirect URL if the user cancels, `http(s)` |
 | `customer_id` | no | Ignored. The provider customer is always the caller's own, looked up from the user's subscription; a caller without one gets a new customer. |
 | `customer_email` | no | Prefill the checkout email |
 | `locale` | no | BCP 47 tag of the customer's browser (`de`, `de-AT`, `en-GB`). Renders Stripe's page and the legal wording on it in that language; accepted on every checkout route ([§ 4.7](configuration.md#47-what-every-checkout-session-collects-and-says)) |
@@ -448,7 +491,7 @@ curl -X POST https://paygate.saas-stack.${BASE_DOMAIN}/api/v1/myapp/users/<user-
 **Response `201`:** `{ "data": { "checkoutUrl": "https://auth.<BASE_DOMAIN>/order/<id>", "orderId": "<id>", "interval": "yearly" } }`
 
 Refusals (`409`): `NOT_SUBSCRIBED` (buy with `…/checkout` instead),
-`ALREADY_ON_PLAN`, `PRICELESS_TIER` (moving to free is a cancellation) and
+`SUBSCRIPTION_PAUSED`, `PAYMENT_OUTSTANDING`, `ALREADY_ON_PLAN`, `PRICELESS_TIER` (moving to free is a cancellation) and
 `ORDER_STEP_UNAVAILABLE` (the order page is off, or the provider has no
 preview). An unlisted tier gets `403 TIER_NOT_LISTED`.
 
@@ -635,7 +678,7 @@ curl -X POST https://paygate.saas-stack.${BASE_DOMAIN}/api/v1/myapp/users/550e84
 
 #### `POST /api/v1/{app_id}/users/{user_id}/subscription/revert-cancel`, `…/pause`, `…/resume`
 
-Administratively withdraw a scheduled cancellation, pause, or resume any user's subscription — the same three calls the customer's own plan page makes, with no body. The admin portal's user directory offers all four (cancel included) on the per-app row, each behind a confirmation page.
+Administratively withdraw a scheduled cancellation, pause, or resume any user's subscription — the same three calls the customer's own plan page makes, with no body. These routes alone also pause and resume a plan without a provider subscription (one you granted). The admin portal's user directory offers all four (cancel included) on the per-app row, each behind a confirmation page.
 
 ```bash
 curl -X POST https://paygate.saas-stack.${BASE_DOMAIN}/api/v1/myapp/users/550e8400.../subscription/revert-cancel   -H "Authorization: Bearer ssk_test_xxxxxxxxxxxx"
@@ -740,6 +783,11 @@ Each row always includes `provider_product_id` and `provider_price_ids` (both `n
 
 Upsert billing configuration rows (add or modify tiers, credit packs, credit types, settings). The body is `{ "items": [ ... ] }` where each item is `{ config_type, config_key, display_name?, billing_name?, config_data, provider_product_id?, provider_price_ids?, active }`. Rows are upserted by `(config_type, config_key)`.
 
+`provider_product_id` and `provider_price_ids` belong to the stack. Left out, they stay
+as they are. An app key can send back the values `GET` returned; any other value is
+answered with `403`. PayGate creates the product and the prices when the app
+[registers](onboarding.md) with amounts, and only the platform admin key can set them here.
+
 ```bash
 curl -X PUT https://paygate.saas-stack.${BASE_DOMAIN}/api/v1/myapp/billing/config \
   -H "Authorization: Bearer ssk_test_xxxxxxxxxxxx" \
@@ -752,8 +800,6 @@ curl -X PUT https://paygate.saas-stack.${BASE_DOMAIN}/api/v1/myapp/billing/confi
         "display_name": { "en": "Enterprise" },
         "billing_name": "Enterprise",
         "config_data": { "credits": [{ "id": "basic-credits", "monthlyReload": 10000 }], "features": [{ "en": "Unlimited projects" }] },
-        "provider_product_id": "pro_...",
-        "provider_price_ids": { "monthly": "pri_...", "yearly": "pri_..." },
         "active": true
       }
     ]
@@ -779,19 +825,48 @@ Receives and processes webhook events from Paddle (or other billing provider).
 | `subscription.created` | `subscription.created` | Creates subscription record |
 | `subscription.updated` | `subscription.updated` | Updates tier/status/period |
 | `subscription.cancelled` | `subscription.canceled` | Marks subscription cancelled |
-| `subscription.paused` | `subscription.paused` | Marks subscription paused |
+| `subscription.paused` | `subscription.paused` | Marks subscription paused: its tier unlocks nothing until it is resumed |
 | `subscription.resumed` | `subscription.resumed` | Marks subscription active |
 | `payment.succeeded` | `transaction.completed` | Logs transaction; adds credits if credit purchase |
 | `payment.failed` | `transaction.payment_failed` | Logs failure |
-| `payment.refunded` | `adjustment.created` (refund/credit) | Records the refund. A **full** refund withdraws what the charge paid for: bought credits are clawed back (down to zero — what was spent is spent), or the subscription is ended at the provider and here, the licence expires at once and `subscription.ended` is mailed. A partial refund withdraws nothing |
+| `payment.refunded` | `adjustment.created`, `adjustment.updated` (an approved refund; a credit on the customer balance is only recorded) | Records the refund. A **full** refund withdraws what the charge paid for: bought credits are clawed back (down to zero — what was spent is spent), or the subscription is ended at the provider and here, the licence expires at once and `subscription.ended` is mailed. A partial refund withdraws nothing |
 | `payment.disputed` | `adjustment.created` (chargeback) | A chargeback the bank has acted on withdraws exactly as a full refund does; an early-warning inquiry and a dispute that closes `won` are recorded only — nothing is restored automatically |
 
-The user behind a refund or chargeback is resolved from the charge's invoice
-(`parent.subscription_details`) or, failing that, from the provider customer
-id, because neither event carries the checkout metadata itself. An offline
+Neither event carries the checkout metadata of a subscription, so the app and the user
+are resolved from the invoice the payment settled (on Stripe) and then from what the
+stack recorded itself: the payment, the subscription, and last the provider customer,
+if only one user has it. When nobody is found, the event is answered with `200`, stored
+as `failed` and logged as an error: look the payment up at the provider and withdraw what
+it paid for by hand. An offline
 licence string the customer already holds stays valid until the expiry signed
 into it; the withdrawal stops it being fetched as current and stops the
 reminders — which is why grace periods are short.
+
+---
+
+#### App Store and Google Play purchases
+
+An app that declares `stores` reports a purchase with `POST
+/api/v1/{app_id}/users/{user_id}/stores/apple/transactions` (`signedTransaction` or
+`transactionId`) or `…/stores/google/purchases` (`purchaseToken`, `productId`); from the
+device the same paths stand under `/public/v1/{app_id}/stores/…` with the user's own token.
+The stores report renewals and refunds to `/webhooks/apple/{app_id}` and
+`/webhooks/google/{app_id}`. What counts:
+
+- **What the store said last.** A transaction signed before a refund does not bring the
+  purchase back: the answer carries the state on record (`"status": "revoked"`). Pass
+  Apple's `appAccountToken` and Google's `obfuscatedExternalAccountId` (the stack's user
+  id) and declare the App Store key, so that a purchase finds its account and its state can
+  be asked for.
+- **One share, one account.** With Family Sharing, each member's purchase belongs to the
+  first account that reports it (`409 STORE_ACCOUNT_MISMATCH` for another), and one
+  purchase serves at most five accounts besides the buyer's (`409 STORE_FAMILY_FULL`).
+- **The App Store environment the app declares** (`stores.apple.environment`). With
+  `production`, purchases made in Apple's test environment are refused (`400
+  STORE_ENVIRONMENT_MISMATCH`); with `sandbox`, only those are accepted. An app that
+  declares neither accepts both, and a test purchase unlocks its tier for 24 hours, which is
+  enough for Apple's review of the app. A license tester's purchase on Google Play counts
+  like a real one: only the developer can appoint testers.
 
 ---
 
@@ -916,7 +991,7 @@ PayGate exposes a set of **public endpoints** designed for direct browser-to-API
 | `POST /public/v1/{app_id}/checkout` | JWT | Create a checkout session |
 | `POST /public/v1/{app_id}/subscription/cancel` | JWT | Cancel user's subscription |
 | `POST /public/v1/{app_id}/subscription/revert-cancel` | JWT | Revert a pending cancellation |
-| `POST /public/v1/{app_id}/subscription/change` | JWT | Move an existing subscription to another tier/cycle |
+| `POST /public/v1/{app_id}/subscription/change` | JWT | Move an existing subscription to another tier/cycle; the difference is always prorated and settled at once |
 | `POST /public/v1/{app_id}/subscription/pause` | JWT | Pause billing |
 | `POST /public/v1/{app_id}/subscription/resume` | JWT | Resume billing |
 | `POST /public/v1/{app_id}/billing-portal` | JWT | A session at the provider's billing portal (payment method) |
@@ -945,6 +1020,8 @@ curl https://paygate.saas-stack.${BASE_DOMAIN}/public/v1/myapp/billing/config
 Create a checkout session from the browser. The widget library calls this endpoint, then opens the billing provider's checkout flow (Paddle overlay, Stripe redirect, etc.).
 
 > **Notes:** The public `type` enum is only `subscription` or `credits` (there is **no** `one_time` here). As with the server-side checkout ([§ 12.3](#123-checkout--user-scoped)), for `type: "credits"` the granted amounts are derived server-side from the credit pack matching each `price_id`, and any client-supplied `credits` array is ignored.
+>
+> `success_url` and `cancel_url` must be on an origin the app declared (`auth.webOrigins`, `auth.redirectUris`, its domain) or on the stack itself; anything else is a `400` with `code: "RETURN_URL_NOT_ALLOWED"` in its details. The server-side routes, which the app's key opens, take any `http(s)` address.
 
 ```bash
 curl -X POST https://paygate.saas-stack.${BASE_DOMAIN}/public/v1/myapp/checkout \

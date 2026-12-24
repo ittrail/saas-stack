@@ -54,8 +54,8 @@ function token(claims: Record<string, unknown> = {}): Promise<string> {
 
 interface Calls { updates: Array<Record<string, unknown>>; verifyMails: number }
 
-async function gateway(calls: Calls): Promise<FastifyInstance> {
-  const user = { id: 'user-1', email: 'ada@example.com', firstName: 'Ada', lastName: 'L', emailVerified: true };
+async function gateway(calls: Calls, extra: Record<string, unknown> = {}): Promise<FastifyInstance> {
+  const user = { id: 'user-1', email: 'ada@example.com', firstName: 'Ada', lastName: 'L', emailVerified: true, ...extra };
   const authProvider = {
     getUser: async () => ({ ...user }),
     updateUser: async (_realm: string, _id: string, data: Record<string, unknown>) => {
@@ -70,6 +70,25 @@ async function gateway(calls: Calls): Promise<FastifyInstance> {
   await fastify.ready();
   return fastify;
 }
+
+describe('what /public/v1/me answers', () => {
+  it("is the person's own profile: no attributes, which are the apps' and the operator's", async () => {
+    const calls: Calls = { updates: [], verifyMails: 0 };
+    const fastify = await gateway(calls, {
+      userId: 'user-1', enabled: true, createdAt: '2026-01-01T00:00:00Z', lastLogin: null,
+      attributes: { app_access_shop: '1', 'shop.plan': 'pro', suspended_reason: 'x', locale: 'de' },
+    });
+    for (const request of [{ method: 'GET' }, { method: 'PATCH', payload: { firstName: 'Augusta' } }] as const) {
+      const res = await fastify.inject({ ...request, url: '/public/v1/me', headers: { authorization: `Bearer ${await token()}` } });
+      assert.equal(res.statusCode, 200, res.body);
+      const { data } = res.json() as { data: Record<string, unknown> };
+      assert.equal('attributes' in data, false);
+      assert.equal(data.email, 'ada@example.com');
+      assert.equal(data.userId, 'user-1');
+      assert.equal(data.emailVerified, true);
+    }
+  });
+});
 
 describe('PATCH /public/v1/me', () => {
   let calls: Calls;

@@ -153,8 +153,8 @@ describe('a registration converges where RP-initiated logout may land', () => {
       publicClient: true,
       directAccessGrants: false,
     });
-    const post = stub.callsTo('POST', /\/clients$/)[0].body as Record<string, unknown>;
-    assert.equal(post.attributes, undefined);
+    const post = stub.callsTo('POST', /\/clients$/)[0].body as { attributes?: Record<string, string> };
+    assert.equal(post.attributes?.['post.logout.redirect.uris'], undefined);
     assert.deepEqual((await adapter.getClient('saas-stack', 'auth-gateway-session-check')).postLogoutRedirectUris, []);
   });
 });

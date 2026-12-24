@@ -1,7 +1,12 @@
 import crypto from 'node:crypto';
 import type { FastifyInstance, FastifyRequest, FastifyReply } from 'fastify';
-import { eq, and, or, sql } from 'drizzle-orm';
+import { eq, and, inArray, isNotNull, isNull, not, or, sql } from 'drizzle-orm';
 import {
+  appWebhookOutbox,
+  cancellationRequests,
+  checkoutOrders,
+  customerSettings,
+  entitlementGrants,
   subscriptions,
   creditBalances,
   giftedCredits,
@@ -12,7 +17,10 @@ import {
   webhookEvents,
 } from '@saas-stack/db';
 import type { PaygateDb } from '@saas-stack/db';
-import type { BillingProvider, Logger } from '@saas-stack/shared';
+import { mailAddressSpellings, type BillingProvider, type Logger } from '@saas-stack/shared';
+import { UNATTRIBUTED } from '../services/charge-owner.js';
+import { LIVE_GRANT_STATUSES } from '../services/entitlement-service.js';
+import { REFUND_MARKER, refundMarker } from '../services/store-service.js';
 
 /**
  * WHAT PAYGATE HOLDS ABOUT A PERSON, AND WHAT IT DOES WITH IT ON ARTICLE 17.
@@ -47,7 +55,16 @@ import type { BillingProvider, Logger } from '@saas-stack/shared';
  * | `credit_transactions` | KEPT, `reason` cleared | The ledger that has to reconcile with the money. It carries no name or address; `reason` is free text and is the one field that could. |
  * | `financial_transactions` | KEPT, `provider_data` redacted | ACCOUNTING RECORDS. Retained under statutory bookkeeping obligation (Art. 17(3)(b) — seven years under Austrian §132 BAO / §212 UGB, and the equivalent everywhere else this ships). The amounts, the dates and the provider reference are the record; the raw `provider_data` blob is the provider's own copy of a name, an email and a billing address, and is not part of it. |
  * | `mail_deliveries` | KEPT, `recipient` and `subject` cleared | The row is a CLAIM, not a log: it is inserted before the SMTP conversation and its unique tuple is what stops a retried webhook mailing the same person twice. Deleting it would re-arm that. What it does not need to keep is the address it went to. Those two are the only personal fields it has -- what is left is an app id, a user id, a template key, a dedupe key, which template layer rendered it and two timestamps. |
+ * | `entitlement_grants` | DELETED | Carries the store's handles on the purchase. A subscription the App Store or Google Play still charges for cannot be ended from here; the answer names it. That an App Store purchase was REFUNDED stays on record without the person (`refundMarker`), or it would unlock its tier again for the next account that reports it. |
+ * | `customer_settings` | DELETED | The language of the person's mails. |
+ * | `app_webhook_outbox` | DELETED | Messages to the app about this user. The app has been told to delete them; nothing more is to be sent. |
+ * | `checkout_orders` | Confirmed ones KEPT without the payment page, the address hash and the links; the others DELETED | What was ordered, for how much, and when the button that names the obligation to pay was pressed: the record of the contract (Art. 17(3)(e)). |
+ * | `cancellation_requests` | KEPT without name, address, reason, contract reference and details | The row is the proof that a cancellation was received and when (§ 312k BGB). Found by the user AND by the person's addresses: the page asks for no sign-in, so a request can belong to nobody but an address. Its confirmation mail is keyed to the request then, and is stripped with it. |
  * | `webhook_events` | KEPT, `payload` replaced | See below. |
+ *
+ * EVERY table with a `user_id` is in the list, in the export and in the
+ * erasure; `test/gdpr.test.ts` asks the database which those are.
+ * `org_invoices` has none: such an invoice belongs to an organisation.
  *
  * WEBHOOK_EVENTS, WHICH THE STACK DOES NOT OWN. Each row is the provider's
  * verbatim event, and providers put the customer's name, email and billing
@@ -75,6 +92,8 @@ interface GdprRouteOptions {
   db: PaygateDb;
   billingProvider: BillingProvider;
   platformAdminKey: string;
+  /** The person's address, while the identity still exists. */
+  addressOf: (appId: string, userId: string) => Promise<string | null>;
   logger: Logger;
 }
 
@@ -119,7 +138,30 @@ interface ProviderCustomerDeletion {
 }
 
 export function gdprInternalRoutes(options: GdprRouteOptions) {
-  const { db, billingProvider, platformAdminKey, logger } = options;
+  const { db, billingProvider, platformAdminKey, addressOf, logger } = options;
+
+  /**
+   * The cancellations a person sent: those found for their account, and
+   * those sent from an address of theirs that no account had at the time.
+   */
+  async function cancellationsOf(appId: string, userId: string) {
+    const [current, licensed, mailed, own] = await Promise.all([
+      addressOf(appId, userId),
+      db.select({ email: licenses.deliveredTo }).from(licenses).where(and(eq(licenses.appId, appId), eq(licenses.userId, userId))),
+      db.select({ email: mailDeliveries.recipient }).from(mailDeliveries).where(and(eq(mailDeliveries.appId, appId), eq(mailDeliveries.userId, userId))),
+      db.select({ email: cancellationRequests.email }).from(cancellationRequests)
+        .where(and(eq(cancellationRequests.appId, appId), eq(cancellationRequests.userId, userId))),
+    ]);
+    const addresses = [...new Set([current, ...[...licensed, ...mailed, ...own].map((row) => row.email)]
+      .flatMap((email) => (email?.trim() ? mailAddressSpellings(email) : [])))];
+    return db.select().from(cancellationRequests).where(and(
+      eq(cancellationRequests.appId, appId),
+      or(
+        eq(cancellationRequests.userId, userId),
+        ...(addresses.length > 0 ? [and(isNull(cancellationRequests.userId), inArray(sql`lower(${cancellationRequests.email})`, addresses))] : []),
+      ),
+    ));
+  }
 
   /**
    * End a provider subscription now. One the provider has already ended --
@@ -217,6 +259,11 @@ export function gdprInternalRoutes(options: GdprRouteOptions) {
           finTxns,
           licenceRows,
           mails,
+          settings,
+          grants,
+          orders,
+          cancellations,
+          appWebhooks,
         ] = await Promise.all([
           db.select().from(subscriptions).where(scope),
           db
@@ -245,6 +292,23 @@ export function gdprInternalRoutes(options: GdprRouteOptions) {
             .select()
             .from(mailDeliveries)
             .where(and(eq(mailDeliveries.appId, appId), eq(mailDeliveries.userId, userId))),
+          db
+            .select()
+            .from(customerSettings)
+            .where(and(eq(customerSettings.appId, appId), eq(customerSettings.userId, userId))),
+          db
+            .select()
+            .from(entitlementGrants)
+            .where(and(eq(entitlementGrants.appId, appId), eq(entitlementGrants.userId, userId))),
+          db
+            .select()
+            .from(checkoutOrders)
+            .where(and(eq(checkoutOrders.appId, appId), eq(checkoutOrders.userId, userId))),
+          cancellationsOf(appId, userId),
+          db
+            .select()
+            .from(appWebhookOutbox)
+            .where(and(eq(appWebhookOutbox.appId, appId), eq(appWebhookOutbox.userId, userId))),
         ]);
 
         return reply.send({
@@ -260,6 +324,12 @@ export function gdprInternalRoutes(options: GdprRouteOptions) {
           financialTransactions: finTxns,
           licenses: licenceRows,
           mailDeliveries: mails,
+          customerSettings: settings,
+          // Bought once, in the App Store or on Google Play.
+          entitlementGrants: grants,
+          checkoutOrders: orders,
+          cancellationRequests: cancellations,
+          appWebhookOutbox: appWebhooks,
         });
       },
     );
@@ -276,7 +346,7 @@ export function gdprInternalRoutes(options: GdprRouteOptions) {
         // Read the identifiers BEFORE anything is deleted: they are the only
         // way to find this person's rows in `webhook_events`, which carries no
         // user id at all.
-        const [subs, finTxns] = await Promise.all([
+        const [subs, finTxns, grants, orders, cancellations] = await Promise.all([
           db
             .select()
             .from(subscriptions)
@@ -287,6 +357,15 @@ export function gdprInternalRoutes(options: GdprRouteOptions) {
             .where(
               and(eq(financialTransactions.appId, appId), eq(financialTransactions.userId, userId)),
             ),
+          db
+            .select()
+            .from(entitlementGrants)
+            .where(and(eq(entitlementGrants.appId, appId), eq(entitlementGrants.userId, userId))),
+          db
+            .select({ providerSessionId: checkoutOrders.providerSessionId })
+            .from(checkoutOrders)
+            .where(and(eq(checkoutOrders.appId, appId), eq(checkoutOrders.userId, userId))),
+          cancellationsOf(appId, userId),
         ]);
 
         const providerHandles = new Set<string>([userId]);
@@ -300,6 +379,19 @@ export function gdprInternalRoutes(options: GdprRouteOptions) {
         for (const txn of finTxns) {
           if (txn.providerReference) providerHandles.add(txn.providerReference);
         }
+        for (const grant of grants) {
+          // A family member's own handle is the purchase's, plus their user id.
+          providerHandles.add(grant.externalId.split(':')[0]);
+          if (grant.latestTransactionId) providerHandles.add(grant.latestTransactionId);
+        }
+        for (const order of orders) {
+          if (order.providerSessionId) providerHandles.add(order.providerSessionId);
+        }
+        const refunded = grants.filter((grant) => grant.source === 'apple' && grant.status === 'revoked');
+        const storeSubscriptions = grants
+          .filter((grant) => (grant.source === 'apple' || grant.source === 'google') && grant.kind === 'subscription'
+            && LIVE_GRANT_STATUSES.includes(grant.status) && (!grant.expiresAt || grant.expiresAt > new Date()))
+          .map((grant) => ({ store: grant.source, productId: grant.productId }));
 
         // A live subscription at the provider goes on charging a card whatever
         // this database says, so cancelling it is part of erasing — not a
@@ -374,21 +466,71 @@ export function gdprInternalRoutes(options: GdprRouteOptions) {
           const anonymisedMails = await tx
             .update(mailDeliveries)
             .set({ recipient: null, subject: null })
-            .where(and(eq(mailDeliveries.appId, appId), eq(mailDeliveries.userId, userId)))
+            .where(and(
+              eq(mailDeliveries.appId, appId),
+              inArray(mailDeliveries.userId, [userId, ...cancellations.map((request) => request.id)]),
+            ))
             .returning({ id: mailDeliveries.id });
+
+          // KEPT as the proof that a cancellation was received, and when.
+          const anonymisedCancellations = cancellations.length === 0 ? [] : await tx
+            .update(cancellationRequests)
+            .set({ name: '', email: '', reason: null, contractRef: null, details: {} })
+            .where(inArray(cancellationRequests.id, cancellations.map((request) => request.id)))
+            .returning({ id: cancellationRequests.id });
+
+          // KEPT where a contract was concluded, without the way back to the
+          // person: the payment page, the address it was confirmed from.
+          const mine = and(eq(checkoutOrders.appId, appId), eq(checkoutOrders.userId, userId));
+          const deletedOrders = await tx
+            .delete(checkoutOrders)
+            .where(and(mine, isNull(checkoutOrders.confirmedAt)))
+            .returning({ id: checkoutOrders.id });
+          const anonymisedOrders = await tx
+            .update(checkoutOrders)
+            .set({ providerSessionId: '', providerSessionUrl: '', cancelUrl: null, confirmedIpHash: null, failure: null })
+            .where(and(mine, isNotNull(checkoutOrders.confirmedAt)))
+            .returning({ id: checkoutOrders.id });
+
+          await tx
+            .delete(customerSettings)
+            .where(and(eq(customerSettings.appId, appId), eq(customerSettings.userId, userId)));
+          await tx
+            .delete(appWebhookOutbox)
+            .where(and(eq(appWebhookOutbox.appId, appId), eq(appWebhookOutbox.userId, userId)));
+
+          const deletedGrants = await tx
+            .delete(entitlementGrants)
+            .where(and(eq(entitlementGrants.appId, appId), eq(entitlementGrants.userId, userId)))
+            .returning({ id: entitlementGrants.id });
+          for (const grant of refunded) {
+            const purchase = grant.externalId.split(':')[0];
+            await tx
+              .insert(webhookEvents)
+              .values(refundMarker(
+                appId,
+                grant.ownership === 'family_shared' ? `${purchase}:family` : purchase,
+                (grant.stateAt ?? grant.revokedAt ?? erasedAt).getTime(),
+              ))
+              .onConflictDoNothing();
+          }
 
           // KEPT as the replay ledger, stripped of the provider's payload.
           // Matched on content because the table has no user column; every
           // handle is checked against the payload's JSON text.
           // `position()` rather than LIKE: a handle is an opaque provider
           // string and must be matched literally, not as a pattern whose `%`
-          // or `_` would quietly widen the match.
+          // or `_` would quietly widen the match. The entries that keep a
+          // refund on record name the purchase and nobody, and are read
+          // again: they stay as they are.
           const redactedWebhooks = await tx
             .update(webhookEvents)
             .set({ payload: marker })
             .where(
               and(
-                eq(webhookEvents.appId, appId),
+                // A returned payment nobody could be named for is kept beside the apps.
+                inArray(webhookEvents.appId, [appId, UNATTRIBUTED]),
+                or(isNull(webhookEvents.providerEventId), not(sql`starts_with(${webhookEvents.providerEventId}, ${REFUND_MARKER})`)),
                 or(
                   ...[...providerHandles].map(
                     (handle) => sql`position(${handle} in ${webhookEvents.payload}::text) > 0`,
@@ -407,6 +549,10 @@ export function gdprInternalRoutes(options: GdprRouteOptions) {
             financialTransactionsAnonymised: anonymisedFinTxns.length,
             mailDeliveriesAnonymised: anonymisedMails.length,
             webhookPayloadsRedacted: redactedWebhooks.length,
+            entitlementGrantsDeleted: deletedGrants.length,
+            checkoutOrdersDeleted: deletedOrders.length,
+            checkoutOrdersAnonymised: anonymisedOrders.length,
+            cancellationRequestsAnonymised: anonymisedCancellations.length,
           };
         });
 
@@ -424,7 +570,7 @@ export function gdprInternalRoutes(options: GdprRouteOptions) {
         }
 
         logger.warn(
-          { appId, userId, ...result, providerCancellations, providerCustomerDeletions },
+          { appId, userId, ...result, providerCancellations, providerCustomerDeletions, storeSubscriptions },
           'Erased the billing data held for a user (GDPR Art. 17)',
         );
 
@@ -435,6 +581,8 @@ export function gdprInternalRoutes(options: GdprRouteOptions) {
           ...result,
           providerCancellations,
           providerCustomerDeletions,
+          // Only the person can end these, in the store.
+          storeSubscriptions,
           retained: {
             financialTransactions:
               'Accounting records are retained under statutory bookkeeping obligation ' +
@@ -449,6 +597,14 @@ export function gdprInternalRoutes(options: GdprRouteOptions) {
             webhookEvents:
               'Provider event rows are retained WITHOUT their payloads: the row is the replay ' +
               'ledger that stops a retried event being processed a second time.',
+            checkoutOrders:
+              'Confirmed orders are retained as the record of the contract (GDPR Art. 17(3)(e)): ' +
+              'what was ordered, for how much and when, without the payment page and the hash of ' +
+              'the network address. Orders that were never confirmed are deleted.',
+            cancellationRequests:
+              'The receipt of a cancellation is retained as proof (GDPR Art. 17(3)(e)): when it ' +
+              'came in and what was done, WITHOUT the name, the address, the reason and the ' +
+              'contract reference.',
           },
         });
       },

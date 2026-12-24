@@ -566,6 +566,11 @@ class Theme:
 class Gdpr:
     """Where the stack calls this app to delete or export a user's data.
 
+    ``suspend_user_url`` is where it tells the app that the operator has suspended or
+    reinstated a user. Declare it if the app keeps sessions, tokens or public content
+    of its own: the stack ends only the realm's sessions. The block is stored as
+    declared, so an address that is left out is gone.
+
     ``webhook_secret`` signs every call (HMAC-SHA256 over ``"<timestamp>.<body>"``)
     and is at least 32 characters. **Omit it when re-declaring** to keep the one
     already stored: the stack never returns it, and a converging boot has no
@@ -575,16 +580,20 @@ class Gdpr:
     delete_user_url: str
     export_user_data_url: str
     webhook_secret: str | None = None
+    suspend_user_url: str | None = None
 
     def to_payload(self) -> dict[str, Any]:
         _absolute_url(self.delete_user_url, "Gdpr.delete_user_url")
         _absolute_url(self.export_user_data_url, "Gdpr.export_user_data_url")
+        if self.suspend_user_url is not None:
+            _absolute_url(self.suspend_user_url, "Gdpr.suspend_user_url")
         if self.webhook_secret is not None:
             _require(len(self.webhook_secret) >= 32, "Gdpr.webhook_secret must be at least 32 characters")
         return _drop_none(
             {
                 "deleteUserUrl": self.delete_user_url,
                 "exportUserDataUrl": self.export_user_data_url,
+                "suspendUserUrl": self.suspend_user_url,
                 "webhookSecret": self.webhook_secret,
             }
         )
@@ -992,12 +1001,21 @@ class StackRegistrationClient:
         session: requests.Session | None = None,
         timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
     ) -> None:
+        # A key read from a file brings the line break at its end along.
+        app_key = (app_key or "").strip()
+        credential = app_key or (admin_key or "").strip()
         _require(
-            bool(app_key) or bool(admin_key),
+            bool(credential),
             "StackRegistrationClient: app_key (the app's own key) or admin_key (PLATFORM_ADMIN_KEY) is required",
         )
+        # Checked here, because the HTTP library repeats a header it refuses, and
+        # what register_in_background catches goes into the app's log.
+        _require(
+            re.fullmatch(r"[!-~]+", credential) is not None,
+            "StackRegistrationClient: the key contains a space, a line break or another character that no key has",
+        )
         self._url = _absolute_url(platform_url.rstrip("/"), "platform_url")
-        self._credential = app_key or admin_key or ""
+        self._credential = credential
         self._uses_app_key = bool(app_key)
         self._http = session or requests.Session()
         self._timeout = timeout_seconds

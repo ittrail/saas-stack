@@ -19,6 +19,7 @@ import { gdprRoutes } from '../src/routes/gdpr.js';
 import { isPrivateAddress } from '../src/services/webhook-target.js';
 import type { OrchestratorService } from '../src/services/orchestrator.js';
 import type { ConsentService } from '../src/services/consent-service.js';
+import type { OpenErasures } from '../src/services/open-erasures.js';
 import type { PlatformApiConfig } from '../src/config.js';
 
 const silentLogger = { info: () => {}, warn: () => {}, error: () => {}, debug: () => {} } as unknown as Logger;
@@ -37,6 +38,9 @@ interface Received {
 function server(handler: (req: http.IncomingMessage, body: string, res: http.ServerResponse) => void) {
   const received: Received[] = [];
   const srv = http.createServer((req, res) => {
+    // Some desktop programs ask every port that opens on the machine for "/".
+    // The platform never does, so it is answered and not counted.
+    if (req.method === 'GET' && req.url === '/') return void res.end();
     let body = '';
     req.on('data', (c) => (body += c));
     req.on('end', () => {
@@ -70,18 +74,31 @@ function verifies(secret: string, r: Received): boolean {
 
 describe('GDPR across apps', () => {
   // The stack's own services.
-  const state = { memberApps: ['app-a', 'app-b'], gatewayDeleteStatus: 204, webhookBStatus: 200, paygateEraseStatus: 200 };
+  const state = {
+    memberApps: ['app-a', 'app-b'], gatewayDeleteStatus: 204, webhookBStatus: 200, paygateEraseStatus: 200,
+    /** The app records of the platform, `app-old` soft-deleted. */
+    registered: ['app-a', 'app-b'],
+    suspended: false,
+    /** The identity is deleted already. */
+    gone: false,
+    openListFails: false,
+  };
+  /** Who has not confirmed yet, as `<userId> <appId>`. */
+  const open = new Set<string>();
   const gateway = server((req, _body, res) => {
     if (req.method === 'GET' && req.url?.startsWith('/api/v1/')) {
       // Membership: only app-a and app-b hold the user, and only this user exists.
       const [, , , app, , id] = req.url.split('/');
+      if (state.gone) return json(res, 404, { error: { code: 'NOT_FOUND' } });
       if (!state.memberApps.includes(app) || id !== USER) return json(res, 404, { error: { code: 'NOT_FOUND' } });
       return json(res, 200, { data: { userId: USER, email: 'max@example.test', attributes: {} } });
     }
     if (req.method === 'GET' && req.url?.startsWith('/internal/users/')) {
-      return json(res, 200, { data: { userId: USER, apps: state.memberApps } });
+      if (state.gone) return json(res, 404, { error: { code: 'NOT_FOUND' } });
+      return json(res, 200, { data: { userId: USER, email: 'max@example.test', apps: state.memberApps, suspension: state.suspended ? { at: '2026-09-28T10:00:00.000Z', by: 'ops@example.test', reason: '' } : null } });
     }
     if (req.method === 'DELETE') {
+      state.gone = state.gatewayDeleteStatus === 204;
       res.writeHead(state.gatewayDeleteStatus);
       return res.end();
     }
@@ -111,6 +128,9 @@ describe('GDPR across apps', () => {
     const configs: Record<string, Record<string, unknown>> = {
       'app-a': { gdpr: { deleteUserUrl: `${appA.url}/gdpr/delete`, exportUserDataUrl: `${appA.url}/gdpr/export`, webhookSecret: SECRET_A } },
       'app-b': { gdpr: { deleteUserUrl: `${appB.url}/gdpr/delete`, exportUserDataUrl: `${appB.url}/gdpr/export`, webhookSecret: SECRET_B } },
+      'app-old': { gdpr: { deleteUserUrl: `${appB.url}/gdpr/delete`, exportUserDataUrl: `${appB.url}/gdpr/export`, webhookSecret: SECRET_B } },
+      'app-gone': { gdpr: { exportUserDataUrl: 'http://gone.invalid/export', webhookSecret: SECRET_A } },
+      'app-lost': { gdpr: { deleteUserUrl: 'http://gone.invalid/delete', webhookSecret: SECRET_A } },
       'app-r': { gdpr: { deleteUserUrl: `${redirecting.url}/hook`, exportUserDataUrl: `${redirecting.url}/hook`, webhookSecret: SECRET_A } },
     };
     const orchestrator = {
@@ -122,6 +142,7 @@ describe('GDPR across apps', () => {
         if (!configs[id]) throw new NotFoundError('App', id);
         return { appId: id, config: configs[id] };
       },
+      listAppSecrets: async () => state.registered.map((id) => ({ appId: id, config: configs[id], deleted: id === 'app-old' })),
     } as unknown as OrchestratorService;
     const consent = {
       forUser: async () => [{ scope: 'platform', decision: 'accepted' }],
@@ -144,7 +165,16 @@ describe('GDPR across apps', () => {
       }
       return reply.status(500).send({ error: 'INTERNAL_ERROR', message: String(error) });
     });
-    await fastify.register(gdprRoutes(orchestrator, config, silentLogger, async () => undefined, consent));
+    const openErasures = {
+      appsFor: async (userId: string) => [...open].filter((row) => row.startsWith(`${userId} `)).map((row) => row.split(' ')[1]),
+      list: async () => [...open].map((row) => ({ userId: row.split(' ')[0], appId: row.split(' ')[1], since: '2026-12-23T10:00:00.000Z' })),
+      record: async (userId: string, confirmed: string[], unconfirmed: string[]) => {
+        if (state.openListFails) throw new Error('database is down');
+        for (const appId of unconfirmed) open.add(`${userId} ${appId}`);
+        for (const appId of confirmed) open.delete(`${userId} ${appId}`);
+      },
+    } as unknown as OpenErasures;
+    await fastify.register(gdprRoutes(orchestrator, config, silentLogger, async () => undefined, consent, openErasures));
     await fastify.ready();
   });
 
@@ -155,6 +185,11 @@ describe('GDPR across apps', () => {
 
   function reset() {
     state.memberApps = ['app-a', 'app-b'];
+    state.registered = ['app-a', 'app-b'];
+    state.suspended = false;
+    state.gone = false;
+    state.openListFails = false;
+    open.clear();
     state.gatewayDeleteStatus = 204;
     state.webhookBStatus = 200;
     state.paygateEraseStatus = 200;
@@ -186,6 +221,172 @@ describe('GDPR across apps', () => {
     assert.equal(body.apps[1].billingErasure.app, 'app-b');
   });
 
+  const erase = (app = 'app-a', payload?: object) =>
+    fastify.inject({ method: 'POST', url: `/api/v1/apps/${app}/users/${USER}/delete`, ...(payload ? { payload } : {}) });
+  const erasedAtPaygate = () => paygate.received.filter((r) => r.path.endsWith('/erase')).map((r) => r.path.split('/')[3]);
+  const identityDeleted = () => gateway.received.some((r) => r.method === 'DELETE');
+  type Entry = { appId: string; appDeletion: string; billingErasure?: { app: string } };
+
+  it('an app the person has left is asked by the id, and its billing rows go too', async () => {
+    reset();
+    state.memberApps = ['app-a'];
+    const res = await erase();
+    assert.equal(res.statusCode, 200, res.body);
+    const body = res.json();
+    assert.deepEqual(body.apps.map((a: Entry) => a.appId), ['app-a']);
+    assert.deepEqual(body.otherApps.map((a: Entry) => [a.appId, a.appDeletion, a.billingErasure?.app]), [['app-b', 'success', 'app-b']]);
+    assert.deepEqual(JSON.parse(appB.received[0].body), { userId: USER, email: '' });
+    assert.deepEqual(erasedAtPaygate(), ['app-a', 'app-b']);
+    assert.deepEqual(body.unconfirmed, []);
+  });
+
+  it('an app the person is not marked for does not hold up the erasure, and is named', async () => {
+    reset();
+    state.memberApps = ['app-a'];
+    state.webhookBStatus = 500;
+    const res = await erase();
+    assert.equal(res.statusCode, 200, res.body);
+    assert.deepEqual(res.json().otherApps.map((a: Entry) => [a.appId, a.appDeletion]), [['app-b', 'failed:500']]);
+    assert.deepEqual(res.json().unconfirmed, ['app-b']);
+    assert.ok(identityDeleted());
+  });
+
+  it('an order is given again for the apps that have not confirmed, and for those alone, until they have', async () => {
+    reset();
+    state.memberApps = ['app-a'];
+    state.webhookBStatus = 500;
+    assert.deepEqual((await erase()).json().unconfirmed, ['app-b']);
+    const listed = await fastify.inject({ method: 'GET', url: '/api/v1/erasures/open' });
+    assert.deepEqual(listed.json(), { open: [{ userId: USER, appId: 'app-b', since: '2026-12-23T10:00:00.000Z' }] });
+
+    for (const s of [gateway, paygate, appA, appB]) s.received.length = 0;
+    state.webhookBStatus = 409;
+    const again = await erase();
+    assert.equal(again.statusCode, 200, again.body);
+    const body = again.json();
+    assert.deepEqual([body.apps, body.appDeletion, body.keycloakDeletion], [[], 'not_asked', 'already_deleted']);
+    assert.deepEqual(body.otherApps.map((a: Entry) => [a.appId, a.appDeletion, a.billingErasure?.app]), [['app-b', 'held', 'app-b']]);
+    assert.deepEqual(body.unconfirmed, ['app-b'], 'an app that holds the deletion back has not confirmed it');
+    assert.equal(appA.received.length, 0, 'an app that has confirmed is not asked again');
+    assert.deepEqual(JSON.parse(appB.received[0].body), { userId: USER, email: '' });
+    assert.ok(verifies(SECRET_B, appB.received[0]));
+    assert.equal(identityDeleted(), false);
+
+    state.webhookBStatus = 200;
+    const done = (await erase('app-b')).json();
+    assert.deepEqual([done.appDeletion, done.unconfirmed], ['success', []]);
+    assert.equal((await erase()).statusCode, 404, 'nothing is open any more');
+  });
+
+  it('a repeat reaches an app that is out of service, and keeps naming one that has no endpoint any more', async () => {
+    reset();
+    state.gone = true;
+    state.registered = ['app-a', 'app-old', 'app-gone'];
+    for (const appId of ['app-old', 'app-gone']) open.add(`${USER} ${appId}`);
+    const body = (await erase('app-old')).json();
+    assert.deepEqual(body.otherApps.map((a: Entry) => [a.appId, a.appDeletion]), [['app-gone', 'not_configured'], ['app-old', 'success']]);
+    assert.deepEqual(body.unconfirmed, ['app-gone']);
+    assert.deepEqual([...open], [`${USER} app-gone`]);
+  });
+
+  it('the identity stays until it is noted which apps have not confirmed', async () => {
+    reset();
+    state.memberApps = ['app-a'];
+    state.webhookBStatus = 500;
+    state.openListFails = true;
+    const refused = await erase();
+    assert.equal(refused.statusCode, 502, refused.body);
+    assert.equal(refused.json().error, 'GDPR_OPEN_APPS_NOT_RECORDED');
+    assert.equal(identityDeleted(), false);
+
+    state.openListFails = false;
+    state.gatewayDeleteStatus = 500;
+    assert.equal((await erase()).json().error, 'GDPR_IDENTITY_DELETION_FAILED');
+    assert.deepEqual([...open], [`${USER} app-b`]);
+    state.gatewayDeleteStatus = 204;
+    state.webhookBStatus = 200;
+    const res = await erase();
+    assert.deepEqual([res.json().keycloakDeletion, res.json().unconfirmed], ['success', []]);
+    assert.deepEqual([...open], []);
+  });
+
+  it('an open order gives nobody a person who is there and not theirs', async () => {
+    reset();
+    state.memberApps = ['app-a'];
+    open.add(`${USER} app-b`);
+    assert.equal((await erase('app-b')).statusCode, 404);
+    assert.equal(appB.received.length, 0);
+  });
+
+  it('an app of the person that holds the deletion back stops it, and that is no failure', async () => {
+    reset();
+    state.webhookBStatus = 409;
+    const res = await erase();
+    assert.equal(res.statusCode, 409, res.body);
+    assert.equal(res.json().error, 'GDPR_APP_DELETION_HELD');
+    assert.match(res.json().message, /'app-b' holds the deletion back/);
+    assert.deepEqual(res.json().details.apps.map((a: Entry) => [a.appId, a.appDeletion]), [['app-a', 'success'], ['app-b', 'held']]);
+    assert.equal(paygate.received.length, 0);
+    assert.equal(identityDeleted(), false);
+  });
+
+  it('a soft-deleted app loses its billing rows as well, and does not hold up the erasure', async () => {
+    for (const memberApps of [['app-a', 'app-old'], ['app-a']]) {
+      reset();
+      state.memberApps = memberApps;
+      state.registered = ['app-a', 'app-old'];
+      state.webhookBStatus = 500;
+      const res = await erase();
+      assert.equal(res.statusCode, 200, res.body);
+      assert.deepEqual(erasedAtPaygate(), ['app-a', 'app-old']);
+      assert.equal(appB.received.length, memberApps.length - 1, 'asked only about somebody it was marked for');
+      const old = [...res.json().apps, ...res.json().otherApps].find((a: Entry) => a.appId === 'app-old');
+      if (memberApps.includes('app-old')) {
+        assert.deepEqual(JSON.parse(appB.received[0].body), { userId: USER, email: '' });
+        assert.deepEqual([old.appDeletion, res.json().unconfirmed], ['failed:500', ['app-old']]);
+      } else {
+        assert.deepEqual([old.appDeletion, res.json().unconfirmed], ['app_deleted', []]);
+      }
+    }
+    reset();
+    state.memberApps = ['app-a', 'app-gone'];
+    state.registered = ['app-a'];
+    const res = await erase();
+    assert.equal(res.statusCode, 200, res.body);
+    assert.deepEqual(res.json().apps.map((a: Entry) => [a.appId, a.appDeletion]), [['app-a', 'success'], ['app-gone', 'unknown_app']]);
+    assert.deepEqual(erasedAtPaygate(), ['app-a', 'app-gone']);
+  });
+
+  it('an account without any membership can be erased through any app', async () => {
+    reset();
+    state.memberApps = [];
+    const res = await erase('app-b');
+    assert.equal(res.statusCode, 200, res.body);
+    assert.equal(appA.received.length, 1);
+    assert.equal(appB.received.length, 1);
+    assert.deepEqual(gateway.received.filter((r) => r.method === 'DELETE').map((r) => r.path), [`/internal/users/${USER}`]);
+  });
+
+  it('a suspended account is erased only when the order says so', async () => {
+    reset();
+    state.suspended = true;
+    for (const payload of [undefined, {}, { evenIfSuspended: false }]) {
+      const refused = await erase('app-a', payload);
+      assert.equal(refused.statusCode, 409, refused.body);
+      assert.equal(refused.json().error, 'USER_SUSPENDED');
+    }
+    assert.equal((await erase('app-a', { evenIfSuspended: 'yes' })).statusCode, 400);
+    assert.equal(appA.received.length + appB.received.length + paygate.received.length, 0, 'nothing was erased');
+    assert.equal(identityDeleted(), false);
+
+    const res = await erase('app-a', { evenIfSuspended: true });
+    assert.equal(res.statusCode, 200, res.body);
+    assert.deepEqual(
+      gateway.received.filter((r) => r.method === 'DELETE').map((r) => r.path),
+      [`/internal/users/${USER}?evenIfSuspended=true`],
+    );
+  });
+
   it('one app refusing aborts before the identity is touched, and says what did succeed', async () => {
     reset();
     state.webhookBStatus = 500;
@@ -198,6 +399,18 @@ describe('GDPR across apps', () => {
     assert.equal(paygate.received.length, 0, 'no billing row was erased');
     assert.equal(erased, 0, 'no consent was erased');
     assert.equal(gateway.received.filter((r) => r.method === 'DELETE').length, 0, 'the identity was not touched');
+  });
+
+  it('names the app that stopped it and what is done, also where the app cannot even be called', async () => {
+    reset();
+    state.memberApps = ['app-a', 'app-lost'];
+    state.registered = ['app-a', 'app-lost'];
+    const res = await erase();
+    assert.equal(res.statusCode, 502, res.body);
+    assert.equal(res.json().error, 'GDPR_APP_DELETION_FAILED');
+    assert.match(res.json().message, /'app-lost'.*does not resolve/);
+    assert.deepEqual(res.json().details.apps.map((a: Entry) => [a.appId, a.appDeletion]), [['app-a', 'success'], ['app-lost', 'unreachable']]);
+    assert.equal(identityDeleted(), false);
   });
 
   it('an identity that will not delete is a 502, never a 200 with a footnote', async () => {
@@ -216,9 +429,23 @@ describe('GDPR across apps', () => {
     assert.equal(res.statusCode, 404, res.body);
   });
 
+  it("an app whose address does not resolve costs an export its own half only", async () => {
+    reset();
+    state.memberApps = ['app-a', 'app-gone'];
+    const res = await fastify.inject({ method: 'POST', url: `/api/v1/apps/app-a/users/${USER}/export` });
+    assert.equal(res.statusCode, 200, res.body);
+    const apps = res.json().apps as Array<{ appId: string; appData: Record<string, unknown>; warnings: string[] }>;
+    assert.deepEqual(apps.map((a) => a.appId), ['app-a', 'app-gone']);
+    assert.equal(apps[0].appData.from, 'a');
+    assert.deepEqual(apps[0].warnings, []);
+    assert.equal(apps[1].warnings.length, 1);
+    assert.match(apps[1].warnings[0], /does not resolve/);
+  });
+
   it('a redirecting webhook is refused and its target never contacted', async () => {
     reset();
     state.memberApps = ['app-r'];
+    state.registered = ['app-r'];
     const res = await fastify.inject({ method: 'POST', url: `/api/v1/apps/app-r/users/${USER}/delete` });
     assert.equal(res.statusCode, 502, res.body);
     assert.equal(res.json().error, 'GDPR_APP_DELETION_FAILED');

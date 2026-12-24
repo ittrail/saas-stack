@@ -50,10 +50,13 @@ function harness() {
         where: () => {
           const rows = table === entitlementGrants ? grants : [];
           const copies = rows.map((r) => ({ ...r }));
-          return Object.assign(Promise.resolve(copies), { limit: async () => copies.slice(0, 1) });
+          const first = Object.assign(Promise.resolve(copies.slice(0, 1)), { for: async () => copies.slice(0, 1) });
+          return Object.assign(Promise.resolve(copies), { limit: () => first });
         },
       }),
     }),
+    transaction: async (work: (tx: unknown) => Promise<unknown>) => work(db),
+    execute: async () => [],
     insert: (table: unknown) => ({
       values: (v: Record<string, unknown>) => ({
         onConflictDoUpdate: async ({ set }: { set: Record<string, unknown> }) => {

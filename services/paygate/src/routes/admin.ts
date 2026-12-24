@@ -9,10 +9,11 @@ import type { SubscriptionService } from '../services/subscription-service.js';
 import { dateVars, type NotificationService } from '../services/notification-service.js';
 import type { BillingProvider } from '@saas-stack/shared';
 import { checkoutLocaleSchema } from './checkout.js';
-import { assertReturnUrlAllowed } from './return-url.js';
+import { assertReturnUrlAllowed, pageUrl } from './return-url.js';
 import type { CustomerSettingsService } from '../services/customer-settings.js';
 import type { CheckoutOrderService } from '../services/checkout-orders.js';
 import type { EntitlementService } from '../services/entitlement-service.js';
+import type { LicenseService } from '../services/license-service.js';
 import { quoteOneTimeSwitch } from '../services/one-time-switch.js';
 import { assertNoStoreSubscription, assertNotEntitled } from './checkout.js';
 import { isListedTier, priceIdsOf, tierCycle } from '../services/tier-pricing.js';
@@ -42,6 +43,8 @@ interface AdminRouteOptions {
   orders: CheckoutOrderService;
   /** Everything a customer has unlocked, from every source (order S8). */
   entitlements: EntitlementService;
+  /** Whether a licence was issued for the running term (one-time-switch.ts). */
+  licences: Pick<LicenseService, 'getCurrent'>;
 }
 
 const addCreditsSchema = z.object({
@@ -60,8 +63,8 @@ const tierCheckoutSchema = z.object({
   // Omitted means monthly — except for a tier sold only by the year, which is
   // always sold yearly (`tierCycle`). `once` buys the tier for good (S10).
   interval: z.enum(['monthly', 'yearly', 'once']).optional(),
-  success_url: z.string().url(),
-  cancel_url: z.string().url().optional(),
+  success_url: pageUrl,
+  cancel_url: pageUrl.optional(),
   customer_email: z.string().email().optional(),
   locale: checkoutLocaleSchema,
 });
@@ -127,7 +130,7 @@ export async function adminRoutes(
   const {
     creditService, subscriptionService, billingProvider, appAdminAuth, getBillingConfigRows, db,
     resolveAppReturnUrl, resolveAppAllowedOrigins, resolveAppTermsUrl, notifications,
-    customerSettings, portalUrl, orders, entitlements,
+    customerSettings, portalUrl, orders, entitlements, licences,
   } = options;
 
   // Every route in this plugin addresses a user by id, and subscriptions.user_id
@@ -173,7 +176,7 @@ export async function adminRoutes(
     { preHandler: appAdminAuth },
     async (request, reply) => {
       const { appId, userId } = request.params;
-      return reply.send({ data: await quoteOneTimeSwitch({ subscriptionService, entitlements, billingProvider }, appId, userId) });
+      return reply.send({ data: await quoteOneTimeSwitch({ subscriptionService, entitlements, billingProvider, licences }, appId, userId) });
     },
   );
 
@@ -322,8 +325,8 @@ export async function adminRoutes(
   // same service call the user-scoped route makes.
   for (const [leaf, call] of [
     ['revert-cancel', (appId: string, userId: string) => subscriptionService.revertCancel(appId, userId, billingProvider)],
-    ['pause', (appId: string, userId: string) => subscriptionService.pause(appId, userId, billingProvider)],
-    ['resume', (appId: string, userId: string) => subscriptionService.resume(appId, userId, billingProvider)],
+    ['pause', (appId: string, userId: string) => subscriptionService.pause(appId, userId, billingProvider, { byOperator: true })],
+    ['resume', (appId: string, userId: string) => subscriptionService.resume(appId, userId, billingProvider, { byOperator: true })],
   ] as const) {
     // POST /api/v1/:appId/users/:userId/subscription/{revert-cancel,pause,resume}
     fastify.post<{ Params: { appId: string; userId: string } }>(

@@ -2,7 +2,9 @@
 # The development stack on a server with TLS (docs/install.md, "On a server with TLS"):
 # does its gate serve the demo app beside the stack's own hosts? Caddy adapts the gate's
 # Caddyfiles exactly as Compose fills them in for docker_compose_pkg_dev, each mounted
-# where the caddy service mounts it. Nothing is started.
+# where the caddy service mounts it. And does anything but the gate listen on the server's
+# public addresses? Docker opens a published port past the host's firewall. Nothing is
+# started.
 # Usage: scripts/check-dev-gate.sh   (needs docker_compose_pkg_dev/.env; the example will do)
 set -euo pipefail
 export MSYS_NO_PATHCONV=1
@@ -19,6 +21,16 @@ mkdir "$work/caddy"
 # The gate refuses to start without ACME_EMAIL; a placeholder does for reading the files.
 ACME_EMAIL="${ACME_EMAIL:-gate-check@example.com}" \
   docker compose -f docker-compose.yml -f compose.build.yaml --profile gate config --format json > "$work/config.json"
+
+open_ports="$(node -e '
+  const { services } = JSON.parse(require("fs").readFileSync(0, "utf8"));
+  for (const [name, { ports = [] }] of Object.entries(services)) {
+    if (name === "caddy") continue;
+    for (const p of ports) if (p.host_ip !== "127.0.0.1") console.log(`${name}:${p.published}`);
+  }
+' < "$work/config.json")"
+[ -z "$open_ports" ] || fail "published to the network, and not by the gate: $(tr '\n' ' ' <<< "$open_ports")"
+echo "check-dev-gate: ok   nothing but the gate is published to the network"
 
 # Writes each of the caddy service's configs where the service mounts it; prints the
 # image, the demo app's host and the portal's host.

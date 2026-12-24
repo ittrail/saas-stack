@@ -13,11 +13,12 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { ADMIN_API_CLIENT_SCOPE, KeycloakAdapter } from '../src/adapters/keycloak/index.js';
+import { silentLogger } from './harness.js';
 
 interface Call { method: string; path: string }
 
 /** The master realm as `ensureServiceAccount` sees it, recording every call. */
-function masterRealm(opts: { scopes: Array<{ id: string; name: string }>; scopePutStatus?: number }) {
+function masterRealm(opts: { scopes: Array<{ id: string; name: string }>; scopePutStatus?: number; tokenStatus?: number }) {
   const calls: Call[] = [];
   const errors: unknown[] = [];
   const json = (body: unknown, status = 200) =>
@@ -30,6 +31,7 @@ function masterRealm(opts: { scopes: Array<{ id: string; name: string }>; scopeP
     calls.push({ method, path });
 
     if (path === '/realms/master/protocol/openid-connect/token') {
+      if (opts.tokenStatus) return json({ error: 'invalid_grant' }, opts.tokenStatus);
       return json({ access_token: 'bootstrap-token', expires_in: 60 });
     }
     if (method === 'GET' && path === '/admin/realms/master/clients') return json([{ id: 'svc-uuid', clientId: 'svc' }]);
@@ -91,5 +93,47 @@ describe('the admin service account', () => {
     await adapter.ensureServiceAccount();
     assert.equal(errors.length, 1);
     assert.match(JSON.stringify(errors[0]), /403/);
+  });
+
+  // An operator removes the bootstrap administrator once the service account
+  // is there. Asking again for a minute and a half held up every start.
+  it('is left alone at once when Keycloak refuses the bootstrap administrator', async () => {
+    const { adapter, calls } = masterRealm({ scopes: [], tokenStatus: 401 });
+    const asked = adapter.ensureServiceAccount().then(() => 'done');
+    const late = new Promise((resolve) => setTimeout(resolve, 1500, 'still asking').unref());
+    assert.equal(await Promise.race([asked, late]), 'done');
+    assert.deepEqual(calls.map((c) => c.path), ['/realms/master/protocol/openid-connect/token']);
+  });
+
+  // The watch over the realm comes here whenever its calls fail, twice a
+  // minute, and Keycloak can lock an account that is tried too often.
+  it('and that password is not tried again before Keycloak has been away', async () => {
+    let tokenStatus: number | undefined = 401;
+    let up = true;
+    let tries = 0;
+    const fetch = async (input: string | URL | Request): Promise<Response> => {
+      const path = new URL(String(input)).pathname;
+      if (path === '/realms/master') return new Response('{}', { status: up ? 200 : 503 });
+      assert.equal(path, '/realms/master/protocol/openid-connect/token');
+      tries += 1;
+      return new Response('{"error":"invalid_grant"}', { status: tokenStatus });
+    };
+    const adapter = new KeycloakAdapter(
+      'http://keycloak.test', 'admin', 'bootstrap-pw', silentLogger, 'saas-stack', 'SaaS Stack',
+      'svc', 'svc-secret', undefined, false, { fetch: fetch as typeof globalThis.fetch },
+    );
+    for (let i = 0; i < 3; i += 1) {
+      await adapter.ensureServiceAccount();
+      assert.equal(await adapter.answers(), true);
+    }
+    assert.equal(tries, 1);
+    // Another Keycloak may be there now, with another database.
+    up = false;
+    assert.equal(await adapter.answers(), false);
+    up = true;
+    tokenStatus = 400;
+    await adapter.ensureServiceAccount();
+    await adapter.ensureServiceAccount();
+    assert.equal(tries, 2);
   });
 });

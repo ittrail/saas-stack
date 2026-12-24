@@ -12,7 +12,7 @@ export type OidcErrorCode =
   | 'issuer_mismatch'
   /** No `state` on the callback, or no stored transaction for it. Includes replay. */
   | 'invalid_state'
-  /** The IdP sent `error=` back to the redirect URI instead of a code. */
+  /** The IdP sent `error=` back for a login that is in flight here, instead of a code. */
   | 'authorization_error'
   /** The token endpoint refused the exchange or the refresh. */
   | 'token_request_failed'

@@ -35,18 +35,33 @@ export function bodyOpenTag(page: GatewayPage): string {
 }
 
 /**
- * An app's customCss as the login theme admits it (branding.ftl's safeCss):
- * no @import, no url() — so nothing is fetched from anywhere — and none of the
- * old script-bearing properties. Unlike there it is written into the page on
- * the server, inside a <style>, so a `<` must not survive either: `</style>`
- * would end the stylesheet and start markup. CSS has no use for `<` outside a
- * string, and inside one the escape `\3c ` reads as the same character.
+ * An app's customCss as every page of the stack admits it: it may restyle
+ * anything and load nothing. @import and the functions that name a file, url(),
+ * src(), image() and image-set(), are taken out however they are written, and
+ * the old script-bearing properties go with them. The portal's app-css.js, the
+ * login theme (branding.ftl) and the account console have the same rule; keep
+ * the four alike.
+ *
+ * Unlike in the theme it is written into the page on the server, inside a
+ * <style>, so a `<` must not survive either: `</style>` would end the
+ * stylesheet and start markup. CSS has no use for `<` outside a string, and
+ * inside one the escape `\3c ` reads as the same character.
  */
-export function safeCustomCss(css: string | undefined): string {
-  if (typeof css !== 'string' || !css.trim()) return '';
+export function safeCustomCss(customCss: string | undefined): string {
+  if (typeof customCss !== 'string' || !customCss.trim()) return '';
+  let css = customCss;
+  // CSS lets an escape stand for any character: `\75 rl(` is `url(`. Escaped
+  // letters are written out first, so that what follows sees every name.
+  const letter = /\\(?:(0{0,3}(?:4[1-9a-f]|5[0-9a]|6[1-9a-f]|7[0-9a])(?![0-9a-f])|0{4}(?:4[1-9a-f]|5[0-9a]|6[1-9a-f]|7[0-9a]))(?:\r\n|[ \t\r\n\f])?|([g-z]))/gi;
+  for (let round = 0, before = ''; css !== before; round += 1) {
+    if (round > 10) return '';
+    before = css;
+    css = css.replace(letter, (_escape: string, hex: string | undefined, char: string | undefined) => char || String.fromCharCode(Number.parseInt(hex ?? '', 16)));
+  }
   return css
-    .replace(/@import[^;]*;?/gi, '')
-    .replace(/url\s*\([^)]*\)/gi, 'none')
+    .replace(/@import/gi, '@x-removed')
+    .replace(/url\s*\([^)]*\)?/gi, 'none')
+    .replace(/(?:src|image(?:(?:-|\\-|\\0{0,4}2d(?:\r\n|[ \t\r\n\f])?)set)?)\(/gi, '-x-removed(')
     .replace(/expression\s*\(/gi, 'none(')
     .replace(/-moz-binding\s*:/gi, '-x-removed:')
     .replace(/behavior\s*:/gi, '-x-removed:')

@@ -33,7 +33,7 @@ public sealed class SaasStackRegistrationOptions
     public string AdminKey { get; set; } = "";
 
     /// <summary>The bearer token a registration is made with: the app key when set, else the admin key.</summary>
-    public string Credential => string.IsNullOrWhiteSpace(AppKey) ? AdminKey : AppKey;
+    public string Credential => (string.IsNullOrWhiteSpace(AppKey) ? AdminKey : AppKey).Trim();
 
     /// <summary>Whether <see cref="Credential"/> is the app's own key.</summary>
     public bool UsesAppKey => !string.IsNullOrWhiteSpace(AppKey);
@@ -244,6 +244,8 @@ public sealed class SaasStackRegistrationOptions
                 Fail($"AppDeclaration.Gdpr.DeleteUserUrl `{gdpr.DeleteUserUrl}` must be an absolute URL");
             if (!Uri.TryCreate(gdpr.ExportUserDataUrl, UriKind.Absolute, out _))
                 Fail($"AppDeclaration.Gdpr.ExportUserDataUrl `{gdpr.ExportUserDataUrl}` must be an absolute URL");
+            if (gdpr.SuspendUserUrl is { } suspend && !Uri.TryCreate(suspend, UriKind.Absolute, out _))
+                Fail($"AppDeclaration.Gdpr.SuspendUserUrl `{suspend}` must be an absolute URL");
             if (gdpr.WebhookSecret is { } secret && secret.Length < 32)
                 Fail("AppDeclaration.Gdpr.WebhookSecret must be at least 32 characters, or null to keep the stored one");
         }

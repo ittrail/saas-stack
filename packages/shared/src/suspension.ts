@@ -6,6 +6,7 @@
  * `enabled: false`. The attributes are what tell a suspension apart from a
  * plain disabled account: who did it, when, and why.
  */
+import { AppError } from './errors.js';
 
 export const SUSPENDED_AT_ATTRIBUTE = 'suspended_at';
 export const SUSPENDED_BY_ATTRIBUTE = 'suspended_by';
@@ -46,6 +47,25 @@ export function suspensionFromAttributes(
   const at = first(SUSPENDED_AT_ATTRIBUTE);
   if (!at) return null;
   return { at, by: first(SUSPENDED_BY_ATTRIBUTE), reason: first(SUSPENSION_REASON_ATTRIBUTE) };
+}
+
+/**
+ * What a suspended account refuses: a bare enable, which would leave the
+ * record and tell no app, and a deletion that does not say it means that.
+ */
+export class UserSuspendedError extends AppError {
+  constructor(refused: 'enable' | 'delete') {
+    super(
+      refused === 'enable'
+        ? 'This account is suspended. Lift the suspension (unsuspend) to enable it: that also removes the ' +
+          'suspension record and tells every app the person uses.'
+        : 'This account is suspended. Without the account the suspension would be gone and the person could register ' +
+          'again at once, so it is deleted only on an order that says evenIfSuspended.',
+      409,
+      'USER_SUSPENDED',
+    );
+    this.name = 'UserSuspendedError';
+  }
 }
 
 /** What the Keycloak half of a suspension did, step by step. */

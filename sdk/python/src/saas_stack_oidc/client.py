@@ -14,6 +14,7 @@ taxonomy, and a JWKS cache with a rate-limited refetch on key rotation.
 
 from __future__ import annotations
 
+import hmac
 import re
 import threading
 import time
@@ -36,6 +37,7 @@ from .types import (
     OidcMetadata,
     TokenSet,
 )
+from .urls import safe_return_to
 
 with warnings.catch_warnings():
     # Authlib 1.x prints a deprecation notice pointing at `joserfc`; the module
@@ -121,7 +123,11 @@ class OidcClientConfig:
     client_id: str
     redirect_uri: str
 
-    #: Where to **fetch** discovery from, when that is not the issuer's own origin.
+    #: Where to **fetch** discovery from: the auth gateway's,
+    #: ``<gateway>/api/v1/<app_id>/.well-known/openid-configuration``, over an address
+    #: this process can reach. The gateway names itself as the authorization endpoint,
+    #: which is where the stack asks for consent, offers the account selector and knows
+    #: the app. Discovery straight at Keycloak skips all of it without an error.
     #:
     #: Inside the stack it usually is not: a container reaches Keycloak at
     #: ``http://keycloak:8080`` while tokens are issued by the public hostname,
@@ -130,8 +136,8 @@ class OidcClientConfig:
     #:
     #: Keycloak answers discovery with **front-channel** URLs (authorization,
     #: logout) on its configured public hostname and **back-channel** URLs
-    #: (token, JWKS) on the origin it was asked over. That is exactly what is
-    #: wanted: point this at the internal address and every URL comes out right
+    #: (token, JWKS) on the origin it was asked over, and the gateway asks it over the
+    #: internal one. So with ``http://auth-gateway:3000/…`` every URL comes out right
     #: from one document. Getting this wrong is most of the pain of integrating
     #: with the stack.
     #:
@@ -141,7 +147,8 @@ class OidcClientConfig:
     #: accept both. The document's ``issuer`` is still checked against
     #: :attr:`issuer`, so this cannot be used to trust another realm by accident.
     #:
-    #: Default: ``{issuer}/.well-known/openid-configuration``.
+    #: Default: ``{issuer}/.well-known/openid-configuration``, which is the realm
+    #: without the gateway.
     discovery_url: str | None = None
 
     #: The client secret, or a callable returning it.
@@ -162,6 +169,9 @@ class OidcClientConfig:
     #: that behaviour points here; the response is the realm's own, so the ID
     #: token still validates against the realm's keys. A refusal is ``403`` with
     #: ``access_denied`` — "registration is closed for this app", not a bad password.
+    #:
+    #: Default: the gateway's, when :attr:`discovery_url` is the gateway's, so that
+    #: both halves of a sign-in pass the app's rules; otherwise the one discovery names.
     token_endpoint: str | None = None
 
     #: Override the JWKS URL. Normally taken from discovery.
@@ -347,7 +357,17 @@ class OidcClient:
         **code** to this client instance (an authorization code stolen out of a
         redirect, a proxy log or a referer header is useless without the
         verifier, which never leaves this process).
+
+        ``return_to`` is the page of this app to go to after the sign-in, handed
+        back on the callback. Anything that is not a path of the app (or an
+        address on the redirect URI's origin) becomes ``/``:
+        :func:`~saas_stack_oidc.urls.safe_return_to`.
         """
+        if not hasattr(store, "put"):
+            raise TypeError(
+                "create_authorization_request needs the store of ONE browser: mapping_store(session), "
+                "a CookieTransactionStore or memory_store.for_browser(session_id)"
+            )
         meta = self.metadata()
 
         methods = meta.get("code_challenge_methods_supported")
@@ -365,6 +385,9 @@ class OidcClient:
         code_verifier = generate_token(48)
         code_challenge = create_s256_code_challenge(code_verifier)
 
+        if return_to is not None:
+            redirect = urlparse(self._cfg.redirect_uri)
+            return_to = safe_return_to(return_to, f"{redirect.scheme}://{redirect.netloc}")
         transaction = LoginTransaction(state=state, nonce=nonce, code_verifier=code_verifier, return_to=return_to)
         store.put(state, transaction)
 
@@ -419,21 +442,28 @@ class OidcClient:
         if not state:
             raise OidcError("invalid_state", "the callback carried no `state`")
 
-        # Consume the transaction FIRST and unconditionally, so a callback can
-        # never be replayed — not even the failing half of one.
+        # Consume the transaction FIRST, so a code can never be redeemed twice.
         transaction = store.take(state)
+
+        # Before anything else is read: the redirect URI is a public address, and
+        # everything on it may come from a link somebody else wrote. A callback
+        # that belongs to no login of this browser gets none of its words passed on.
+        if transaction is None or not hmac.compare_digest(transaction.state.encode(), state.encode()):
+            raise OidcError("invalid_state", "no login is in flight for this `state` (expired, replayed, or forged)")
 
         auth_error = get("error")
         if auth_error:
+            # An error carries no code, so there is nothing in it to replay, and the
+            # same login may still succeed: a verification mail continues it in a
+            # second tab, and the realm then sends the FIRST tab back with an error.
+            # So it goes back, for the callback that carries the code.
+            store.put(state, transaction)
             raise OidcError(
                 "authorization_error",
                 f"the identity provider refused the request: {auth_error}",
                 oauth_error=auth_error,
                 oauth_error_description=get("error_description"),
             )
-
-        if transaction is None:
-            raise OidcError("invalid_state", "no login is in flight for this `state` (expired, replayed, or forged)")
 
         code = get("code")
         if not code:
@@ -521,8 +551,16 @@ class OidcClient:
         """
         return self._exchange({"grant_type": "refresh_token", "refresh_token": refresh_token})
 
+    def _token_endpoint(self) -> str:
+        if self._cfg.token_endpoint:
+            return self._cfg.token_endpoint
+        base = (self._cfg.discovery_url or "").rstrip("/").removesuffix(WELL_KNOWN_PATH)
+        if re.search(r"/api/v1/[^/]+$", base):
+            return base + "/protocol/openid-connect/token"
+        return str(self.metadata()["token_endpoint"])
+
     def _exchange(self, body: dict[str, str]) -> TokenSet:
-        endpoint = self._cfg.token_endpoint or str(self.metadata()["token_endpoint"])
+        endpoint = self._token_endpoint()
         data = {"client_id": self._cfg.client_id, **body}
         secret = self._resolve_secret()
         if secret:

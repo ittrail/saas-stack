@@ -565,14 +565,14 @@ async function main(): Promise<void> {
 
     // ── 5. The downgrade direction ────────────────────────────────────────
     console.log(`\n6. Downgrading ${HIGH_TIER} → ${LOW_TIER} through the same route...`);
-    // `proration` is HONOURED, not merely accepted: `at_next_billing` changes
-    // the plan now and puts the prorated credit on the next invoice instead
-    // of raising one — Stripe `create_prorations`.
+    // How the difference is settled is not the customer's choice: a value in
+    // the body changes nothing, and the credit is invoiced now like any other
+    // change from the browser.
     const invoiceBeforeDowngrade = await latestInvoice();
     const downgrade = await asUser('POST', `/public/v1/${APP_ID}/subscription/change`, token, {
       tier: LOW_TIER,
       billing_cycle: CYCLE,
-      proration: 'at_next_billing',
+      proration: 'none',
     });
     check(downgrade.status === 200, `the downgrade was accepted (${downgrade.status})`, downgrade.body);
     const downgraded = (downgrade.body.data ?? {}) as Record<string, unknown>;
@@ -593,16 +593,15 @@ async function main(): Promise<void> {
     );
     const invoiceAfterDowngrade = await latestInvoice();
     check(
-      invoiceAfterDowngrade === invoiceBeforeDowngrade,
-      'proration=at_next_billing raised NO invoice now',
+      invoiceAfterDowngrade !== invoiceBeforeDowngrade,
+      'the difference was settled now, whatever the request asked for — Stripe raised a new invoice',
       { before: invoiceBeforeDowngrade, after: invoiceAfterDowngrade },
     );
-    const pending = await stripe('GET', 'invoiceitems', { customer: customerId, pending: 'true', limit: '10' });
-    const pendingItems = (pending.body.data ?? []) as Array<{ amount?: number }>;
+    const settled = await stripe('GET', `invoices/${invoiceAfterDowngrade}`);
     check(
-      pendingItems.length > 0 && pendingItems.some((i) => (i.amount ?? 0) < 0),
-      `and left the prorated credit as pending invoice items for the next invoice (${pendingItems.length})`,
-      pendingItems,
+      Number(settled.body.total ?? 0) < 0,
+      `and that invoice credits the unused part of the dearer plan (${String(settled.body.total)})`,
+      settled.body.total,
     );
 
     // ── 6. A returning customer is not a new customer ─────────────────────

@@ -13,7 +13,7 @@ import { OidcClient } from '../src/client.js';
 import { OidcError, isOidcError } from '../src/errors.js';
 import { MemoryTransactionStore, objectStore } from '../src/store.js';
 import { appAccess, hasAppAccess, isExpiring, readUser } from '../src/claims.js';
-import { accountUrl, cancelUrl, deleteAccountUrl, planUrl } from '../src/urls.js';
+import { accountUrl, cancelUrl, deleteAccountUrl, planUrl, safeReturnTo } from '../src/urls.js';
 import type { IdTokenClaims, Jwk, LoginTransaction } from '../src/types.js';
 import { baseClaims, CLIENT_ID, fakeRealm, ISSUER, makeKeyPair, metadata, REDIRECT_URI, signJwt } from './helpers.js';
 
@@ -43,7 +43,7 @@ async function signIn(opts: {
   keys?: Jwk[];
 } = {}) {
   const { client, realm } = newClient(opts.clientOver, opts.keys ?? [realmKey.jwk]);
-  const store = new MemoryTransactionStore();
+  const store = new MemoryTransactionStore().forBrowser('this-one');
   const req = await client.createAuthorizationRequest(store);
 
   const claims = baseClaims({ nonce: req.nonce, ...opts.claimsOver });
@@ -82,7 +82,7 @@ test('a correct sign-in returns validated claims and the session-shaped user', a
 
 test('the authorization URL carries state, nonce and an S256 PKCE challenge', async () => {
   const { client } = newClient();
-  const store = new MemoryTransactionStore();
+  const store = new MemoryTransactionStore().forBrowser('this-one');
   const req = await client.createAuthorizationRequest(store, { returnTo: '/dashboard' });
   const url = new URL(req.url);
 
@@ -124,7 +124,7 @@ test('a tampered `state` is rejected', async () => {
 
 test('a `state` from another browser is rejected, and a missing one too', async () => {
   const { client } = newClient();
-  const store = new MemoryTransactionStore();
+  const store = new MemoryTransactionStore().forBrowser('this-one');
   await client.createAuthorizationRequest(store);
   await rejects(client.handleCallback(store, { code: 'c', state: 'a-state-nobody-issued' }), 'invalid_state');
   await rejects(client.handleCallback(store, { code: 'c' }), 'invalid_state');
@@ -132,7 +132,7 @@ test('a `state` from another browser is rejected, and a missing one too', async 
 
 test('a `state` cannot be replayed — the transaction is one-shot', async () => {
   const { client, realm } = newClient();
-  const store = new MemoryTransactionStore();
+  const store = new MemoryTransactionStore().forBrowser('this-one');
   const req = await client.createAuthorizationRequest(store);
   const idToken = signJwt(realmKey.privateKey, baseClaims({ nonce: req.nonce }));
   realm.tokenResponse = { status: 200, body: { access_token: 'at', id_token: idToken } };
@@ -191,7 +191,7 @@ test('an ID token from another issuer is rejected', async () => {
 
 test('`alg: none` is rejected', async () => {
   const { client, realm } = newClient();
-  const store = new MemoryTransactionStore();
+  const store = new MemoryTransactionStore().forBrowser('this-one');
   const req = await client.createAuthorizationRequest(store);
   const h = Buffer.from(JSON.stringify({ alg: 'none', kid: 'realm-key-1' })).toString('base64url');
   const p = Buffer.from(JSON.stringify(baseClaims({ nonce: req.nonce }))).toString('base64url');
@@ -204,7 +204,7 @@ test('an HS256 token forged with the client secret is rejected', async () => {
   // The classic confusion attack: sign with the shared secret and hope the
   // relying party feeds it to an HMAC verifier.
   const { client, realm } = newClient();
-  const store = new MemoryTransactionStore();
+  const store = new MemoryTransactionStore().forBrowser('this-one');
   const req = await client.createAuthorizationRequest(store);
   const h = Buffer.from(JSON.stringify({ alg: 'HS256', kid: 'realm-key-1' })).toString('base64url');
   const p = Buffer.from(JSON.stringify(baseClaims({ nonce: req.nonce }))).toString('base64url');
@@ -215,7 +215,7 @@ test('an HS256 token forged with the client secret is rejected', async () => {
 
 test('a token response with no id_token is rejected', async () => {
   const { client, realm } = newClient();
-  const store = new MemoryTransactionStore();
+  const store = new MemoryTransactionStore().forBrowser('this-one');
   const req = await client.createAuthorizationRequest(store);
   realm.tokenResponse = { status: 200, body: { access_token: 'at' } };
   await rejects(client.handleCallback(store, { code: 'c', state: req.state }), 'invalid_id_token');
@@ -223,7 +223,7 @@ test('a token response with no id_token is rejected', async () => {
 
 test('a refused token exchange carries the OAuth error through', async () => {
   const { client, realm } = newClient();
-  const store = new MemoryTransactionStore();
+  const store = new MemoryTransactionStore().forBrowser('this-one');
   const req = await client.createAuthorizationRequest(store);
   realm.tokenResponse = {
     status: 403,
@@ -239,7 +239,7 @@ test('an `error=` on the redirect is surfaced, and leaves the login for the call
   // A verification mail continues a login in a second tab; Keycloak then sends
   // the first tab back with an error and the second one with the code.
   const { client, realm } = newClient();
-  const store = new MemoryTransactionStore();
+  const store = new MemoryTransactionStore().forBrowser('this-one');
   const req = await client.createAuthorizationRequest(store);
   const err = await rejects(
     client.handleCallback(store, { state: req.state, error: 'temporarily_unavailable', error_description: 'authentication_expired' }),
@@ -253,11 +253,58 @@ test('an `error=` on the redirect is surfaced, and leaves the login for the call
   await rejects(client.handleCallback(store, { code: 'c', state: req.state }), 'invalid_state');
 });
 
+test('an `error=` that belongs to no login here says `invalid_state`, and none of its words', async () => {
+  const { client } = newClient();
+  const store = new MemoryTransactionStore().forBrowser('this-one');
+  const req = await client.createAuthorizationRequest(store);
+  const err = await rejects(
+    client.handleCallback(store, { state: 'nobody-issued-this', error: 'access_denied', error_description: 'Call 555-0100' }),
+    'invalid_state',
+  );
+  assert.equal(err.oauthError, undefined);
+  assert.equal(err.oauthErrorDescription, undefined);
+  assert.doesNotMatch(err.message, /access_denied|555/);
+  // The login that is in flight goes on.
+  await rejects(client.handleCallback(store, { state: req.state, error: 'access_denied' }), 'authorization_error');
+});
+
+// ── Where the user goes after the sign-in ───────────────────────────────────
+
+/** Paths of the app; the same list stands in every SDK's tests. */
+const HERE = ['/', '/dashboard', '/a/b?x=1&next=https%3A%2F%2Fexample.org#top', '/search?q=a b', '/x//y', '/k\u00e4se'];
+/** Read as a browser reads an address, each of these is or may become another site. */
+const ELSEWHERE = [
+  '', 'dashboard', 'example.org', 'https://example.org/', '//example.org/', '/\\example.org/', '/\\/example.org/',
+  '\\\\example.org/', '/a\\b', '/\t/example.org/', '\t//example.org/', '/\n/example.org/', '/\r\n/example.org/',
+  '/\u0000/example.org/', '/\u0085/example.org/', ' //example.org/', '/dashboard\n', '/%2F/example.org/', '/%2fexample.org/',
+  '/%5Cexample.org/', 'javascript:alert(1)', 'https://app.test.local.example.org/', 'https://app.test.local@example.org/',
+  'https://app.test.local//example.org/', 'https://app.test.local/\\example.org/', `/${'x'.repeat(2048)}`,
+];
+
+test('`returnTo` comes back as a path of this app, whatever the login was started with', async () => {
+  const { client, realm } = newClient();
+  const comesBack = async (returnTo?: string) => {
+    const session = {};
+    const req = await client.createAuthorizationRequest(objectStore(session), { returnTo });
+    realm.tokenResponse = { status: 200, body: { access_token: 'at', id_token: signJwt(realmKey.privateKey, baseClaims({ nonce: req.nonce })) } };
+    return (await client.handleCallback(objectStore(session), { code: 'c', state: req.state })).transaction.returnTo;
+  };
+  for (const path of HERE) assert.equal(await comesBack(path), path);
+  for (const other of ELSEWHERE) assert.equal(await comesBack(other), '/', JSON.stringify(other));
+  assert.equal(await comesBack('https://app.test.local/settings?tab=2'), '/settings?tab=2', "the app's own origin is its path");
+  assert.equal(await comesBack(undefined), undefined);
+});
+
+test('safeReturnTo knows a path of the app from everything else', () => {
+  for (const path of HERE) assert.equal(safeReturnTo(path), path);
+  for (const other of [...ELSEWHERE, undefined, null, 1, ['/x'], 'https://app.test.local/x']) assert.equal(safeReturnTo(other), '/');
+});
+
 // ── Discovery ───────────────────────────────────────────────────────────────
 
 test('discovery is fetched once and cached, and so is the key set', async () => {
   const { client, realm } = newClient();
-  const store = new MemoryTransactionStore();
+  const store = new MemoryTransactionStore().forBrowser('this-one');
   await client.createAuthorizationRequest(store);
   await client.createAuthorizationRequest(store);
   await client.metadata();
@@ -310,6 +357,38 @@ test('discoveryUrl takes a realm base or a full well-known URL, like the Go and 
   ]);
 });
 
+test('a client that asks the gateway for its addresses sends the code there too', async () => {
+  const exchangedAt = async (config: { discoveryUrl?: string; tokenEndpoint?: string }) => {
+    const realm = fakeRealm({ keys: [realmKey.jwk] });
+    const posted: string[] = [];
+    const client = new OidcClient({
+      issuer: ISSUER,
+      clientId: CLIENT_ID,
+      redirectUri: REDIRECT_URI,
+      ...config,
+      fetch: (async (input: Parameters<typeof globalThis.fetch>[0], init?: RequestInit) => {
+        if (init?.method === 'POST') {
+          posted.push(String(input));
+          return new Response('{"error":"invalid_grant"}', { status: 400 });
+        }
+        return realm.fetch(input, init);
+      }) as typeof globalThis.fetch,
+    });
+    await assert.rejects(client.refresh('r'));
+    return posted[0];
+  };
+  const gateway = 'http://auth-gateway:3000/api/v1/myapp';
+  const own = `${gateway}/protocol/openid-connect/token`;
+  assert.equal(await exchangedAt({ discoveryUrl: `${gateway}/.well-known/openid-configuration` }), own);
+  assert.equal(await exchangedAt({ discoveryUrl: `${gateway}/` }), own);
+  // Named by the app: that address and no other.
+  assert.equal(await exchangedAt({ discoveryUrl: gateway, tokenEndpoint: 'https://t.test/x' }), 'https://t.test/x');
+  // The realm's own discovery: the realm's own token endpoint.
+  const direct = await exchangedAt({ discoveryUrl: 'http://keycloak:8080/realms/saas-stack' });
+  assert.equal(direct, await exchangedAt({}));
+  assert.doesNotMatch(direct!, /api\/v1/);
+});
+
 test('a discovery document advertising a different issuer is refused', async () => {
   const { client } = newClient({ issuer: 'https://auth.test.local/realms/some-other-realm' });
   await rejects(client.metadata(), 'issuer_mismatch');
@@ -319,7 +398,7 @@ test('key rotation is picked up, but only once per unknown kid burst', async () 
   const rotated = makeKeyPair('realm-key-2');
   const realm = fakeRealm({ keys: [realmKey.jwk] });
   const client = new OidcClient({ issuer: ISSUER, clientId: CLIENT_ID, redirectUri: REDIRECT_URI, fetch: realm.fetch });
-  const store = new MemoryTransactionStore();
+  const store = new MemoryTransactionStore().forBrowser('this-one');
 
   // Warm the cache with the old key.
   const warm = await client.createAuthorizationRequest(store);
@@ -401,7 +480,7 @@ test('a tokenEndpoint override sends the exchange to the gateway, not the realm'
     }) as typeof globalThis.fetch,
   });
 
-  const store = new MemoryTransactionStore();
+  const store = new MemoryTransactionStore().forBrowser('this-one');
   const req = await client.createAuthorizationRequest(store);
   // The gateway proxies the realm's own response, so the ID token still has to
   // validate against the realm's keys and this login's nonce.
@@ -449,7 +528,7 @@ test('objectStore reads a session written when it held a single login', async ()
 });
 
 test('MemoryTransactionStore expires an abandoned login', async () => {
-  const store = new MemoryTransactionStore(-1);
+  const store = new MemoryTransactionStore(-1).forBrowser('this-one');
   store.put('s', { state: 's', nonce: 'n', codeVerifier: 'v', createdAt: Date.now() - 10 });
   assert.equal(store.take('s'), undefined);
 });

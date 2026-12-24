@@ -179,7 +179,7 @@ public sealed class LegalByKindDeclaration
     public TemplatePart? Payment { get; set; }
 }
 
-/// <summary>The two endpoints the stack calls for a data-subject request, and the secret it signs them with.</summary>
+/// <summary>The endpoints the stack calls about a user, and the secret it signs those calls with.</summary>
 public sealed class GdprDeclaration
 {
     /// <summary>Called to delete everything this app holds about a user.</summary>
@@ -189,6 +189,18 @@ public sealed class GdprDeclaration
     /// <summary>Called to export everything this app holds about a user.</summary>
     [JsonPropertyName("exportUserDataUrl")]
     public string ExportUserDataUrl { get; set; } = "";
+
+    /// <summary>
+    /// Called when the operator has suspended or reinstated a user. Null: this app is not told.
+    /// </summary>
+    /// <remarks>
+    /// Set it if the app keeps sessions, tokens or public content of its own: the stack ends
+    /// only the realm's sessions. The block is stored as declared, so an address that is
+    /// left out is gone.
+    /// </remarks>
+    [JsonPropertyName("suspendUserUrl")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? SuspendUserUrl { get; set; }
 
     /// <summary>
     /// Signs every call (HMAC-SHA256 over <c>"{timestamp}.{body}"</c>); at least 32 characters.
@@ -899,7 +911,10 @@ public sealed class AppleStoreDeclaration
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public long? AppAppleId { get; set; }
 
-    /// <summary><c>production</c> or <c>sandbox</c>; null leaves it to the stack.</summary>
+    /// <summary>
+    /// <c>production</c> or <c>sandbox</c>; purchases of the other one are refused. Null accepts
+    /// both, and a sandbox purchase (TestFlight, Apple's reviewers) then unlocks its tier for 24 hours.
+    /// </summary>
     [JsonPropertyName("environment")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? Environment { get; set; }

@@ -61,6 +61,12 @@ export interface NotifyInput {
    */
   locale?: string;
   /**
+   * Nobody knows whether the person at this address has anything to do with
+   * the app: somebody typed it. The mail is the stack's own then, in its own
+   * name: no template, name or address the app declared goes into it.
+   */
+  toStranger?: boolean;
+  /**
    * This mail confirms a contract (order S22): the terms in the accepted
    * version, the withdrawal instructions and form, and the consent to the
    * immediate start go with it, whatever template renders.
@@ -305,8 +311,11 @@ export class NotificationService {
     // claim, because an app with its own server can send while the stack has
     // no relay at all — and an app whose own server is unusable must not send
     // through the stack's.
-    const context = await this.appContext(input.appId);
-    const transport = this.mailers.resolve(input.appId, context.mail.smtp);
+    const declared = await this.appContext(input.appId);
+    const context: AppMailContext = input.toStranger
+      ? { appName: input.appId, mail: { defaultLocale: declared.mail.defaultLocale } }
+      : declared;
+    const transport = this.mailers.resolve(input.appId, declared.mail.smtp);
 
     if (transport.kind === 'broken') {
       this.logger.error(

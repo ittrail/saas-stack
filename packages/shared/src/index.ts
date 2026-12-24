@@ -17,5 +17,7 @@ export * from './consent.js';
 export * from './theme.js';
 export * from './suspension.js';
 export * from './outbound.js';
+export * from './mail-address.js';
 export * from './statement-descriptor.js';
 export * from './mcp-cli-client.js';
+export * from './mcp-ownership.js';

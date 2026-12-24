@@ -83,7 +83,9 @@ function createIdpBody(def, form) {
     displayName: def.displayName,
     providerId: def.providerId,
     enabled: true,
-    trustEmail: true,
+    // Any Microsoft organisation can enter any address for its accounts, so a
+    // new one confirms its address by mail.
+    trustEmail: def.providerId !== 'microsoft',
     storeToken: false,
     addReadTokenRoleOnCreate: false,
     firstBrokerLoginFlowAlias: 'first broker login',

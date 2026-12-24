@@ -12,7 +12,7 @@ This guide explains how SaaS applications built on the IT-Trail SaaS Stack can i
 The SaaS Stack provides centralized GDPR orchestration:
 
 - **Data Export (GDPR Art. 20)**: The platform collects the Keycloak identity, the consent records, and — for **every app the person is a member of** — that app's own data and everything PayGate holds for it, returning one combined JSON export.
-- **Account Deletion (GDPR Art. 17)**: The platform calls **every member app's** delete endpoint (each signed with that app's own secret), erases every app's PayGate rows, erases the consent records, and only then removes the user from Keycloak. If any app's deletion fails, or PayGate cannot erase, the identity is left in place to prevent orphaned personal data; the caller gets a `502` naming the step and the apps that did succeed, and gives the order again.
+- **Account Deletion (GDPR Art. 17)**: The platform calls **every member app's** delete endpoint (each signed with that app's own secret), erases every app's PayGate rows, erases the consent records, and only then removes the user from Keycloak. If any app's deletion fails, or PayGate cannot erase, the identity is left in place to prevent orphaned personal data; the caller gets a `502` naming the step and the apps that did succeed, and gives the order again. An app the account shows no membership of is asked too, but does not hold up the deletion; until it has confirmed, the platform lists it as open and the order can be given again for it.
 
 **One request, every app.** In shared-realm mode a user is one identity for every app on the stack. An erasure ordered through app A therefore also reaches apps B and C — the person's data must not survive in another app's database under a user id that no longer resolves. That is why your delete endpoint has to be **idempotent** (below): on a retry after another app failed, you will be asked again for a user you already deleted.
 
@@ -63,6 +63,13 @@ All requests from the platform to your GDPR endpoints are signed:
 > **The signed string is `` `${timestamp}.${body}` ``, not the body alone.** The timestamp is
 > inside the HMAC so a captured request cannot be replayed with a fresh timestamp. Signing
 > only the body produces a different digest and every request will fail verification.
+
+**One secret signs several kinds of calls**, so a good signature says who sent a call, not
+what it is for. The bodies of the GDPR requests carry no `event`; the body of the entitlement
+webhook (`billing.entitlementWebhookUrl`) carries `"event": "entitlement.changed"`. Let an
+endpoint refuse what is not meant for it: answer `400` on your delete, export and suspend
+endpoints when the body has an `event` other than their own, and on the entitlement endpoint
+when `event` is not `entitlement.changed`.
 
 ### Verification (Node.js / Express example)
 
@@ -118,16 +125,25 @@ X-Timestamp: <unix-seconds>
 }
 ```
 
+Find the person by `userId`. The platform also asks about people whose account shows no
+membership of your app, because they left it or signed in past the consent gate; `email` is
+empty then.
+
 ### Expected Responses
 
 | Status | Meaning |
 |--------|---------|
 | `200` | User data deleted successfully |
 | `204` | User data deleted successfully (no body) |
+| `409` | You hold the deletion back on purpose, because content is locked as evidence, say. Not a failure, and not a confirmation: the platform will NOT delete from Keycloak and asks again later |
 | any other 4xx/5xx | Deletion failed — **platform will NOT delete from Keycloak** |
 
-> **`404` is a failure, not a success.** The platform treats every non-2xx status the same
-> way: it aborts and leaves the Keycloak user in place. If your endpoint returns `404` for a
+If the account shows no membership of your app, its identity is deleted whatever you answer. Anything
+but a 2xx then keeps your app on the platform's list of open deletions, and the operator gives the
+order again: you get the same `userId`, with an empty `email`, until you confirm.
+
+> **`404` is a failure, not a success.** The platform treats it like every other status that
+> is no 2xx: it aborts and leaves the Keycloak user in place. If your endpoint returns `404` for a
 > user whose data you already removed, deletion can never complete — Art. 17 silently stalls.
 > Return `200` for an unknown user (deletion is idempotent: nothing left to delete is the
 > desired end state).
@@ -263,8 +279,8 @@ The operator suspends an account that abuses the stack — a phishing page, a
 payment scam — from the admin portal. The stack disables the Keycloak account
 (keeping it, so a Google or Microsoft sign-in is refused rather than creating
 a new account), ends every Keycloak session, revokes every offline token, and
-then calls this endpoint on **every app the person is a member of** that
-declared it. See [Suspending a user](operations.md#suspending-a-user).
+then calls this endpoint on **every app** that declared it, whether or not the
+account shows a membership of the app. See [Suspending a user](operations.md#suspending-a-user).
 
 ### Request
 
@@ -284,8 +300,9 @@ X-Timestamp: <unix-seconds>
 }
 ```
 
-Signed exactly like the delete and export requests (above). `reason` is the
-operator's free text and may be empty. When the suspension is lifted the same
+Signed exactly like the delete and export requests (above). Find the person by
+`userId`: `email` and `reason` are empty when the account shows no membership of your app.
+`reason` is the operator's free text and may be empty in any case. When the suspension is lifted the same
 request arrives with `"suspended": false` and `"reason": ""`.
 
 ### What to do
@@ -327,7 +344,8 @@ app.post('/api/gdpr/suspend-user', async (req, res) => {
 
 ## Error Handling
 
-- **Deletion**: If your endpoint returns a non-2xx status — or redirects — the platform **will not** delete the user from Keycloak, and it stops calling the remaining apps. The caller gets `502 GDPR_APP_DELETION_FAILED` naming your app, with `details.apps[]` listing what did succeed, and gives the order again once you answer; apps called before yours will then be asked a second time for a user they no longer have, which is why `200` for an unknown user is required.
+- **Deletion**: If your endpoint returns a non-2xx status — or redirects — the platform **will not** delete the user from Keycloak, and it stops calling the remaining apps. The caller gets `502 GDPR_APP_DELETION_FAILED` naming your app, with `details.apps[]` listing what did succeed, and gives the order again once you answer; apps called before yours will then be asked a second time for a user they no longer have, which is why `200` for an unknown user is required. For a person whose account shows no membership of your app, a failure is reported to the operator (`unconfirmed`) and does not stop the erasure.
+- **Size**: An export answer may have up to 10 MB; a larger one counts as failed. Of a deletion or suspension answer only the first 64 KB are read, and its status decides.
 - **Export**: If your endpoint fails, the platform returns the export without your half and says so in `warnings` (per app: `apps[].warnings`). The admin can see what data was available.
 - **Suspension**: If your endpoint fails, the account stays suspended in Keycloak anyway; the operator is shown that your app did not confirm (`apps[].outcome`, `unconfirmed`) and suspends again to retry.
 - **Timeouts**: Requests have a 30-second timeout. For large data sets, consider streaming or returning a summary with a download link.

@@ -13,12 +13,22 @@ import { requirePlatformKey } from './platform-key.js';
  * page shows the same confirmation whatever it says.
  */
 
+/**
+ * An address as wide as people's are: umlauts on either side of the @, `&`,
+ * `/`. The page's own rule (`admin-portal/cancel.js`), without control
+ * characters: whoever is refused here cannot cancel on the page.
+ */
+const ADDRESS = /^[^\s@\p{Cc}]+@[^\s@\p{Cc}]+\.[^\s@\p{Cc}]+$/u;
+
+/** What a person typed, without the one character the database has no place for: the record must not fail. */
+const typed = z.string().transform((v) => v.replaceAll('\0', ''));
+
 const cancellationSchema = z.object({
-  name: z.string().trim().min(1).max(255),
-  email: z.string().trim().email().max(320),
+  name: typed.pipe(z.string().trim().min(1).max(255)),
+  email: z.string().trim().max(320).regex(ADDRESS),
   kind: z.enum(['ordinary', 'extraordinary']),
-  reason: z.string().max(4000).optional(),
-  contractRef: z.string().max(255).optional(),
+  reason: typed.pipe(z.string().max(4000)).optional(),
+  contractRef: typed.pipe(z.string().max(255)).optional(),
   locale: z.string().max(35).optional(),
 }).strict().refine(
   (v) => v.kind !== 'extraordinary' || Boolean(v.reason?.trim()),
