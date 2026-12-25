@@ -5,6 +5,19 @@ setting, whether the release brings a database migration, and the Keycloak it pi
 images of a release are published under its tag only; the release notes list them with
 their digests, and the release's `compose.yaml` names them by those digests.
 
+## 1.3.1
+
+A small release for the admin portal.
+
+- **Another mail server needs its password.** On *Settings*, a blank password field keeps the
+  stored password only while server, port, encryption and user stay as they are. When one of them
+  changes, the portal asks for the password again and saves nothing until it has it. It also saves
+  nothing when the stored settings cannot be read.
+
+No new settings, no database migration, and the same Keycloak 26.8.4. The containers are replaced
+as in every update, so sign-ins pause for about a minute. To go back to 1.3.0, put its
+`compose.yaml` back.
+
 ## 1.3.0
 
 A security release for every part of the stack, and MCP clients can sign in without registering.

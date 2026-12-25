@@ -2490,14 +2490,30 @@ app.post('/settings/smtp', requireSuperAdmin, async (req, res) => {
 
     if (auth === 'true') {
       smtpServer.user = user || '';
-      // Preserve existing password if field is left blank
-      if (password) {
+      // A blank field keeps the stored password, but only for the server it was
+      // typed for: a save that changes where or as whom it is sent needs it
+      // again. The mask stands for a blank field: Keycloak would read it as
+      // "keep the stored one".
+      if (password && password !== '**********') {
         smtpServer.password = password;
       } else {
         const currentRealm = await keycloakRealmApi('GET');
-        const currentSmtp = currentRealm.ok ? (currentRealm.data?.smtpServer || {}) : {};
-        if (currentSmtp.password) {
-          smtpServer.password = currentSmtp.password;
+        if (!currentRealm.ok) {
+          req.session.flash = { type: 'warning', message: 'Nothing was saved: the stored SMTP settings could not be read. Please try again.' };
+          return res.redirect('/settings');
+        }
+        const current = currentRealm.data?.smtpServer || {};
+        if (current.password) {
+          const unchanged = smtpServer.host === (current.host || '')
+            && smtpServer.port === String(current.port || '587')
+            && smtpServer.ssl === String(current.ssl || 'false')
+            && smtpServer.starttls === String(current.starttls || 'false')
+            && smtpServer.user === (current.user || '');
+          if (!unchanged) {
+            req.session.flash = { type: 'warning', message: 'Nothing was saved: the server, port, encryption or user changed, so please type the SMTP password again.' };
+            return res.redirect('/settings');
+          }
+          smtpServer.password = current.password;
         }
       }
     }

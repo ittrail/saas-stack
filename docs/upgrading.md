@@ -30,7 +30,7 @@ nav_order: 3
   new example names that your `.env` does not set:
 
   ```sh
-  TAG=v1.3.0
+  TAG=v1.3.1
   curl -fLo env.example "https://github.com/ittrail/saas-stack/releases/download/$TAG/env.example"
   comm -13 <(grep -oE '^[A-Z0-9_]+' .env | sort -u) \
            <(grep -oE '^#?[A-Z0-9_]+=' env.example | tr -d '#=' | sort -u)
@@ -42,7 +42,7 @@ nav_order: 3
 
 ```sh
 cd /path/to/the/installation      # the folder with compose.yaml and .env
-TAG=v1.3.0
+TAG=v1.3.1
 
 # 1. dump the databases; --clean makes the dump restorable over an existing cluster
 docker compose exec -T postgres pg_dumpall -U saasstack --clean --if-exists \
@@ -137,9 +137,9 @@ docker compose up -d
 `psql` reports `current user cannot be dropped` and `role "saasstack" already exists`; both
 are expected, because the dump also holds the user that restores it.
 
-**From v1.3.0 to v1.2.2**, the migrations are no obstacle: 007 to 010 only add to the databases or
+**From v1.3.1 or v1.3.0 to v1.2.2**, the migrations are no obstacle: 007 to 010 only add to the databases or
 correct values, and the services of v1.2.2 run on them. If losing what was written since the dump is
-worse, take the first way after the step above. Before you update to v1.3.0 again, restore the dump:
+worse, take the first way after the step above. Before you update again, restore the dump:
 007 and 008 correct old values only once, and would leave alone what v1.2.2 wrote in between.
 
 ## Updating Keycloak
